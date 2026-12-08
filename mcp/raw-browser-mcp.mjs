@@ -10,12 +10,14 @@
  * messages is written to stdout; diagnostics go to stderr.
  */
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
+import { resolveBridgeConfig } from "../scripts/raw-bridge.mjs";
 import {
   claimTab,
   defaultRegistryPath,
@@ -42,10 +44,11 @@ const DEFAULT_TIMEOUT = Number(process.env.RAW_MCP_TIMEOUT_MS || 60_000);
 
 function findCli() {
   if (process.env.RAW_CLI) return process.env.RAW_CLI;
+  const rawHome = process.env.RAW_HOME || path.join(os.homedir(), ".raw");
   const candidates = [
     path.join(HERE, "..", "scripts", "raw-bridge.mjs"),
     path.join(HERE, "scripts", "raw-bridge.mjs"),
-    path.join(os.homedir(), ".raw", "mcp", "scripts", "raw-bridge.mjs"),
+    path.join(rawHome, "mcp", "scripts", "raw-bridge.mjs"),
   ];
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) return candidate;
@@ -441,14 +444,37 @@ function succeeded(result) {
 }
 
 /** Each MCP process is one agent; the label is what the page banner shows. */
-/** Chrome and Edge tabs share nothing, so each browser gets its own registry file. */
+/** Chrome and Edge tabs share nothing, and each non-default profile port gets its own registry. */
+function activeBridgePort() {
+  try {
+    return resolveBridgeConfig({ browser, env: process.env }).port;
+  } catch {
+    const explicit = process.env.RAW_BROWSER_PORT;
+    if (explicit !== undefined && String(explicit).trim() !== "") {
+      const port = Number(explicit);
+      if (Number.isInteger(port) && port >= 1 && port <= 65535) return port;
+    }
+    return null;
+  }
+}
+
 function registryFile() {
   if (process.env.RAW_TAB_OWNERS_FILE) return process.env.RAW_TAB_OWNERS_FILE;
   const dir = path.dirname(defaultRegistryPath());
+  const defaultPort = browser === "chrome" ? 9334 : 9333;
+  const port = activeBridgePort();
+  if (port && port !== defaultPort) {
+    return path.join(dir, `tab-owners-${browser}-${port}.json`);
+  }
   return path.join(dir, `tab-owners-${browser}.json`);
 }
-const DEFAULT_OWNER = sanitizeLabel(process.env.RAW_OWNER_LABEL || "agent");
+const PROCESS_DEFAULT_OWNER = sanitizeLabel(`agent-${process.pid}-${crypto.randomBytes(2).toString("hex")}`);
+const DEFAULT_OWNER = process.env.RAW_OWNER_LABEL
+  ? sanitizeLabel(process.env.RAW_OWNER_LABEL)
+  : PROCESS_DEFAULT_OWNER;
 let ownerLabel = process.env.RAW_OWNER_LABEL ? sanitizeLabel(process.env.RAW_OWNER_LABEL) : "";
+/** Tabs claimed by this MCP process, so renaming never touches another process's tabs. */
+const sessionTabs = new Set();
 /** The task group new tabs join; the model can name one per task. */
 let currentGroup = process.env.RAW_TAB_GROUP ? sanitizeLabel(process.env.RAW_TAB_GROUP) : "";
 
@@ -661,6 +687,7 @@ async function openClaimedTab(url, requestId, groupName) {
   const tabId = String(value?.id ?? value?.tabId ?? "");
   if (!tabId) return { error: asText(result.value ?? result.text) };
   claimTab(label, tabId, { file: registryFile() });
+  sessionTabs.add(tabId);
   currentTabId = tabId;
   const group = await ensureGrouped(tabId, groupName || currentGroup || label, requestId);
   await stampOwner(tabId, label, requestId);
@@ -671,9 +698,12 @@ async function callTool(name, args = {}, requestId) {
   switch (name) {
     case "raw_use": {
       const wanted = String(args.browser || "").toLowerCase();
-      if (wanted !== "edge" && wanted !== "chrome") return { error: "browser must be edge or chrome" };
+      if (wanted !== "edge" && wanted !== "chrome") {
+        return { text: "browser must be edge or chrome", isError: true };
+      }
       browser = wanted;
       currentTabId = null;
+      sessionTabs.clear();
       const status = await runRaw(["status"], DEFAULT_TIMEOUT, requestId);
       return { text: status.text, isError: !status.ok };
     }
@@ -694,6 +724,10 @@ async function callTool(name, args = {}, requestId) {
         return { text: asText(result.value ?? result.text), isError: !result.ok };
       }
       const ids = result.value.map((tab) => String(tab.id));
+      const validIds = new Set(ids);
+      for (const id of [...sessionTabs]) {
+        if (!validIds.has(id)) sessionTabs.delete(id);
+      }
       pruneRegistry(ids, { file: registryFile() });
       const state = readRegistry(registryFile());
       const label = ownerLabel;
@@ -766,11 +800,12 @@ async function callTool(name, args = {}, requestId) {
       };
     }
     case "raw_claim": {
-      const label = sanitizeLabel(args.label ?? ownerLabel ?? DEFAULT_OWNER);
-      const groupName = sanitizeLabel(args.group ?? label);
-      if (ownerLabel && label !== ownerLabel) {
-        // Renaming keeps the tabs this agent already owns.
-        renameOwner(ownerLabel, label, { file: registryFile() });
+      const previousOwner = ownerLabel;
+      const label = sanitizeLabel(args.label || ownerLabel || DEFAULT_OWNER);
+      const groupName = sanitizeLabel(args.group || label);
+      if (previousOwner && label !== previousOwner && sessionTabs.size > 0) {
+        // Renaming only moves tabs claimed by this session, never another process's tabs.
+        renameOwner(previousOwner, label, { file: registryFile(), tabIds: sessionTabs });
       }
       ownerLabel = label;
       currentGroup = groupName;
@@ -783,6 +818,7 @@ async function callTool(name, args = {}, requestId) {
         } catch (error) {
           return { text: `${error.message}; pass "force": true to take it over`, isError: true };
         }
+        sessionTabs.add(tabId);
         group = await ensureGrouped(tabId, groupName, requestId);
       } else {
         try {
@@ -828,6 +864,7 @@ async function callTool(name, args = {}, requestId) {
         return { text: error.message, isError: true };
       }
       releaseTab(ownerLabel, tabId, { file: registryFile() });
+      sessionTabs.delete(tabId);
       if (currentTabId === tabId) currentTabId = ownedTabs()[0] ?? null;
       return {
         text: JSON.stringify({ released: tabId, ownedTabs: ownedTabs() }, null, 2),
@@ -844,6 +881,7 @@ async function callTool(name, args = {}, requestId) {
       const result = await runRaw(["close", tabId], DEFAULT_TIMEOUT, requestId);
       // A forced close of another agent's tab forgets it for that agent too.
       forgetTab(tabId, { file: registryFile() });
+      sessionTabs.delete(tabId);
       if (currentTabId === tabId) currentTabId = ownedTabs()[0] ?? null;
       if (!result.ok) {
         return {
@@ -1022,7 +1060,7 @@ async function callTool(name, args = {}, requestId) {
     }
     case "raw_group": {
       const label = ensureOwner();
-      const groupName = sanitizeLabel(args.group ?? currentGroup ?? label);
+      const groupName = sanitizeLabel(args.group || currentGroup || label);
       const owned = ownedTabs();
       const inGroup = owned.filter(
         (id) => (groupOf(id, { file: registryFile() }) ?? label) === groupName,
@@ -1034,6 +1072,7 @@ async function callTool(name, args = {}, requestId) {
         for (const id of inGroup) {
           await runRaw(["close", id], DEFAULT_TIMEOUT, requestId);
           forgetTab(id, { file: registryFile() });
+          sessionTabs.delete(id);
           closed.push(id);
         }
         if (closed.includes(currentTabId)) currentTabId = ownedTabs()[0] ?? null;
@@ -1195,14 +1234,31 @@ function replyError(id, code, message) {
 
 let queue = Promise.resolve();
 
+const SERVER_INSTRUCTIONS = [
+  "Tab hygiene guidelines for shared browser sessions:",
+  "",
+  "- Claim a tab with raw_claim (using a descriptive label and task group) before interacting with pages, and reuse your claimed tabs when continuing the same task.",
+  "- Close temporary tabs you opened once they are no longer needed (such as search results, intermediate redirects, or completed confirmation pages).",
+  "- Prefer raw_group { close: true } to clean up a finished task group at once, or raw_close for individual tabs.",
+  "- If a task intentionally leaves a page open for the user, mention which tab remains open and why.",
+  "- Never close or overwrite tabs that were already open or opened by the user unless explicitly asked.",
+].join("\n");
+
+function instructionsEnabled() {
+  const raw = String(process.env.RAW_MCP_INSTRUCTIONS ?? "").trim().toLowerCase();
+  return !["0", "false", "off", "no"].includes(raw);
+}
+
 async function handle(message) {
   const { id, method, params } = message;
   if (method === "initialize") {
-    reply(id, {
+    const result = {
       protocolVersion: params?.protocolVersion || "2024-11-05",
       capabilities: { tools: {} },
-      serverInfo: { name: "raw-browser", version: "0.9.0" },
-    });
+      serverInfo: { name: "raw-browser", version: "0.9.1" },
+    };
+    if (instructionsEnabled()) result.instructions = SERVER_INSTRUCTIONS;
+    reply(id, result);
     return;
   }
   if (method === "notifications/initialized" || method === "notifications/cancelled") {

@@ -81,3 +81,25 @@ test("TabOwners: labels are trimmed and bounded", () => {
   assert.equal(sanitizeLabel("x".repeat(50)).length, 32);
   assert.equal(sanitizeLabel("a\u0000b"), "ab");
 });
+
+test("TabOwners: first run creates a missing RAW_HOME directory before locking", () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "raw-owners-fresh-"));
+  const missingRawHome = path.join(base, "nested", ".raw");
+  const file = path.join(missingRawHome, "tab-owners-chrome.json");
+  assert.equal(fs.existsSync(missingRawHome), false);
+  claimTab("alpha", "42", { file });
+  assert.equal(ownerOf("42", { file }), "alpha");
+  pruneRegistry(["42"], { file });
+  assert.deepEqual(ownedTabIds("alpha", { file }), ["42"]);
+});
+
+test("TabOwners: scoped renameOwner moves only the caller's tabs", () => {
+  const file = tempFile();
+  claimTab("shared", "1", { file });
+  claimTab("shared", "2", { file });
+  renameOwner("shared", "renamed", { file, tabIds: ["2"] });
+  assert.equal(ownerOf("1", { file }), "shared");
+  assert.equal(ownerOf("2", { file }), "renamed");
+  assert.deepEqual(ownedTabIds("shared", { file }), ["1"]);
+  assert.deepEqual(ownedTabIds("renamed", { file }), ["2"]);
+});

@@ -234,7 +234,7 @@ native messaging 目录，桥接要用 deb/rpm 或 app bundle 安装的浏览器
 
 server 会记住当前标签页，截图以 image 内容返回，工具调用串行执行，并支持取消。
 `raw-bridge.mjs` 不在 server 旁边时用 `RAW_CLI` 指定，用
-`RAW_BRIDGE_BROWSER=edge|chrome` 选桥。这个 server 已收录进
+`RAW_BRIDGE_BROWSER=edge|chrome` 选桥；如不需要在 `initialize` 响应中附带默认的标签页清理说明，可设置 `RAW_MCP_INSTRUCTIONS=off`（或 `0` / `false`）。这个 server 已收录进
 [HOL Guard](https://github.com/hashgraph-online/hol-guard) 的 MCP 目录（条目名
 `mcp.raw-browser`）：只读工具走普通策略，导航、输入和读 cookie 需要审核，
 `raw_eval` / `raw_call` 直接拦掉。
@@ -324,7 +324,7 @@ Chrome 和 Microsoft Edge（Chromium）。直连模式也支持其它 Chromium �
 
 ```bash
 npm run typecheck   # 严格 TypeScript
-npm test            # 83 个单元与集成测试
+npm test            # 94 个单元与集成测试
 npm run build
 npm run smoke:browser
 npm run check       # 上面全部，外加真浏览器 smoke

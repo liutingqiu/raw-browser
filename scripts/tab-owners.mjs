@@ -84,6 +84,7 @@ function sleepSync(ms) {
 
 /** Serialize read-modify-write across processes. */
 function withLock(file, fn) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
   const lock = `${file}.lock`;
   const deadline = Date.now() + 5000;
   for (;;) {
@@ -193,22 +194,31 @@ export function releaseAll(label, { file = defaultRegistryPath() } = {}) {
 }
 
 /** Move an agent's tabs to a new label, so renaming keeps its pages. */
-export function renameOwner(fromLabel, toLabel, { file = defaultRegistryPath() } = {}) {
+export function renameOwner(fromLabel, toLabel, { file = defaultRegistryPath(), tabIds } = {}) {
   const from = sanitizeLabel(fromLabel);
   const to = sanitizeLabel(toLabel);
+  const filter = tabIds === undefined ? null : new Set([...tabIds].map(String));
   return withLock(file, () => {
     const state = readRegistry(file);
     if (from === to) return state;
     const entry = state.owners[from];
     if (!entry) return state;
+    const toMove = filter ? entry.tabs.filter((id) => filter.has(id)) : [...entry.tabs];
+    if (toMove.length === 0) return state;
+    const remaining = filter ? entry.tabs.filter((id) => !filter.has(id)) : [];
     const target = state.owners[to] ?? { label: to, tabs: [], updatedAt: 0 };
-    for (const id of entry.tabs) {
+    for (const id of toMove) {
       state.tabs[id] = to;
       if (!target.tabs.includes(id)) target.tabs.push(id);
     }
     target.updatedAt = Date.now();
     state.owners[to] = target;
-    delete state.owners[from];
+    if (remaining.length > 0) {
+      entry.tabs = remaining;
+      entry.updatedAt = Date.now();
+    } else {
+      delete state.owners[from];
+    }
     writeRegistry(state, file);
     return state;
   });
