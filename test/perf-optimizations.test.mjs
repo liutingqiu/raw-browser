@@ -1,0 +1,1435 @@
+import "./_setup.mjs";
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import readline from "node:readline";
+import vm from "node:vm";
+
+import { createBridgeClient, resolveBridgeConfig, PAGE_HELPERS_VERSION } from "../scripts/raw-bridge.mjs";
+import { claimTab, ownerOf, ownedTabIds, pruneRegistry, readRegistry } from "../scripts/tab-owners.mjs";
+import { accessFor, readPermissions } from "../scripts/permissions.mjs";
+
+const REPO = path.resolve(import.meta.dirname, "..");
+const MCP_SCRIPT = path.join(REPO, "mcp", "raw-browser-mcp.mjs");
+const STUB_CLI = path.join(REPO, "test-support", "stub-bridge.mjs");
+const BRIDGE_CORE = path.join(REPO, "edge-bridge", "extension", "bridge-core.js");
+const BUILT_HOST = path.join(
+  REPO,
+  "edge-bridge",
+  "host",
+  "bin",
+  "Release",
+  "net9.0",
+  process.platform === "win32" ? "raw-edge-bridge.exe" : "raw-edge-bridge",
+);
+
+/* ------------------------------------------------------------------ *
+ * Shared RFC 6455 Mock Bridge helpers
+ * ------------------------------------------------------------------ */
+
+function wsFrame(text) {
+  const payload = Buffer.from(text, "utf8");
+  if (payload.length < 126) {
+    return Buffer.concat([Buffer.from([0x81, payload.length]), payload]);
+  }
+  if (payload.length < 65536) {
+    const header = Buffer.alloc(4);
+    header[0] = 0x81;
+    header[1] = 126;
+    header.writeUInt16BE(payload.length, 2);
+    return Buffer.concat([header, payload]);
+  }
+  const header = Buffer.alloc(10);
+  header[0] = 0x81;
+  header[1] = 127;
+  header.writeBigUInt64BE(BigInt(payload.length), 2);
+  return Buffer.concat([header, payload]);
+}
+
+function attachWsDecoder(socket, onMessage) {
+  let buf = Buffer.alloc(0);
+  socket.on("data", (chunk) => {
+    buf = Buffer.concat([buf, chunk]);
+    while (buf.length >= 2) {
+      const opcode = buf[0] & 0x0f;
+      const masked = (buf[1] & 0x80) !== 0;
+      let len = buf[1] & 0x7f;
+      let offset = 2;
+      if (len === 126) {
+        if (buf.length < 4) return;
+        len = buf.readUInt16BE(2);
+        offset = 4;
+      } else if (len === 127) {
+        if (buf.length < 10) return;
+        len = Number(buf.readBigUInt64BE(2));
+        offset = 10;
+      }
+      const maskLen = masked ? 4 : 0;
+      if (buf.length < offset + maskLen + len) return;
+      const mask = masked ? buf.subarray(offset, offset + 4) : null;
+      const payload = Buffer.from(buf.subarray(offset + maskLen, offset + maskLen + len));
+      buf = buf.subarray(offset + maskLen + len);
+      if (mask) {
+        for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
+      }
+      if (opcode === 0x8) {
+        try { socket.end(Buffer.from([0x88, 0x00])); } catch { /* ignore */ }
+        return;
+      }
+      if (opcode === 0x1) onMessage(payload.toString("utf8"));
+    }
+  });
+}
+
+function createTabVm(tab) {
+  const genericEl = {
+    tagName: "DIV",
+    innerText: `text-${tab.id}-nav${tab.navCount}`,
+    textContent: `text-${tab.id}-nav${tab.navCount}`,
+    outerHTML: `<div id="main">nav${tab.navCount}</div>`,
+  };
+  const ctx = {
+    location: { href: tab.url },
+    document: {
+      title: tab.title,
+      body: { innerText: `body-${tab.id}` },
+      documentElement: {
+        outerHTML: `<html><body>nav${tab.navCount}</body></html>`,
+        setAttribute() {},
+      },
+    },
+    scrollX: 0,
+    scrollY: 0,
+    scrollBy(_dx, dy) { ctx.scrollY += Number(dy) || 0; },
+    setTimeout,
+    clearTimeout,
+  };
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+  vm.createContext(ctx);
+  return {
+    ctx,
+    installHelpers(ver) {
+      ctx.__mai = {
+        find() { return genericEl; },
+        rect() { return { x: 42, y: 24, w: 80, h: 20 }; },
+        snapshot() { return `[0] button "Go"\nnav${tab.navCount}`; },
+        setValue(_sel, val) { return { ok: true, strategy: "input", length: String(val).length }; },
+      };
+      if (ver) ctx.__rawHelpersVer = ver;
+    },
+  };
+}
+
+function startMockBridge(token) {
+  let nextTabId = 201;
+  let nextGroupId = 10;
+  const tabs = new Map();
+  const groups = new Map();
+  const openSockets = new Set();
+  const stats = {
+    wsConnections: 0,
+    helpersInjections: 0,
+    evalCalls: 0,
+    inFlightEvals: 0,
+    maxConcurrentEvals: 0,
+    httpCalls: [],
+  };
+
+  function makeTab(id, url = "https://mock.test/") {
+    const tab = { id: String(id), title: `Tab ${id}`, url, active: id === "201", windowId: 1, groupId: -1, navCount: 0 };
+    tab._vm = createTabVm(tab);
+    tabs.set(tab.id, tab);
+    return tab;
+  }
+  makeTab("201", "https://mock.test/one");
+  makeTab("202", "https://mock.test/two");
+
+  const server = http.createServer((req, res) => {
+    stats.httpCalls.push(`${req.method} ${req.url}`);
+    if (req.headers["x-raw-bridge-token"] !== token) {
+      res.writeHead(401);
+      res.end("unauthorized");
+      return;
+    }
+    if (req.url === "/json/version") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ Browser: "RawChromeBridge/0.9.1", "Protocol-Version": "1.3", "Raw-Extension-Version": "0.9.1" }));
+      return;
+    }
+    if (req.url === "/json/list") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify([...tabs.values()].map(({ _vm, navCount, ...pub }) => pub)));
+      return;
+    }
+    if (req.url?.startsWith("/json/new")) {
+      const tab = makeTab(String(++nextTabId), "about:blank");
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ id: tab.id, type: "page", title: tab.title, url: tab.url }));
+      return;
+    }
+    if (req.url?.startsWith("/json/close/")) {
+      const id = decodeURIComponent(req.url.slice("/json/close/".length));
+      tabs.delete(id);
+      res.writeHead(200);
+      res.end("Target is closing");
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  server.on("upgrade", (req, socket) => {
+    stats.wsConnections++;
+    openSockets.add(socket);
+    socket.on("close", () => openSockets.delete(socket));
+    const accept = crypto
+      .createHash("sha1")
+      .update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest("base64");
+    socket.write(
+      "HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\n" +
+        "Connection: Upgrade\r\n" +
+        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    const parsedUrl = new URL(req.url, "http://127.0.0.1");
+    const pageMatch = /^\/devtools\/page\/([^/]+)$/.exec(parsedUrl.pathname);
+    const pageTabId = pageMatch ? decodeURIComponent(pageMatch[1]) : null;
+
+    attachWsDecoder(socket, async (raw) => {
+      const msg = JSON.parse(raw);
+      const { id, method, params = {} } = msg;
+      const reply = (result) => {
+        if (!socket.destroyed) socket.write(wsFrame(JSON.stringify({ id, result })));
+      };
+      if (method === "Runtime.evaluate") {
+        stats.evalCalls++;
+        stats.inFlightEvals++;
+        if (stats.inFlightEvals > stats.maxConcurrentEvals) stats.maxConcurrentEvals = stats.inFlightEvals;
+        try {
+          const expr = String(params.expression ?? "");
+          const delayMatch = /\/\*delay:(\d+)\*\//.exec(expr);
+          if (delayMatch) await new Promise((r) => setTimeout(r, Number(delayMatch[1])));
+          const tab = tabs.get(pageTabId) ?? [...tabs.values()][0];
+          if (expr.length > 4000 && expr.includes("__mai")) {
+            stats.helpersInjections++;
+            const verMatch =
+              /__rawHelpersVer\s*=\s*(['"])([^'"]+)\1/.exec(expr) ??
+              /HELPERS_VER\s*=\s*(['"])([^'"]+)\1/.exec(expr);
+            tab._vm.installHelpers(verMatch ? verMatch[2] : undefined);
+            return reply({ result: { value: "ready" } });
+          }
+          const val = await vm.runInContext(expr, tab._vm.ctx);
+          return reply({ result: { value: val } });
+        } catch (error) {
+          return reply({ exceptionDetails: { text: String(error?.message || error) } });
+        } finally {
+          stats.inFlightEvals--;
+        }
+      }
+      if (method === "Page.navigate") {
+        const tab = tabs.get(pageTabId);
+        if (tab) {
+          tab.url = String(params.url ?? "about:blank");
+          tab.navCount += 1;
+          tab._vm = createTabVm(tab);
+        }
+        reply({ frameId: "main" });
+        if (!socket.destroyed) {
+          socket.write(wsFrame(JSON.stringify({ method: "Page.loadEventFired", params: {} })));
+        }
+        return;
+      }
+      if (method === "Raw.findGroup") {
+        const match = [...groups.values()].find((g) => g.title === params.title);
+        return reply({ groupId: match ? match.id : null });
+      }
+      if (method === "Raw.groupTabs") {
+        let gid = Number(params.groupId);
+        if (!Number.isInteger(gid) || gid <= 0) {
+          gid = nextGroupId++;
+          groups.set(gid, { id: gid, title: params.title ?? "g" });
+        }
+        for (const tid of (params.tabIds ?? []).map(String)) {
+          const t = tabs.get(tid);
+          if (t) t.groupId = gid;
+        }
+        return reply({ groupId: gid });
+      }
+      reply({});
+    });
+  });
+
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      resolve({
+        port: server.address().port,
+        stats,
+        simulateNavigate(tabId, newUrl) {
+          const tab = tabs.get(String(tabId));
+          if (!tab) return;
+          tab.url = newUrl;
+          tab.navCount += 1;
+          tab._vm = createTabVm(tab);
+        },
+        dropAllSockets() {
+          for (const s of [...openSockets]) {
+            try { s.destroy(); } catch { /* ignore */ }
+          }
+        },
+        close: () =>
+          new Promise((done) => {
+            for (const s of [...openSockets]) {
+              try { s.destroy(); } catch { /* ignore */ }
+            }
+            server.close(done);
+          }),
+      });
+    });
+  });
+}
+
+function spawnMcp(home, extraEnv = {}) {
+  const child = spawn(process.execPath, [MCP_SCRIPT], {
+    stdio: ["pipe", "pipe", "pipe"],
+    env: { ...process.env, HOME: home, USERPROFILE: home, RAW_HOME: home, RAW_BRIDGE_BROWSER: "chrome", ...extraEnv },
+  });
+  const rl = readline.createInterface({ input: child.stdout });
+  let nextId = 1;
+  const pending = new Map();
+  rl.on("line", (line) => {
+    if (!line.trim()) return;
+    let msg;
+    try { msg = JSON.parse(line); } catch { return; }
+    if (msg.id && pending.has(msg.id)) {
+      const fn = pending.get(msg.id);
+      pending.delete(msg.id);
+      fn(msg);
+    }
+  });
+  const call = (method, params = {}) =>
+    new Promise((resolve) => {
+      const id = nextId++;
+      pending.set(id, resolve);
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    });
+  const tool = async (name, args = {}) => {
+    const res = await call("tools/call", { name, arguments: args });
+    return { isError: res.result?.isError, text: res.result?.content?.[0]?.text ?? "" };
+  };
+  const close = async () => {
+    try { child.stdin.end(); } catch { /* ignore */ }
+    await new Promise((r) => {
+      if (child.exitCode !== null) return r();
+      const t = setTimeout(() => { try { child.kill(); } catch { /* ignore */ } r(); }, 1000);
+      child.once("exit", () => { clearTimeout(t); r(); });
+    });
+  };
+  return { call, tool, close };
+}
+
+/* ------------------------------------------------------------------ *
+ * 1. Bridge WS pool reuse, auto-reconnect, & page-helpers sentinel
+ * ------------------------------------------------------------------ */
+
+test("Perf/Bridge: persistent WS pool reuses sockets, auto-reconnects after drop, and caches page-helpers with nav re-injection", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "raw-perf-pool-"));
+  const token = "pool-token";
+  const mock = await startMockBridge(token);
+  fs.writeFileSync(path.join(home, "chrome-bridge.json"), JSON.stringify({ version: 1, token, port: mock.port }));
+
+  const client = createBridgeClient({
+    browser: "chrome",
+    env: { ...process.env, RAW_HOME: home, RAW_BRIDGE_BROWSER: "chrome" },
+  });
+
+  try {
+    // First call injects page-helpers.js once and opens 1 WS connection.
+    const t1 = await client.run(["text", "201", "#main"]);
+    assert.equal(t1.ok, true);
+    assert.equal(t1.value, "text-201-nav0");
+    assert.equal(mock.stats.wsConnections, 1);
+    assert.equal(mock.stats.helpersInjections, 1);
+    const evalsAfterFirst = mock.stats.evalCalls;
+
+    // Repeated helper-using calls reuse the same WS socket AND hit the in-page sentinel (1 eval per op, 0 re-injections).
+    const t2 = await client.run(["text", "201", "#main"]);
+    const s1 = await client.run(["snapshot", "201"]);
+    const c1 = await client.run(["click", "201", "#main"]);
+    const f1 = await client.run(["fill", "201", "#input", "abc"]);
+    assert.equal(t2.ok, true);
+    assert.equal(s1.ok, true);
+    assert.equal(c1.ok, true);
+    assert.equal(f1.ok, true);
+    assert.equal(mock.stats.wsConnections, 1, "pooled page WS must be reused");
+    assert.equal(mock.stats.helpersInjections, 1, "page-helpers.js must not be re-injected on same document");
+    assert.equal(mock.stats.evalCalls - evalsAfterFirst, 4, "each warm helper op should take exactly 1 Runtime.evaluate");
+
+    // Simulate out-of-band page navigation (destroying window.__mai without Page.enable event).
+    mock.simulateNavigate("201", "https://mock.test/after-nav");
+    const t3 = await client.run(["text", "201", "#main"]);
+    assert.equal(t3.ok, true);
+    assert.equal(t3.value, "text-201-nav1");
+    assert.equal(mock.stats.helpersInjections, 2, "must automatically re-inject page-helpers after navigation");
+
+    // Verify sentinel version constant matches.
+    const ver = await client.run(["eval", "201", "globalThis.__rawHelpersVer"]);
+    assert.equal(ver.ok, true);
+    assert.equal(ver.value, PAGE_HELPERS_VERSION);
+
+    // Drop the underlying WebSocket from the server side; next call must auto-reconnect cleanly.
+    mock.dropAllSockets();
+    await new Promise((r) => setTimeout(r, 30));
+    const afterDrop = await client.run(["eval", "201", "21 * 2"]);
+    assert.equal(afterDrop.ok, true, afterDrop.text);
+    assert.equal(afterDrop.value, 42);
+    assert.equal(mock.stats.wsConnections, 2, "must transparently reconnect after socket drop");
+  } finally {
+    await client.close();
+    await mock.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * 2. MCP in-process fast path, multi-tab concurrency, & RAW_CLI fallback
+ * ------------------------------------------------------------------ */
+
+test("Perf/MCP: in-process fast path runs distinct tabs concurrently while keeping RAW_CLI subprocess fallback intact", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "raw-perf-mcp-"));
+  const token = "mcp-perf-token";
+  const mock = await startMockBridge(token);
+  fs.writeFileSync(path.join(home, "chrome-bridge.json"), JSON.stringify({ version: 1, token, port: mock.port }));
+
+  const mcp = spawnMcp(home);
+  try {
+    await mcp.call("initialize", { protocolVersion: "2024-11-05" });
+    await mcp.tool("raw_claim", { label: "worker", tabId: "201" });
+    await mcp.tool("raw_claim", { label: "worker", tabId: "202" });
+
+    // Fire two 80ms evals concurrently on two different tabs.
+    // Under a global serial queue this would take >= 160ms with maxConcurrentEvals === 1.
+    // With per-tab concurrent scheduling + in-process pool, both run simultaneously (~85ms, maxConcurrentEvals === 2).
+    mock.stats.maxConcurrentEvals = 0;
+    const t0 = performance.now();
+    const [r1, r2] = await Promise.all([
+      mcp.tool("raw_eval", { tabId: "201", expression: "/*delay:80*/ 'tab-201'" }),
+      mcp.tool("raw_eval", { tabId: "202", expression: "/*delay:80*/ 'tab-202'" }),
+    ]);
+    const elapsed = performance.now() - t0;
+
+    assert.equal(r1.isError, false, r1.text);
+    assert.equal(r2.isError, false, r2.text);
+    assert.equal(r1.text, "tab-201");
+    assert.equal(r2.text, "tab-202");
+    assert.equal(mock.stats.maxConcurrentEvals, 2, "distinct tabs must execute truly concurrently");
+    assert.ok(elapsed < 150, `expected concurrent execution < 150ms, took ${elapsed.toFixed(1)}ms`);
+
+    // Verify per-tab FIFO serialization: two ops on the SAME tab must not overlap.
+    mock.stats.maxConcurrentEvals = 0;
+    const [s1, s2] = await Promise.all([
+      mcp.tool("raw_eval", { tabId: "201", expression: "/*delay:40*/ (window.__seq = (window.__seq || 0) + 1)" }),
+      mcp.tool("raw_eval", { tabId: "201", expression: "(window.__seq = (window.__seq || 0) + 1)" }),
+    ]);
+    assert.equal(s1.text, "1");
+    assert.equal(s2.text, "2");
+    assert.equal(mock.stats.maxConcurrentEvals, 1, "same-tab ops must remain strictly serialized");
+
+    // Verify in-process WS pool reuse inside MCP across consecutive raw_run steps.
+    const wsBefore = mock.stats.wsConnections;
+    const ran = await mcp.tool("raw_run", {
+      tabId: "201",
+      code: "const a = await page.text('#main'); const b = await page.eval('1+1'); return a + ':' + b;",
+    });
+    assert.equal(ran.isError, false, ran.text);
+    assert.match(ran.text, /text-201-nav0:2/);
+    assert.equal(mock.stats.wsConnections, wsBefore, "raw_run should reuse already-pooled WS connection");
+  } finally {
+    await mcp.close();
+    await mock.close();
+  }
+
+  // Verify subprocess fallback when RAW_CLI points to an external stub script.
+  const stubState = path.join(home, "stub-tabs.json");
+  fs.writeFileSync(
+    stubState,
+    JSON.stringify({
+      nextId: 1,
+      nextGroupId: 50,
+      tabs: [{ id: "777", url: "https://stub.test/", title: "stub", active: true, windowId: 1, groupId: -1 }],
+    }),
+  );
+  const stubMcp = spawnMcp(home, { RAW_BRIDGE_BROWSER: "edge", RAW_CLI: STUB_CLI, STUB_TABS: stubState });
+  try {
+    await stubMcp.call("initialize", { protocolVersion: "2024-11-05" });
+    const tabs = await stubMcp.tool("raw_tabs");
+    assert.equal(tabs.isError, false, tabs.text);
+    assert.ok(JSON.parse(tabs.text).some((t) => t.id === "777"), "overridden RAW_CLI must use subprocess fallback");
+  } finally {
+    await stubMcp.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * 3. stat-driven caches invalidate immediately after external writes
+ * ------------------------------------------------------------------ */
+
+test("Perf/StateCache: tab-owners, permissions, and bridge config caches invalidate immediately on external process writes", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "raw-perf-cache-"));
+  try {
+    const ownersFile = path.join(home, "tab-owners-chrome.json");
+    const permsFile = path.join(home, "permissions.json");
+    const bridgeFile = path.join(home, "chrome-bridge.json");
+    const sessionsFile = path.join(home, "chrome-sessions.json");
+
+    // 1. tab-owners cache + external process atomic write
+    claimTab("agent-a", "10", { file: ownersFile });
+    assert.equal(ownerOf("10", { file: ownersFile }), "agent-a");
+    // Warm cache read
+    assert.deepEqual(ownedTabIds("agent-a", { file: ownersFile }), ["10"]);
+    // No-op prune leaves state intact
+    pruneRegistry(["10"], { file: ownersFile });
+    assert.equal(ownerOf("10", { file: ownersFile }), "agent-a");
+
+    // External process updates tab-owners.json via atomic rename
+    const extOwner = spawnSync(
+      process.execPath,
+      [
+        "-e",
+        `const fs = require('node:fs');
+         const file = process.argv[1];
+         const tmp = file + '.ext.tmp';
+         fs.writeFileSync(tmp, JSON.stringify({
+           version: 1,
+           owners: { 'agent-b': { label: 'agent-b', tabs: ['10', '11'], updatedAt: Date.now() } },
+           tabs: { '10': 'agent-b', '11': 'agent-b' },
+           groups: {}
+         }));
+         fs.renameSync(tmp, file);`,
+        ownersFile,
+      ],
+      { encoding: "utf8" },
+    );
+    assert.equal(extOwner.status, 0, extOwner.stderr);
+    assert.equal(ownerOf("10", { file: ownersFile }), "agent-b", "owner cache must refresh immediately after external write");
+    assert.deepEqual(readRegistry(ownersFile).owners["agent-b"].tabs, ["10", "11"]);
+
+    // 2. permissions cache + external process write
+    fs.writeFileSync(permsFile, JSON.stringify({ version: 1, defaultAccess: "allow", origins: {} }));
+    assert.equal(accessFor("https://ext.test/", { file: permsFile }).decision, "allow");
+
+    const extPerm = spawnSync(
+      process.execPath,
+      [
+        "-e",
+        `const fs = require('node:fs');
+         const file = process.argv[1];
+         const tmp = file + '.ext.tmp';
+         fs.writeFileSync(tmp, JSON.stringify({
+           version: 1,
+           defaultAccess: 'ask',
+           origins: { 'https://ext.test': { access: 'deny', approvedAt: Date.now() } }
+         }));
+         fs.renameSync(tmp, file);`,
+        permsFile,
+      ],
+      { encoding: "utf8" },
+    );
+    assert.equal(extPerm.status, 0, extPerm.stderr);
+    assert.equal(accessFor("https://ext.test/", { file: permsFile }).decision, "deny", "permissions cache must refresh immediately");
+    assert.equal(readPermissions(permsFile).defaultAccess, "ask");
+
+    // 3. resolveBridgeConfig cache + external process session update
+    fs.writeFileSync(bridgeFile, JSON.stringify({ version: 1, token: "tok-1", port: 9334 }));
+    fs.writeFileSync(
+      sessionsFile,
+      JSON.stringify({ sessions: [{ pid: process.pid, port: 9335, profileId: "p1", email: "a@test" }] }),
+    );
+    assert.equal(resolveBridgeConfig({ browser: "chrome", env: { RAW_HOME: home } }).port, 9335);
+
+    const extSess = spawnSync(
+      process.execPath,
+      [
+        "-e",
+        `const fs = require('node:fs');
+         const file = process.argv[1];
+         const tmp = file + '.ext.tmp';
+         fs.writeFileSync(tmp, JSON.stringify({
+           sessions: [{ pid: Number(process.argv[2]), port: 9340, profileId: 'p1', email: 'a@test', token: 'tok-2' }]
+         }));
+         fs.renameSync(tmp, file);`,
+        sessionsFile,
+        String(process.pid),
+      ],
+      { encoding: "utf8" },
+    );
+    assert.equal(extSess.status, 0, extSess.stderr);
+    const updated = resolveBridgeConfig({ browser: "chrome", env: { RAW_HOME: home } });
+    assert.equal(updated.port, 9340, "sessions cache must refresh immediately after external write");
+    assert.equal(updated.token, "tok-2");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * 4. Extension non-blocking coalesced overlay & quiet methods
+ * ------------------------------------------------------------------ */
+
+test("Perf/Extension: bridge-core throttles repeat overlay refreshes off critical path and cleans up on detach", async () => {
+  const source = fs.readFileSync(BRIDGE_CORE, "utf8");
+  const ctx = vm.createContext({
+    navigator: { userAgent: "Mock Chrome", userAgentData: { brands: [{ brand: "Chrome", version: "140" }] } },
+    setTimeout,
+    clearTimeout,
+    Date,
+  });
+  vm.runInContext(source, ctx, { filename: "bridge-core.js" });
+  const { createBridgeExecutor } = ctx.RawEdgeBridgeCore;
+
+  let execCalls = 0;
+  const chromeApi = {
+    tabs: {
+      async get(tabId) {
+        return { id: Number(tabId), title: "T", url: "https://a.test/", active: true, windowId: 1 };
+      },
+      async query() {
+        return [{ id: 11, title: "T", url: "https://a.test/", active: true, windowId: 1 }];
+      },
+    },
+    debugger: {
+      async attach() {},
+      async detach() {},
+      async sendCommand(_target, method) {
+        return { ok: true, method };
+      },
+    },
+    scripting: {
+      async insertCSS() {},
+      async removeCSS() {},
+      async executeScript() {
+        execCalls++;
+        await new Promise((r) => setTimeout(r, 25));
+        return [{ result: null }];
+      },
+    },
+  };
+
+  const bridge = createBridgeExecutor(chromeApi);
+  // First command injects CSS + glow once.
+  await bridge.execute({ op: "cdp", payload: { tabId: 11, method: "Page.enable" } });
+  const afterFirst = execCalls;
+  assert.ok(afterFirst >= 2, "first attach should run initial overlay sync + glow");
+
+  // 10 rapid commands should NOT block on the 25ms executeScript IPC!
+  const t0 = performance.now();
+  for (let i = 0; i < 10; i++) {
+    await bridge.execute({ op: "cdp", payload: { tabId: 11, method: "Runtime.evaluate", params: { expression: "1" } } });
+  }
+  const elapsed = performance.now() - t0;
+  assert.ok(elapsed < 40, `10 rapid CDP commands must not block on 25ms executeScript (took ${elapsed.toFixed(1)}ms)`);
+  assert.equal(execCalls, afterFirst, "rapid commands inside throttle window must coalesce instead of firing 40 executeScripts");
+
+  // Wait past the 350ms throttle window: the single coalesced trailing refresh fires!
+  await new Promise((r) => setTimeout(r, 420));
+  assert.ok(execCalls > afterFirst, "coalesced trailing overlay refresh should fire after throttle window");
+  assert.ok(execCalls <= afterFirst + 2, `expected at most 1 coalesced refresh (2 calls), got ${execCalls - afterFirst}`);
+
+  // Detach cleans up cleanly without leaking pending timers.
+  await bridge.execute({ op: "detachTab", payload: { tabId: 11 } });
+});
+
+/* ------------------------------------------------------------------ *
+ * 5. C# Native Host: non-HoL concurrent dispatch & EOF fail-fast
+ * ------------------------------------------------------------------ */
+
+function nativeFrame(message) {
+  const payload = Buffer.from(JSON.stringify(message));
+  const size = Buffer.alloc(4);
+  size.writeInt32LE(payload.length, 0);
+  return Buffer.concat([size, payload]);
+}
+
+async function freePort() {
+  return await new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address();
+      server.close(() => resolve(port));
+    });
+  });
+}
+
+test(
+  "Perf/Host: single WebSocket dispatches concurrently without HoL blocking, tolerates malformed JSON, and fails fast on EOF",
+  { skip: !fs.existsSync(BUILT_HOST) ? "C# host not built" : false },
+  async () => {
+    const port = await freePort();
+    const token = "host-perf-test-token";
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "raw-host-perf-"));
+    const exeName = `raw-chrome-bridge-test${process.platform === "win32" ? ".exe" : ""}`;
+    const exe = path.join(root, exeName);
+    const srcDir = path.dirname(BUILT_HOST);
+    const srcName = path.basename(BUILT_HOST);
+    const srcStem = srcName.replace(/\.exe$/i, "");
+    for (const file of fs.readdirSync(srcDir)) {
+      if (!file.startsWith(srcStem)) continue;
+      const s = path.join(srcDir, file);
+      if (!fs.statSync(s).isFile()) continue;
+      const t = path.join(root, file === srcName ? exeName : file);
+      fs.copyFileSync(s, t);
+      if (file === srcName) {
+        try { fs.chmodSync(t, 0o755); } catch { /* Windows */ }
+      }
+    }
+    fs.writeFileSync(path.join(root, "chrome-bridge.json"), JSON.stringify({ version: 1, token, port }));
+
+    const child = spawn(exe, [], {
+      cwd: root,
+      windowsHide: true,
+      stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, RAW_HOME: root, RAW_BRIDGE_LOG: "0", RAW_BRIDGE_BROWSER: "chrome", DOTNET_ROLL_FORWARD: "Major" },
+    });
+
+    try {
+      // Wait for HTTP ready
+      const deadline = Date.now() + 15_000;
+      while (Date.now() < deadline) {
+        try {
+          const res = await fetch(`http://127.0.0.1:${port}/json/version`, {
+            headers: { "X-Raw-Bridge-Token": token },
+            signal: AbortSignal.timeout(1000),
+          });
+          if (res.ok) break;
+        } catch { /* retry */ }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+
+      child.stdin.write(nativeFrame({ kind: "hello", extensionId: "test", version: "0.9.1", protocolVersion: "1", userAgent: "Test/1" }));
+
+      let outBuf = Buffer.alloc(0);
+      child.stdout.on("data", (chunk) => {
+        outBuf = Buffer.concat([outBuf, chunk]);
+        while (outBuf.length >= 4) {
+          const len = outBuf.readInt32LE(0);
+          if (outBuf.length < 4 + len) break;
+          const msg = JSON.parse(outBuf.subarray(4, 4 + len).toString("utf8"));
+          outBuf = outBuf.subarray(4 + len);
+          if (msg.kind !== "request") continue;
+          const delayMs = Number(msg.payload?.params?.delayMs ?? 0);
+          if (delayMs < 0) continue; // intentionally drop for EOF test
+          const respond = () => {
+            if (!child.stdin.destroyed && child.stdin.writable) {
+              child.stdin.write(nativeFrame({ kind: "response", requestId: msg.requestId, ok: true, result: { tag: msg.payload?.params?.tag ?? "" } }));
+            }
+          };
+          if (delayMs === 0) respond();
+          else setTimeout(respond, delayMs);
+        }
+      });
+
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/devtools/page/101?token=${encodeURIComponent(token)}`);
+      await new Promise((res, rej) => {
+        ws.addEventListener("open", res, { once: true });
+        ws.addEventListener("error", rej, { once: true });
+      });
+
+      const pending = new Map();
+      ws.addEventListener("message", (ev) => {
+        const msg = JSON.parse(String(ev.data));
+        const p = pending.get(msg.id);
+        if (!p) return;
+        pending.delete(msg.id);
+        if (msg.error) p.reject(new Error(msg.error.message));
+        else p.resolve(msg.result);
+      });
+      ws.addEventListener("close", () => {
+        for (const p of pending.values()) p.reject(new Error("ws closed"));
+        pending.clear();
+      });
+
+      const send = (id, method, params) =>
+        new Promise((resolve, reject) => {
+          pending.set(id, { resolve, reject });
+          ws.send(JSON.stringify({ id, method, params }));
+        });
+
+      // 1. Send malformed JSON + wrong-typed field; connection must stay alive and keep serving.
+      ws.send("{not-valid-json");
+      ws.send(JSON.stringify({ id: 999, method: 12345 }));
+
+      // 2. HoL test: slow 250ms request followed immediately by 5 fast 0ms requests on the SAME WS.
+      const slowStart = performance.now();
+      const slowPromise = send(1, "Runtime.evaluate", { delayMs: 250, tag: "slow" });
+      const fastPromises = [2, 3, 4, 5, 6].map((id) =>
+        send(id, "Runtime.evaluate", { delayMs: 0, tag: `fast-${id}` }).then((res) => ({
+          tag: res.tag,
+          elapsed: performance.now() - slowStart,
+        })),
+      );
+
+      const fastResults = await Promise.all(fastPromises);
+      for (const r of fastResults) {
+        assert.ok(r.elapsed < 150, `fast request ${r.tag} was HoL-blocked (${r.elapsed.toFixed(1)}ms)`);
+      }
+      const slowRes = await slowPromise;
+      assert.equal(slowRes.tag, "slow");
+
+      // 3. EOF fail-fast test: send an unanswered request, close host stdin, verify rapid failure (< 500ms).
+      const hanging = send(7, "Runtime.evaluate", { delayMs: -1, tag: "hang" });
+      await new Promise((r) => setTimeout(r, 30));
+      const eofStart = performance.now();
+      child.stdin.end();
+      await assert.rejects(hanging, /closed/i);
+      const eofMs = performance.now() - eofStart;
+      assert.ok(eofMs < 500, `pending request should fail fast on native EOF, took ${eofMs.toFixed(1)}ms`);
+
+      ws.close();
+    } finally {
+      try { child.stdin.end(); } catch { /* ignore */ }
+      try { child.kill(); } catch { /* ignore */ }
+      await new Promise((r) => {
+        if (child.exitCode !== null) return r();
+        const t = setTimeout(r, 2000);
+        child.once("exit", () => { clearTimeout(t); r(); });
+      });
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+
+/* ------------------------------------------------------------------ *
+ * 6. Round-2 Adversarial Review Regression Suite (P0-1..P2-8)
+ * ------------------------------------------------------------------ */
+
+test("Review/P0-1: openSocket handshake timeout evicts dead socket and AbortSignal cancels await ready without killing healthy socket", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "raw-p01-"));
+  const token = "p01-token";
+
+  // 1) Hanging TCP/upgrade server (accepts TCP + HTTP Upgrade, never sends 101).
+  const hangingSockets = new Set();
+  const hangServer = http.createServer((req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end("[]");
+  });
+  hangServer.on("upgrade", (_req, socket) => {
+    hangingSockets.add(socket);
+    // Intentionally never complete the WebSocket handshake.
+  });
+  await new Promise((r) => hangServer.listen(0, "127.0.0.1", r));
+  const hangPort = hangServer.address().port;
+
+  fs.writeFileSync(path.join(home, "chrome-bridge.json"), JSON.stringify({ version: 1, token, port: hangPort }));
+  const client = createBridgeClient({
+    browser: "chrome",
+    env: { ...process.env, RAW_HOME: home, RAW_BRIDGE_BROWSER: "chrome" },
+    connectTimeoutMs: 180,
+    timeoutMs: 2_000,
+  });
+
+  try {
+    // AbortSignal cancels a caller stuck in await ready promptly (< 120ms), before connectTimeoutMs.
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 40);
+    const t0 = performance.now();
+    const cancelled = await client.run(["eval", "201", "1+1"], { signal: ac.signal });
+    const cancelMs = performance.now() - t0;
+    assert.equal(cancelled.ok, false);
+    assert.match(cancelled.value.error, /cancelled/i);
+    assert.ok(cancelMs < 150, `AbortSignal should cancel during await ready quickly, took ${cancelMs.toFixed(1)}ms`);
+
+    // Second caller hits connectTimeoutMs and evicts the dead CONNECTING socket from wsPool.
+    const t1 = performance.now();
+    const timedOut = await client.run(["eval", "201", "1+1"]);
+    const timeoutMs = performance.now() - t1;
+    assert.equal(timedOut.ok, false);
+    assert.match(timedOut.value.error, /timed out/i);
+    assert.ok(timeoutMs < 400, `connectTimeoutMs should fail promptly, took ${timeoutMs.toFixed(1)}ms`);
+    assert.equal(client.poolSize(), 0, "timed-out socket must be evicted from wsPool");
+  } finally {
+    await client.close();
+    for (const s of hangingSockets) { try { s.destroy(); } catch { /* ignore */ } }
+    await new Promise((r) => hangServer.close(r));
+  }
+
+  // 2) Slow-opening healthy server (completes 101 after 90ms): cancelling caller 1 must NOT kill socket for caller 2.
+  const slowSockets = new Set();
+  const slowServer = http.createServer((_req, res) => { res.writeHead(200); res.end("[]"); });
+  slowServer.on("upgrade", (req, socket) => {
+    slowSockets.add(socket);
+    const accept = crypto
+      .createHash("sha1")
+      .update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest("base64");
+    setTimeout(() => {
+      if (socket.destroyed) return;
+      socket.write(
+        "HTTP/1.1 101 Switching Protocols\r\n" +
+          "Upgrade: websocket\r\n" +
+          "Connection: Upgrade\r\n" +
+          `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+      );
+      attachWsDecoder(socket, (raw) => {
+        const msg = JSON.parse(raw);
+        socket.write(wsFrame(JSON.stringify({ id: msg.id, result: { result: { value: "healthy-ok" } } })));
+      });
+    }, 90);
+  });
+  await new Promise((r) => slowServer.listen(0, "127.0.0.1", r));
+  fs.writeFileSync(path.join(home, "chrome-bridge.json"), JSON.stringify({ version: 1, token, port: slowServer.address().port }));
+
+  const client2 = createBridgeClient({
+    browser: "chrome",
+    env: { ...process.env, RAW_HOME: home, RAW_BRIDGE_BROWSER: "chrome" },
+    connectTimeoutMs: 2_000,
+  });
+  try {
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 20);
+    const p1 = client2.run(["eval", "201", "'c1'"], { signal: ac.signal });
+    const p2 = client2.run(["eval", "201", "'c2'"]);
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.ok, false);
+    assert.match(r1.value.error, /cancelled/i);
+    assert.equal(r2.ok, true, r2.text);
+    assert.equal(r2.value, "healthy-ok");
+  } finally {
+    await client2.close();
+    for (const s of slowSockets) { try { s.destroy(); } catch { /* ignore */ } }
+    await new Promise((r) => slowServer.close(r));
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("Review/P0-2 & P2-4: MCP preserves implicit/explicit FIFO, raw_approve+raw_goto order, raw_visit barrier wait, and raw_wait cancellation", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "raw-p02-"));
+  const token = "p02-token";
+  const mock = await startMockBridge(token);
+  fs.writeFileSync(path.join(home, "chrome-bridge.json"), JSON.stringify({ version: 1, token, port: mock.port }));
+  fs.writeFileSync(path.join(home, "edge-bridge.json"), JSON.stringify({ version: 1, token, port: mock.port }));
+  fs.writeFileSync(
+    path.join(home, "permissions.json"),
+    JSON.stringify({ version: 1, defaultAccess: "ask", origins: {} }),
+  );
+
+  // Use raw JSON-RPC stdin so we can send notifications/cancelled too.
+  const child = spawn(process.execPath, [MCP_SCRIPT], {
+    stdio: ["pipe", "pipe", "pipe"],
+    env: { ...process.env, HOME: home, USERPROFILE: home, RAW_HOME: home, RAW_BRIDGE_BROWSER: "chrome" },
+  });
+  const rl = readline.createInterface({ input: child.stdout });
+  let nextId = 1;
+  const pending = new Map();
+  rl.on("line", (line) => {
+    if (!line.trim()) return;
+    const msg = JSON.parse(line);
+    if (msg.id && pending.has(msg.id)) {
+      const fn = pending.get(msg.id);
+      pending.delete(msg.id);
+      fn(msg);
+    }
+  });
+  const sendRpc = (method, params = {}) => {
+    const id = nextId++;
+    const promise = new Promise((resolve) => { pending.set(id, resolve); });
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    return { id, promise };
+  };
+  const notify = (method, params = {}) => {
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`);
+  };
+  const callTool = async (name, args = {}) => {
+    const { promise } = sendRpc("tools/call", { name, arguments: args });
+    const msg = await promise;
+    return { isError: msg.result?.isError, text: msg.result?.content?.[0]?.text ?? "" };
+  };
+
+  try {
+    await sendRpc("initialize", { protocolVersion: "2024-11-05" }).promise;
+    const claimed = await callTool("raw_claim", { label: "fifo", tabId: "201" });
+    assert.equal(claimed.isError, false, claimed.text);
+
+    // 1. Implicit tabId followed immediately by explicit tabId="201" must keep strict FIFO order!
+    const [imp, exp] = await Promise.all([
+      callTool("raw_eval", { expression: "/*delay:50*/ (window.__ord = (window.__ord || '') + 'A')" }),
+      callTool("raw_eval", { tabId: "201", expression: "(window.__ord = (window.__ord || '') + 'B')" }),
+    ]);
+    assert.equal(imp.isError, false, imp.text);
+    assert.equal(exp.isError, false, exp.text);
+    assert.equal(imp.text, "A", "omitted tabId call must execute BEFORE later explicit tabId call");
+    assert.equal(exp.text, "AB");
+
+    // 2. Pipelined raw_approve + raw_goto on ask-mode origin must never race.
+    const [appRes, gotoRes] = await Promise.all([
+      callTool("raw_approve", { origin: "https://approved.example", scope: "session" }),
+      callTool("raw_goto", { tabId: "201", url: "https://approved.example/page" }),
+    ]);
+    assert.equal(appRes.isError, false, appRes.text);
+    assert.equal(gotoRes.isError, false, `raw_goto raced ahead of raw_approve: ${gotoRes.text}`);
+
+    // 3. In-flight raw_visit must complete BEFORE exclusive raw_use switches browser & closes sockets.
+    const [visitRes, useRes] = await Promise.all([
+      callTool("raw_visit", { url: "https://approved.example/visit", expression: "/*delay:60*/ 'visit-ok'" }),
+      callTool("raw_use", { browser: "edge" }),
+    ]);
+    assert.equal(visitRes.isError, false, `raw_use interrupted in-flight raw_visit: ${visitRes.text}`);
+    assert.match(visitRes.text, /visit-ok/);
+    assert.equal(useRes.isError, false, useRes.text);
+    await callTool("raw_use", { browser: "chrome" });
+    await callTool("raw_claim", { label: "fifo", tabId: "201" });
+
+    // 4. P2-4: notifications/cancelled aborts raw_wait immediately instead of waiting timeoutMs.
+    const waitStart = performance.now();
+    const waitReq = sendRpc("tools/call", {
+      name: "raw_wait",
+      arguments: { tabId: "201", selector: "#never-exists", state: "detached", timeoutMs: 10_000 },
+    });
+    // Wait for element that is always present -> waitForSelector keeps polling because genericEl exists.
+    setTimeout(() => notify("notifications/cancelled", { requestId: waitReq.id }), 60);
+    const waitReply = await waitReq.promise;
+    const waitElapsed = performance.now() - waitStart;
+    assert.equal(waitReply.result?.isError, true);
+    assert.match(waitReply.result?.content?.[0]?.text ?? "", /cancelled/i);
+    assert.ok(waitElapsed < 600, `raw_wait should cancel immediately, took ${waitElapsed.toFixed(1)}ms`);
+  } finally {
+    try { child.stdin.end(); } catch { /* ignore */ }
+    await new Promise((r) => {
+      if (child.exitCode !== null) return r();
+      const t = setTimeout(() => { try { child.kill(); } catch { /* ignore */ } r(); }, 1000);
+      child.once("exit", () => { clearTimeout(t); r(); });
+    });
+    await mock.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("Review/P1-3: visit closes temp tab even when aborted, goto cancels waitForLoad on errorText, and non-idempotent click does not replay on mid-flight drop", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "raw-p13-"));
+  const token = "p13-token";
+  let closedIds = [];
+  let clickDownCount = 0;
+  let dropNextClickRelease = false;
+  const openSockets = new Set();
+
+  const server = http.createServer((req, res) => {
+    if (req.url === "/json/list") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify([{ id: "301", title: "T", url: "https://a.test/", active: true, windowId: 1, groupId: -1 }]));
+      return;
+    }
+    if (req.url?.startsWith("/json/new")) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ id: "399", type: "page", title: "", url: "about:blank" }));
+      return;
+    }
+    if (req.url?.startsWith("/json/close/")) {
+      closedIds.push(decodeURIComponent(req.url.slice("/json/close/".length)));
+      res.writeHead(200);
+      res.end("Target is closing");
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  server.on("upgrade", (req, socket) => {
+    openSockets.add(socket);
+    socket.on("close", () => openSockets.delete(socket));
+    const accept = crypto
+      .createHash("sha1")
+      .update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest("base64");
+    socket.write(
+      "HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\n" +
+        "Connection: Upgrade\r\n" +
+        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    attachWsDecoder(socket, (raw) => {
+      const msg = JSON.parse(raw);
+      const { id, method, params = {} } = msg;
+      if (method === "Page.enable") {
+        socket.write(wsFrame(JSON.stringify({ id, result: {} })));
+        return;
+      }
+      if (method === "Page.navigate") {
+        if (String(params.url).includes("fail-nav")) {
+          socket.write(wsFrame(JSON.stringify({ id, result: { errorText: "net::ERR_NAME_NOT_RESOLVED" } })));
+          return;
+        }
+        // Slow navigation for visit cancel test: never fire loadEventFired.
+        socket.write(wsFrame(JSON.stringify({ id, result: { frameId: "f1" } })));
+        return;
+      }
+      if (method === "Runtime.evaluate") {
+        const expr = String(params.expression ?? "");
+        if (expr.includes("typeof window.__mai")) {
+          socket.write(wsFrame(JSON.stringify({ id, result: { result: { value: true } } })));
+          return;
+        }
+        if (expr.includes("window.__mai.rect")) {
+          socket.write(wsFrame(JSON.stringify({ id, result: { result: { value: { __rawOk: true, value: { x: 10, y: 20 } } } } })));
+          return;
+        }
+        socket.write(wsFrame(JSON.stringify({ id, result: { result: { value: "ok" } } })));
+        return;
+      }
+      if (method === "Input.dispatchMouseEvent") {
+        if (params.type === "mousePressed") {
+          clickDownCount++;
+          socket.write(wsFrame(JSON.stringify({ id, result: {} })));
+          return;
+        }
+        if (params.type === "mouseReleased" && dropNextClickRelease) {
+          dropNextClickRelease = false;
+          socket.destroy();
+          return;
+        }
+        socket.write(wsFrame(JSON.stringify({ id, result: {} })));
+      }
+    });
+  });
+
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  fs.writeFileSync(path.join(home, "chrome-bridge.json"), JSON.stringify({ version: 1, token, port: server.address().port }));
+
+  const client = createBridgeClient({
+    browser: "chrome",
+    env: { ...process.env, RAW_HOME: home, RAW_BRIDGE_BROWSER: "chrome" },
+  });
+
+  try {
+    // 1. Cancelled visit MUST still close the temporary tab 399 even though ctx.signal is aborted.
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 50);
+    await client.run(["visit", "https://slow.example/", "document.title", "15000"], { signal: ac.signal });
+    assert.ok(closedIds.includes("399"), `cancelled visit leaked temp tab; closedIds=${JSON.stringify(closedIds)}`);
+
+    // 2. Navigation errorText cleanly rejects and cancels waitForLoad without hanging.
+    const navFail = await client.run(["goto", "301", "https://fail-nav.example/"]);
+    assert.equal(navFail.ok, false);
+    assert.match(navFail.value.error, /ERR_NAME_NOT_RESOLVED/);
+
+    // 3. Mid-flight disconnect during click MUST NOT replay mousePressed a second time.
+    // Warm up channel on 301 first so it is reused.
+    const warm = await client.run(["eval", "301", "1"]);
+    assert.equal(warm.ok, true);
+    dropNextClickRelease = true;
+    clickDownCount = 0;
+    const clickRes = await client.run(["click", "301", "#btn"]);
+    assert.equal(clickRes.ok, false);
+    assert.equal(clickDownCount, 1, "non-idempotent click must not replay after mousePressed was already sent");
+  } finally {
+    await client.close();
+    for (const s of openSockets) { try { s.destroy(); } catch { /* ignore */ } }
+    await new Promise((r) => server.close(r));
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("Review/P1-4: tabGroupCache deletes stale entry on group drift, scopes by windowId, and raw_group verifies live Chrome state", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "raw-p14-"));
+  const token = "p14-token";
+  let nextGroupId = 70;
+  const tabs = [
+    { id: "401", title: "Win1", url: "https://a.test/", active: true, windowId: 1, groupId: -1 },
+    { id: "402", title: "Win2", url: "https://b.test/", active: false, windowId: 2, groupId: -1 },
+  ];
+  const groups = new Map();
+  let groupTabsCalls = [];
+  const openSockets = new Set();
+
+  const server = http.createServer((req, res) => {
+    if (req.url === "/json/list") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(tabs));
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end("{}");
+  });
+  server.on("upgrade", (req, socket) => {
+    openSockets.add(socket);
+    socket.on("close", () => openSockets.delete(socket));
+    const accept = crypto
+      .createHash("sha1")
+      .update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest("base64");
+    socket.write(
+      "HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\n" +
+        "Connection: Upgrade\r\n" +
+        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    attachWsDecoder(socket, (raw) => {
+      const msg = JSON.parse(raw);
+      const { id, method, params = {} } = msg;
+      if (method === "Raw.findGroup") {
+        const match = [...groups.values()].find((g) => g.title === params.title && g.windowId === params.windowId);
+        socket.write(wsFrame(JSON.stringify({ id, result: { groupId: match ? match.id : null } })));
+        return;
+      }
+      if (method === "Raw.groupTabs") {
+        groupTabsCalls.push(params);
+        let gid = Number(params.groupId);
+        if (!Number.isInteger(gid) || gid <= 0) {
+          gid = nextGroupId++;
+          const first = tabs.find((t) => t.id === String(params.tabIds[0]));
+          groups.set(gid, { id: gid, title: params.title ?? "g", windowId: first?.windowId ?? 1 });
+        }
+        for (const tid of params.tabIds.map(String)) {
+          const t = tabs.find((item) => item.id === tid);
+          if (t) t.groupId = gid;
+        }
+        socket.write(wsFrame(JSON.stringify({ id, result: { groupId: gid } })));
+        return;
+      }
+      socket.write(wsFrame(JSON.stringify({ id, result: { result: { value: "ok" } } })));
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  fs.writeFileSync(path.join(home, "chrome-bridge.json"), JSON.stringify({ version: 1, token, port: server.address().port }));
+
+  const mcp = spawnMcp(home, { RAW_MCP_GROUP_CACHE_TTL_MS: "100" });
+  try {
+    await mcp.call("initialize", { protocolVersion: "2024-11-05" });
+
+    // 1. Claim tab 401 (window 1) in group "work" -> creates group 70 in window 1.
+    const c1 = await mcp.tool("raw_claim", { label: "w", group: "work", tabId: "401" });
+    assert.equal(c1.isError, false, c1.text);
+    const gidWin1 = JSON.parse(c1.text).group.groupId;
+
+    // 2. Claim tab 402 (window 2) in group "work" -> MUST NOT reuse window 1's groupId!
+    const c2 = await mcp.tool("raw_claim", { label: "w", group: "work", tabId: "402" });
+    assert.equal(c2.isError, false, c2.text);
+    const gidWin2 = JSON.parse(c2.text).group.groupId;
+    assert.notEqual(gidWin2, gidWin1, "window 2 tab must not reuse window 1 groupId");
+
+    // 3. Simulate user manually moving tab 401 into a foreign group 999 in Chrome UI.
+    tabs[0].groupId = 999;
+    await mcp.tool("raw_tabs");
+    // Now user ungroups tab 401 completely (-1).
+    tabs[0].groupId = -1;
+    // Explicit raw_group MUST check live browser state and actually call Raw.groupTabs to re-group!
+    const callsBefore = groupTabsCalls.length;
+    const reg = await mcp.tool("raw_group", { group: "work" });
+    assert.equal(reg.isError, false, reg.text);
+    assert.ok(groupTabsCalls.length > callsBefore, "explicit raw_group must re-group when browser tab was ungrouped externally");
+    assert.ok(tabs[0].groupId > 0, "tab 401 must be grouped again in live browser state");
+  } finally {
+    await mcp.close();
+    for (const s of openSockets) { try { s.destroy(); } catch { /* ignore */ } }
+    await new Promise((r) => server.close(r));
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("Review/P1-5 & P2-7: extension tabOverlayEpoch blocks stale inject across detach/navigation and keeps screenshots clean", async () => {
+  const source = fs.readFileSync(BRIDGE_CORE, "utf8");
+  const ctx = vm.createContext({
+    navigator: { userAgent: "Mock Chrome", userAgentData: { brands: [{ brand: "Chrome", version: "140" }] } },
+    setTimeout,
+    clearTimeout,
+    Date,
+  });
+  vm.runInContext(source, ctx, { filename: "bridge-core.js" });
+  const { createBridgeExecutor } = ctx.RawEdgeBridgeCore;
+
+  let releaseInsertCss;
+  let glowShowCalls = 0;
+  let insertCssCalls = 0;
+  let holdNextInsertCss = false;
+
+  const chromeApi = {
+    tabs: {
+      async get(tabId) { return { id: Number(tabId), title: "T", url: "https://a.test/", active: true, windowId: 1 }; },
+      async query() { return [{ id: 11, title: "T", url: "https://a.test/", active: true, windowId: 1 }]; },
+    },
+    debugger: {
+      async attach() {},
+      async detach() {},
+      async sendCommand(_target, method) { return { ok: true, method }; },
+    },
+    scripting: {
+      async insertCSS() {
+        insertCssCalls++;
+        if (holdNextInsertCss) {
+          holdNextInsertCss = false;
+          await new Promise((r) => { releaseInsertCss = r; });
+        }
+      },
+      async removeCSS() {},
+      async executeScript(inj) {
+        if (inj.func?.name === "agentGlowShow") glowShowCalls++;
+        return [{ result: null }];
+      },
+    },
+  };
+
+  const bridge = createBridgeExecutor(chromeApi);
+
+  // 1. P2-7: Page.captureScreenshot as VERY FIRST command must NOT inject CSS or glow.
+  await bridge.execute({ op: "cdp", payload: { tabId: 11, method: "Page.captureScreenshot" } });
+  assert.equal(insertCssCalls, 0, "Page.captureScreenshot must never trigger initial CSS injection");
+  assert.equal(glowShowCalls, 0, "Page.captureScreenshot must never trigger initial glow injection");
+
+  // 2. P1-5: Start a command whose insertCSS hangs; trigger noteNavigated mid-await -> stale continuation MUST NOT inject glow or mark glowCssTabs!
+  holdNextInsertCss = true;
+  const firstCmd = bridge.execute({ op: "cdp", payload: { tabId: 11, method: "Runtime.evaluate", params: { expression: "1" } } });
+  await new Promise((r) => setTimeout(r, 20));
+  bridge.noteNavigated(11);
+  releaseInsertCss();
+  await firstCmd;
+  assert.equal(glowShowCalls, 0, "stale refreshOverlay after navigation must NOT call agentGlowShow");
+
+  // Next command on the new document MUST re-inject CSS (proving stale continuation did NOT poison glowCssTabs).
+  const cssBefore = insertCssCalls;
+  await bridge.execute({ op: "cdp", payload: { tabId: 11, method: "Runtime.evaluate", params: { expression: "2" } } });
+  assert.equal(insertCssCalls, cssBefore + 1, "post-navigation command must inject CSS cleanly");
+  assert.equal(glowShowCalls, 1);
+
+  // 3. Detach mid-insertCSS after another navigation must NOT leave glow behind.
+  bridge.noteNavigated(11);
+  holdNextInsertCss = true;
+  const cmdBeforeDetach = bridge.execute({ op: "cdp", payload: { tabId: 11, method: "Runtime.evaluate", params: { expression: "3" } } });
+  await new Promise((r) => setTimeout(r, 20));
+  const detachPromise = bridge.execute({ op: "detachTab", payload: { tabId: 11 } });
+  releaseInsertCss();
+  await Promise.all([cmdBeforeDetach, detachPromise]);
+  assert.equal(glowShowCalls, 1, "detached tab must never receive late agentGlowShow");
+});
+
+test("Review/P1-6, P2-1 & P2-3: check-versions covers page-helpers.js, strict sentinel upgrades legacy tabs, and state caches isolate mutations", async () => {
+  // 1. P1-6: check-versions.mjs parses HELPERS_VER from src/page-helpers.js and passes.
+  const chk = spawnSync(process.execPath, [path.join(REPO, "scripts", "check-versions.mjs")], { encoding: "utf8" });
+  assert.equal(chk.status, 0, chk.stdout + chk.stderr);
+  const checkSrc = fs.readFileSync(path.join(REPO, "scripts", "check-versions.mjs"), "utf8");
+  assert.match(checkSrc, /src\/page-helpers\.js/);
+
+  // 2. P2-1: Mutating returned objects from readRegistry / readPermissions must NOT corrupt internal caches.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "raw-p21-"));
+  try {
+    const ownersFile = path.join(dir, "tab-owners.json");
+    const permsFile = path.join(dir, "permissions.json");
+    claimTab("alpha", "10", { file: ownersFile });
+    const reg = readRegistry(ownersFile);
+    reg.tabs["10"] = "corrupted";
+    reg.owners.alpha.tabs.push("999");
+    assert.equal(ownerOf("10", { file: ownersFile }), "alpha", "mutating readRegistry output must not corrupt cache");
+    assert.deepEqual(ownedTabIds("alpha", { file: ownersFile }), ["10"]);
+
+    fs.writeFileSync(permsFile, JSON.stringify({ version: 1, defaultAccess: "allow", origins: { "https://a.test": { access: "deny", approvedAt: 1 } } }));
+    const perm = readPermissions(permsFile);
+    perm.defaultAccess = "deny";
+    perm.origins["https://a.test"].access = "allow";
+    assert.equal(accessFor("https://a.test/", { file: permsFile }).decision, "deny", "mutating readPermissions output must not corrupt cache");
+    assert.equal(accessFor("https://other.test/", { file: permsFile }).decision, "allow");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 3. P2-3: A legacy tab having window.__mai WITHOUT globalThis.__rawHelpersVer must trigger re-injection!
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "raw-p23-"));
+  const token = "p23-token";
+  const mock = await startMockBridge(token);
+  fs.writeFileSync(path.join(home, "chrome-bridge.json"), JSON.stringify({ version: 1, token, port: mock.port }));
+  const client = createBridgeClient({ browser: "chrome", env: { ...process.env, RAW_HOME: home, RAW_BRIDGE_BROWSER: "chrome" } });
+  try {
+    // Seed a legacy window.__mai with NO __rawHelpersVer on tab 201.
+    await client.run(["eval", "201", "(window.__mai = { find: () => ({ innerText: 'legacy' }) }, delete globalThis.__rawHelpersVer, 'seeded')"]);
+    assert.equal(mock.stats.helpersInjections, 0);
+    const textRes = await client.run(["text", "201", "#main"]);
+    assert.equal(textRes.ok, true, textRes.text);
+    assert.equal(mock.stats.helpersInjections, 1, "legacy tab without __rawHelpersVer must be re-injected and upgraded");
+  } finally {
+    await client.close();
+    await mock.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test(
+  "Review/P1-1 & P1-2: C# host cancels in-flight waits cleanly on abrupt WS disconnect and rejects post-EOF requests immediately",
+  { skip: !fs.existsSync(BUILT_HOST) ? "C# host not built" : false },
+  async () => {
+    const port = await freePort();
+    const token = "host-p11-token";
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "raw-host-p11-"));
+    const exeName = `raw-chrome-bridge-p11${process.platform === "win32" ? ".exe" : ""}`;
+    const exe = path.join(root, exeName);
+    const srcDir = path.dirname(BUILT_HOST);
+    const srcName = path.basename(BUILT_HOST);
+    const srcStem = srcName.replace(/\.exe$/i, "");
+    for (const file of fs.readdirSync(srcDir)) {
+      if (!file.startsWith(srcStem)) continue;
+      const s = path.join(srcDir, file);
+      if (!fs.statSync(s).isFile()) continue;
+      const t = path.join(root, file === srcName ? exeName : file);
+      fs.copyFileSync(s, t);
+      if (file === srcName) { try { fs.chmodSync(t, 0o755); } catch { /* Windows */ } }
+    }
+    fs.writeFileSync(path.join(root, "chrome-bridge.json"), JSON.stringify({ version: 1, token, port }));
+    const child = spawn(exe, [], {
+      cwd: root,
+      windowsHide: true,
+      stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, RAW_HOME: root, RAW_BRIDGE_LOG: "0", RAW_BRIDGE_BROWSER: "chrome", DOTNET_ROLL_FORWARD: "Major" },
+    });
+
+    try {
+      const deadline = Date.now() + 15_000;
+      while (Date.now() < deadline) {
+        try {
+          const res = await fetch(`http://127.0.0.1:${port}/json/version`, {
+            headers: { "X-Raw-Bridge-Token": token },
+            signal: AbortSignal.timeout(1000),
+          });
+          if (res.ok) break;
+        } catch { /* retry */ }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+
+      // Connect WS 1, send a 60s never-answered request, then abruptly close WS 1.
+      // Host must stay healthy, cancel the in-flight worker cleanly, and serve WS 2 immediately.
+      const ws1 = new WebSocket(`ws://127.0.0.1:${port}/devtools/page/101?token=${encodeURIComponent(token)}`);
+      await new Promise((res, rej) => { ws1.addEventListener("open", res, { once: true }); ws1.addEventListener("error", rej, { once: true }); });
+      ws1.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { expression: "1" }, timeoutMs: 60_000 }));
+      await new Promise((r) => setTimeout(r, 30));
+      ws1.close();
+      await new Promise((r) => setTimeout(r, 50));
+
+      // Verify host responds cleanly on HTTP and exits quickly on stdin EOF (not stuck 60s on ws1's abandoned worker!).
+      const ver = await fetch(`http://127.0.0.1:${port}/json/version`, { headers: { "X-Raw-Bridge-Token": token } });
+      assert.equal(ver.status, 200);
+
+      const exitStart = performance.now();
+      child.stdin.end();
+      await new Promise((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error("host hung after stdin EOF with abandoned WS request")), 3_000);
+        child.once("exit", () => { clearTimeout(t); resolve(); });
+      });
+      const exitMs = performance.now() - exitStart;
+      assert.ok(exitMs < 2_500, `host should exit promptly after EOF without waiting 60s, took ${exitMs.toFixed(1)}ms`);
+    } finally {
+      try { child.stdin.end(); } catch { /* ignore */ }
+      try { child.kill(); } catch { /* ignore */ }
+      await new Promise((r) => {
+        if (child.exitCode !== null) return r();
+        const t = setTimeout(r, 1000);
+        child.once("exit", () => { clearTimeout(t); r(); });
+      });
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);

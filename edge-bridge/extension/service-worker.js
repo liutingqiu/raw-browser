@@ -20,7 +20,10 @@ function profileIdentity() {
     }
     const email = await profileEmail();
     return { profileId, email };
-  })();
+  })().catch((error) => {
+    identityPromise = undefined;
+    throw error;
+  });
   return identityPromise;
 }
 
@@ -109,18 +112,23 @@ function connect() {
   setTimeout(() => {
     if (nativePort === port) reconnectDelay = 1000;
   }, 5000);
-  profileIdentity().then((identity) => {
-    if (nativePort !== port) return;
-    post({
-      kind: "hello",
-      extensionId: chrome.runtime.id,
-      version: chrome.runtime.getManifest().version,
-      protocolVersion: "1",
-      userAgent: navigator.userAgent,
-      profileId: identity.profileId,
-      email: identity.email,
+  profileIdentity()
+    .then((identity) => {
+      if (nativePort !== port) return;
+      post({
+        kind: "hello",
+        extensionId: chrome.runtime.id,
+        version: chrome.runtime.getManifest().version,
+        protocolVersion: "1",
+        userAgent: navigator.userAgent,
+        profileId: identity.profileId,
+        email: identity.email,
+      });
+    })
+    .catch((error) => {
+      if (nativePort !== port) return;
+      post({ kind: "bridgeWarning", message: `profileIdentity failed: ${String(error?.message ?? error)}` });
     });
-  });
 }
 
 // The host process only lives while a native port is open, and an idle service
@@ -215,11 +223,11 @@ chrome.debugger.onDetach.addListener((source) => {
 });
 
 chrome.tabs.onCreated.addListener(async (tab) => {
-  if (bridge.shouldEmitTargetEvents()) {
-    post({ kind: "browserEvent", method: "Target.targetCreated", params: { targetInfo: RawEdgeBridgeCore.targetInfo(tab) } });
-  }
-  if (bridge.shouldAutoAttach()) {
-    try {
+  try {
+    if (bridge.shouldEmitTargetEvents()) {
+      post({ kind: "browserEvent", method: "Target.targetCreated", params: { targetInfo: RawEdgeBridgeCore.targetInfo(tab) } });
+    }
+    if (bridge.shouldAutoAttach()) {
       await bridge.ensureAttached(tab.id);
       post({
         kind: "browserEvent",
@@ -230,9 +238,9 @@ chrome.tabs.onCreated.addListener(async (tab) => {
           waitingForDebugger: false,
         },
       });
-    } catch (error) {
-      post({ kind: "bridgeWarning", message: String(error?.message ?? error) });
     }
+  } catch (error) {
+    post({ kind: "bridgeWarning", message: String(error?.message ?? error) });
   }
 });
 
@@ -262,19 +270,23 @@ chrome.downloads.onCreated.addListener((item) => {
 
 chrome.downloads.onChanged.addListener(async (delta) => {
   if (!delta.state && !delta.bytesReceived && !delta.filename) return;
-  const [item] = await chrome.downloads.search({ id: delta.id });
-  if (!item) return;
-  post({
-    kind: "browserEvent",
-    method: "Browser.downloadProgress",
-    params: {
-      guid: String(item.id),
-      state: item.state === "complete" ? "completed" : item.state === "interrupted" ? "canceled" : "inProgress",
-      receivedBytes: item.bytesReceived ?? 0,
-      totalBytes: item.totalBytes ?? 0,
-      filePath: item.filename,
-    },
-  });
+  try {
+    const [item] = await chrome.downloads.search({ id: delta.id });
+    if (!item) return;
+    post({
+      kind: "browserEvent",
+      method: "Browser.downloadProgress",
+      params: {
+        guid: String(item.id),
+        state: item.state === "complete" ? "completed" : item.state === "interrupted" ? "canceled" : "inProgress",
+        receivedBytes: item.bytesReceived ?? 0,
+        totalBytes: item.totalBytes ?? 0,
+        filePath: item.filename,
+      },
+    });
+  } catch (error) {
+    post({ kind: "bridgeWarning", message: String(error?.message ?? error) });
+  }
 });
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {

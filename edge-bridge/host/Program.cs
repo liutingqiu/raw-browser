@@ -285,69 +285,186 @@ static string ParseNewTabUrl(string? queryString)
 
 static async Task PumpPageSocket(WebSocket socket, Guid connection, string tabId, NativeChannel native)
 {
-    while (socket.State == WebSocketState.Open)
+    const int MaxInFlight = 64;
+    using var gate = new SemaphoreSlim(MaxInFlight, MaxInFlight);
+    using var socketCts = new CancellationTokenSource();
+    var activeTasks = new ConcurrentDictionary<Task, byte>();
+    var receiveBuffer = new byte[64 * 1024];
+
+    try
     {
-        var message = await ReceiveJson(socket);
-        if (message is null) break;
-        var id = message["id"]?.DeepClone();
-        var method = message["method"]?.GetValue<string>();
-        if (id is null || string.IsNullOrEmpty(method)) continue;
-        var timeoutMs = message["timeoutMs"]?.GetValue<int>() ?? 60_000;
-        try
+        while (socket.State == WebSocketState.Open)
         {
-            var parameters = message["params"]?.DeepClone() ?? new JsonObject();
-            var result = method.StartsWith("Target.", StringComparison.Ordinal) ||
-                method.StartsWith("Browser.", StringComparison.Ordinal)
-                ? await native.BrowserRequestAsync(method, parameters, tabId: tabId, timeoutMs: timeoutMs)
-                : await native.RequestAsync("cdp", new JsonObject {
-                    ["tabId"] = tabId,
-                    ["method"] = method,
-                    ["params"] = parameters,
-                    ["timeoutMs"] = timeoutMs,
-                }, timeoutMs);
-            native.SendPage(connection, new JsonObject { ["id"] = id, ["result"] = result?.DeepClone() ?? new JsonObject() });
+            JsonObject? message;
+            try
+            {
+                message = await ReceiveJson(socket, receiveBuffer);
+            }
+            catch (Exception parseError) when (parseError is JsonException or InvalidOperationException or FormatException)
+            {
+                continue;
+            }
+            if (message is null) break;
+
+            JsonNode? id = null;
+            string? method;
+            int timeoutMs;
+            JsonNode parameters;
+            try
+            {
+                id = message["id"]?.DeepClone();
+                method = message["method"]?.GetValue<string>();
+                if (id is null || string.IsNullOrEmpty(method)) continue;
+                timeoutMs = message["timeoutMs"]?.GetValue<int>() ?? 60_000;
+                if (timeoutMs <= 0) timeoutMs = 60_000;
+                parameters = message["params"]?.DeepClone() ?? new JsonObject();
+            }
+            catch (Exception fieldError) when (fieldError is JsonException or InvalidOperationException or FormatException)
+            {
+                if (id is not null) await native.SendPageAsync(connection, ErrorReply(id, fieldError.Message));
+                continue;
+            }
+
+            await gate.WaitAsync(socketCts.Token);
+            var ct = socketCts.Token;
+            var worker = Task.Run(async () =>
+            {
+                try
+                {
+                    var result = method.StartsWith("Target.", StringComparison.Ordinal) ||
+                        method.StartsWith("Browser.", StringComparison.Ordinal)
+                        ? await native.BrowserRequestAsync(method, parameters, tabId: tabId, timeoutMs: timeoutMs, cancellationToken: ct)
+                        : await native.RequestAsync("cdp", new JsonObject {
+                            ["tabId"] = tabId,
+                            ["method"] = method,
+                            ["params"] = parameters,
+                            ["timeoutMs"] = timeoutMs,
+                        }, timeoutMs, ct);
+                    await native.SendPageAsync(connection, new JsonObject { ["id"] = id.DeepClone(), ["result"] = result?.DeepClone() ?? new JsonObject() });
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    // WebSocket disconnected; abort in-flight wait cleanly.
+                }
+                catch (Exception error)
+                {
+                    await native.SendPageAsync(connection, ErrorReply(id, error.Message));
+                }
+                finally
+                {
+                    gate.Release();
+                }
+            });
+            activeTasks.TryAdd(worker, 0);
+            _ = worker.ContinueWith(
+                static (t, state) => ((ConcurrentDictionary<Task, byte>)state!).TryRemove(t, out _),
+                activeTasks,
+                TaskContinuationOptions.ExecuteSynchronously);
         }
-        catch (Exception error)
+    }
+    finally
+    {
+        socketCts.Cancel();
+        if (!activeTasks.IsEmpty)
         {
-            native.SendPage(connection, ErrorReply(id, error.Message));
+            await Task.WhenAll(activeTasks.Keys);
         }
     }
 }
 
 static async Task PumpBrowserSocket(WebSocket socket, Guid connection, NativeChannel native)
 {
-    while (socket.State == WebSocketState.Open)
+    const int MaxInFlight = 64;
+    using var gate = new SemaphoreSlim(MaxInFlight, MaxInFlight);
+    using var socketCts = new CancellationTokenSource();
+    var activeTasks = new ConcurrentDictionary<Task, byte>();
+    var receiveBuffer = new byte[64 * 1024];
+
+    try
     {
-        var message = await ReceiveJson(socket);
-        if (message is null) break;
-        var id = message["id"]?.DeepClone();
-        var method = message["method"]?.GetValue<string>();
-        if (id is null || string.IsNullOrEmpty(method)) continue;
-        var timeoutMs = message["timeoutMs"]?.GetValue<int>() ?? 60_000;
-        try
+        while (socket.State == WebSocketState.Open)
         {
-            var sessionId = message["sessionId"]?.GetValue<string>();
-            var payload = new JsonObject {
-                ["method"] = method,
-                ["params"] = message["params"]?.DeepClone() ?? new JsonObject(),
-                ["timeoutMs"] = timeoutMs,
-            };
-            if (!string.IsNullOrEmpty(sessionId)) payload["sessionId"] = sessionId;
-            var result = string.IsNullOrEmpty(sessionId)
-                ? await native.BrowserRequestAsync(method, payload["params"]?.DeepClone() ?? new JsonObject(), timeoutMs: timeoutMs)
-                : await native.RequestAsync("cdp", payload, timeoutMs);
-            result ??= new JsonObject();
-            native.SendBrowser(connection, new JsonObject { ["id"] = id, ["result"] = result });
+            JsonObject? message;
+            try
+            {
+                message = await ReceiveJson(socket, receiveBuffer);
+            }
+            catch (Exception parseError) when (parseError is JsonException or InvalidOperationException or FormatException)
+            {
+                continue;
+            }
+            if (message is null) break;
+
+            JsonNode? id = null;
+            string? method;
+            string? sessionId;
+            int timeoutMs;
+            JsonNode parameters;
+            try
+            {
+                id = message["id"]?.DeepClone();
+                method = message["method"]?.GetValue<string>();
+                if (id is null || string.IsNullOrEmpty(method)) continue;
+                timeoutMs = message["timeoutMs"]?.GetValue<int>() ?? 60_000;
+                if (timeoutMs <= 0) timeoutMs = 60_000;
+                sessionId = message["sessionId"]?.GetValue<string>();
+                parameters = message["params"]?.DeepClone() ?? new JsonObject();
+            }
+            catch (Exception fieldError) when (fieldError is JsonException or InvalidOperationException or FormatException)
+            {
+                if (id is not null) await native.SendBrowserAsync(connection, ErrorReply(id, fieldError.Message));
+                continue;
+            }
+
+            await gate.WaitAsync(socketCts.Token);
+            var ct = socketCts.Token;
+            var worker = Task.Run(async () =>
+            {
+                try
+                {
+                    var payload = new JsonObject {
+                        ["method"] = method,
+                        ["params"] = parameters,
+                        ["timeoutMs"] = timeoutMs,
+                    };
+                    if (!string.IsNullOrEmpty(sessionId)) payload["sessionId"] = sessionId;
+                    var result = string.IsNullOrEmpty(sessionId)
+                        ? await native.BrowserRequestAsync(method, parameters, timeoutMs: timeoutMs, cancellationToken: ct)
+                        : await native.RequestAsync("cdp", payload, timeoutMs, ct);
+                    await native.SendBrowserAsync(connection, new JsonObject { ["id"] = id.DeepClone(), ["result"] = result?.DeepClone() ?? new JsonObject() });
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    // WebSocket disconnected; abort in-flight wait cleanly.
+                }
+                catch (Exception error)
+                {
+                    await native.SendBrowserAsync(connection, ErrorReply(id, error.Message));
+                }
+                finally
+                {
+                    gate.Release();
+                }
+            });
+            activeTasks.TryAdd(worker, 0);
+            _ = worker.ContinueWith(
+                static (t, state) => ((ConcurrentDictionary<Task, byte>)state!).TryRemove(t, out _),
+                activeTasks,
+                TaskContinuationOptions.ExecuteSynchronously);
         }
-        catch (Exception error)
+    }
+    finally
+    {
+        socketCts.Cancel();
+        if (!activeTasks.IsEmpty)
         {
-            native.SendBrowser(connection, ErrorReply(id, error.Message));
+            await Task.WhenAll(activeTasks.Keys);
         }
     }
 }
 
 static JsonObject ErrorReply(JsonNode id, string message) => new() {
-    ["id"] = id,
+    ["id"] = id.DeepClone(),
     ["error"] = new JsonObject { ["code"] = -32000, ["message"] = message },
 };
 
@@ -371,25 +488,36 @@ static async Task<bool> WaitForPortAsync(int port, TimeSpan timeout)
     }
 }
 
-static async Task<JsonObject?> ReceiveJson(WebSocket socket)
+static async Task<JsonObject?> ReceiveJson(WebSocket socket, byte[]? sharedBuffer = null)
 {
     using var stream = new MemoryStream();
-    var buffer = new byte[64 * 1024];
+    var buffer = sharedBuffer ?? new byte[64 * 1024];
     while (true)
     {
-        var read = await socket.ReceiveAsync(buffer, CancellationToken.None);
+        WebSocketReceiveResult read;
+        try
+        {
+            read = await socket.ReceiveAsync(buffer, CancellationToken.None);
+        }
+        catch (WebSocketException)
+        {
+            return null;
+        }
         if (read.MessageType == WebSocketMessageType.Close) return null;
         stream.Write(buffer, 0, read.Count);
         if (stream.Length > 64 * 1024 * 1024) throw new InvalidOperationException("bridge message exceeded 64 MB");
         if (read.EndOfMessage) break;
     }
-    return JsonNode.Parse(stream.ToArray())?.AsObject();
+    var parsed = JsonNode.Parse(stream.ToArray());
+    if (parsed is not JsonObject obj) throw new JsonException("expected JSON object");
+    return obj;
 }
 
 sealed class SocketRegistration(string? tabId, WebSocket socket)
 {
     public string? TabId { get; } = tabId;
     public WebSocket Socket { get; } = socket;
+    public SemaphoreSlim SendLock { get; } = new(1, 1);
     public Channel<string> Outbox { get; } = Channel.CreateBounded<string>(
         new BoundedChannelOptions(2048)
         {
@@ -397,6 +525,28 @@ sealed class SocketRegistration(string? tabId, WebSocket socket)
             SingleReader = true,
             SingleWriter = false,
         });
+
+    public async Task<bool> SendTextAsync(string text)
+    {
+        if (Socket.State != WebSocketState.Open) return false;
+        var bytes = Encoding.UTF8.GetBytes(text);
+        await SendLock.WaitAsync();
+        try
+        {
+            if (Socket.State != WebSocketState.Open) return false;
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await Socket.SendAsync(bytes, WebSocketMessageType.Text, true, cts.Token);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            SendLock.Release();
+        }
+    }
 }
 
 sealed class NativeChannel(Stream input, Stream output, string browserKind, Action<string> log)
@@ -405,6 +555,7 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
     readonly ConcurrentDictionary<Guid, SocketRegistration> pageSockets = new();
     readonly ConcurrentDictionary<Guid, SocketRegistration> browserSockets = new();
     readonly SemaphoreSlim outputLock = new(1, 1);
+    int nativeClosed;
     public string? ExtensionVersion { get; private set; }
     public string? ExtensionUserAgent { get; private set; }
     public string? ExtensionProtocol { get; private set; }
@@ -434,17 +585,7 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
     {
         await foreach (var text in registration.Outbox.Reader.ReadAllAsync())
         {
-            if (registration.Socket.State != WebSocketState.Open) break;
-            var bytes = Encoding.UTF8.GetBytes(text);
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            try
-            {
-                await registration.Socket.SendAsync(bytes, WebSocketMessageType.Text, true, cts.Token);
-            }
-            catch
-            {
-                break;
-            }
+            if (!await registration.SendTextAsync(text)) break;
         }
         registration.Outbox.Writer.TryComplete();
     }
@@ -462,29 +603,65 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
         }
     }
 
-    public void SendPage(Guid id, JsonNode message)
+    public Task SendPageAsync(Guid id, JsonNode message)
     {
-        if (pageSockets.TryGetValue(id, out var registration)) registration.Outbox.Writer.TryWrite(message.ToJsonString());
+        if (pageSockets.TryGetValue(id, out var registration))
+        {
+            return registration.SendTextAsync(message.ToJsonString());
+        }
+        return Task.CompletedTask;
     }
 
-    public void SendBrowser(Guid id, JsonNode message)
+    public Task SendBrowserAsync(Guid id, JsonNode message)
     {
-        if (browserSockets.TryGetValue(id, out var registration)) registration.Outbox.Writer.TryWrite(message.ToJsonString());
+        if (browserSockets.TryGetValue(id, out var registration))
+        {
+            return registration.SendTextAsync(message.ToJsonString());
+        }
+        return Task.CompletedTask;
     }
 
-    public async Task<JsonNode?> RequestAsync(string op, JsonObject payload, int timeoutMs = 30_000)
+    void FailAllPending(Exception error)
     {
+        Interlocked.Exchange(ref nativeClosed, 1);
+        foreach (var kvp in pending)
+        {
+            if (pending.TryRemove(kvp.Key, out var completion))
+            {
+                completion.TrySetException(error);
+            }
+        }
+    }
+
+    public async Task<JsonNode?> RequestAsync(string op, JsonObject payload, int timeoutMs = 30_000, CancellationToken cancellationToken = default)
+    {
+        if (Volatile.Read(ref nativeClosed) != 0) throw new IOException("extension native channel closed");
         var requestId = Guid.NewGuid().ToString("N");
         var completion = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
         pending[requestId] = completion;
-        await SendNativeAsync(new JsonObject {
-            ["kind"] = "request", ["requestId"] = requestId, ["op"] = op, ["payload"] = payload,
-        });
-        try { return await completion.Task.WaitAsync(TimeSpan.FromMilliseconds(timeoutMs)); }
-        finally { pending.TryRemove(requestId, out _); }
+        // Full memory barrier paired with Interlocked.Exchange in FailAllPending prevents
+        // StoreLoad reordering on x64 and ARM64 and guarantees we never write after EOF.
+        if (Interlocked.CompareExchange(ref nativeClosed, 0, 0) != 0)
+        {
+            pending.TryRemove(requestId, out _);
+            if (completion.Task.IsFaulted) _ = completion.Task.Exception;
+            throw new IOException("extension native channel closed");
+        }
+        try
+        {
+            await SendNativeAsync(new JsonObject {
+                ["kind"] = "request", ["requestId"] = requestId, ["op"] = op, ["payload"] = payload,
+            });
+            return await completion.Task.WaitAsync(TimeSpan.FromMilliseconds(timeoutMs), cancellationToken);
+        }
+        finally
+        {
+            pending.TryRemove(requestId, out _);
+            if (completion.Task.IsFaulted) _ = completion.Task.Exception;
+        }
     }
 
-    public async Task<JsonNode?> BrowserRequestAsync(string method, JsonNode parameters, string? tabId = null, int timeoutMs = 60_000)
+    public async Task<JsonNode?> BrowserRequestAsync(string method, JsonNode parameters, string? tabId = null, int timeoutMs = 60_000, CancellationToken cancellationToken = default)
     {
         var payload = new JsonObject {
             ["method"] = method,
@@ -494,14 +671,14 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
         if (!string.IsNullOrEmpty(tabId)) payload["tabId"] = tabId;
         try
         {
-            return await RequestAsync("browserCdp", payload, timeoutMs);
+            return await RequestAsync("browserCdp", payload, timeoutMs, cancellationToken);
         }
         catch (InvalidOperationException error) when (error.Message.Contains("unsupported bridge operation: browserCdp", StringComparison.Ordinal)) {
-            return await LegacyBrowserRequestAsync(method, parameters, tabId);
+            return await LegacyBrowserRequestAsync(method, parameters, tabId, cancellationToken);
         }
     }
 
-    async Task<JsonNode?> LegacyBrowserRequestAsync(string method, JsonNode parameters, string? tabId)
+    async Task<JsonNode?> LegacyBrowserRequestAsync(string method, JsonNode parameters, string? tabId, CancellationToken cancellationToken = default)
     {
         var args = parameters.AsObject();
         switch (method)
@@ -510,14 +687,14 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
                 var tab = await RequestAsync("createTab", new JsonObject {
                     ["url"] = args["url"]?.GetValue<string>() ?? "about:blank",
                     ["active"] = args["background"]?.GetValue<bool>() != true,
-                });
+                }, cancellationToken: cancellationToken);
                 return new JsonObject { ["targetId"] = tab?["id"]?.DeepClone() };
             }
             case "Target.closeTarget":
-                await RequestAsync("closeTab", new JsonObject { ["tabId"] = args["targetId"]?.DeepClone() ?? tabId });
+                await RequestAsync("closeTab", new JsonObject { ["tabId"] = args["targetId"]?.DeepClone() ?? tabId }, cancellationToken: cancellationToken);
                 return new JsonObject { ["success"] = true };
             case "Target.activateTarget":
-                await RequestAsync("activateTab", new JsonObject { ["tabId"] = args["targetId"]?.DeepClone() ?? tabId });
+                await RequestAsync("activateTab", new JsonObject { ["tabId"] = args["targetId"]?.DeepClone() ?? tabId }, cancellationToken: cancellationToken);
                 return new JsonObject();
             case "Target.attachToTarget": {
                 var targetId = args["targetId"]?.GetValue<string>() ?? tabId ?? throw new InvalidOperationException("Target.attachToTarget requires targetId");
@@ -537,7 +714,7 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
             case "Browser.getVersion":
                 return new JsonObject { ["product"] = "RawBridge/legacy-extension", ["protocolVersion"] = "1.3" };
             case "Target.getTargets": {
-                var tabs = await RequestAsync("listTabs", new JsonObject());
+                var tabs = await RequestAsync("listTabs", new JsonObject(), cancellationToken: cancellationToken);
                 var infos = new JsonArray();
                 foreach (var tab in tabs?.AsArray() ?? [])
                 {
@@ -554,7 +731,7 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
             }
             case "Target.getTargetInfo": {
                 var wanted = args["targetId"]?.GetValue<string>() ?? tabId;
-                var tabs = await RequestAsync("listTabs", new JsonObject());
+                var tabs = await RequestAsync("listTabs", new JsonObject(), cancellationToken: cancellationToken);
                 var tab = tabs?.AsArray().FirstOrDefault(item => item?["id"]?.GetValue<string>() == wanted)
                     ?? throw new InvalidOperationException($"No tab with id: {wanted}");
                 return new JsonObject { ["targetInfo"] = new JsonObject {
@@ -568,7 +745,7 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
             default: {
                 var selected = tabId;
                 if (string.IsNullOrEmpty(selected)) {
-                    var tabs = await RequestAsync("listTabs", new JsonObject());
+                    var tabs = await RequestAsync("listTabs", new JsonObject(), cancellationToken: cancellationToken);
                     selected = tabs?.AsArray().FirstOrDefault(tab => tab?["active"]?.GetValue<bool>() == true)?["id"]?.GetValue<string>()
                         ?? tabs?.AsArray().FirstOrDefault()?["id"]?.GetValue<string>();
                 }
@@ -577,7 +754,7 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
                     ["tabId"] = selected,
                     ["method"] = method,
                     ["params"] = parameters.DeepClone(),
-                });
+                }, cancellationToken: cancellationToken);
             }
         }
     }
@@ -585,71 +762,109 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
     public async Task ReadLoopAsync()
     {
         var sizeBytes = new byte[4];
-        while (await ReadExactlyOrEof(input, sizeBytes)) {
-            var length = BitConverter.ToInt32(sizeBytes, 0);
-            if (length <= 0 || length > 64 * 1024 * 1024) throw new InvalidOperationException("invalid native message length");
-            var payload = new byte[length];
-            if (!await ReadExactlyOrEof(input, payload)) break;
-            var message = JsonNode.Parse(payload)?.AsObject();
-            if (message is null) continue;
-            var kind = message["kind"]?.GetValue<string>();
-            if (kind == "hello") {
-                ExtensionVersion = message["version"]?.GetValue<string>();
-                ExtensionUserAgent = message["userAgent"]?.GetValue<string>();
-                ExtensionProtocol = message["protocolVersion"]?.GetValue<string>();
-                ProfileId = message["profileId"]?.GetValue<string>();
-                AccountEmail = message["email"]?.GetValue<string>();
-                if (string.IsNullOrEmpty(AccountEmail))
+        try
+        {
+            while (await ReadExactlyOrEof(input, sizeBytes))
+            {
+                var length = BitConverter.ToInt32(sizeBytes, 0);
+                if (length <= 0 || length > 64 * 1024 * 1024) throw new InvalidOperationException("invalid native message length");
+                var payload = new byte[length];
+                if (!await ReadExactlyOrEof(input, payload)) break;
+                JsonObject? message;
+                try
                 {
-                    AccountEmail = SessionTable.LookupChromeEmail(ProfileId, browserKind);
-                    if (!string.IsNullOrEmpty(AccountEmail)) message["email"] = AccountEmail;
+                    message = JsonNode.Parse(payload)?.AsObject();
                 }
-                log($"extension hello version={ExtensionVersion} protocol={ExtensionProtocol} profile={ProfileId} account={AccountEmail}");
-                if (!string.IsNullOrEmpty(ExtensionProtocol) && ExtensionProtocol != "1")
+                catch (Exception parseError) when (parseError is JsonException or InvalidOperationException)
                 {
-                    log($"extension protocol {ExtensionProtocol} differs from host protocol 1");
+                    log($"ignoring malformed native JSON: {parseError.Message}");
+                    continue;
                 }
-                try { OnHello?.Invoke(message); }
-                catch (Exception error) { log($"session update failed: {error.Message}"); }
-            } else if (kind == "response") {
-                var requestId = message["requestId"]?.GetValue<string>();
-                if (requestId is not null && pending.TryRemove(requestId, out var completion)) {
-                    if (message["ok"]?.GetValue<bool>() == true) completion.TrySetResult(message["result"]?.DeepClone());
-                    else completion.TrySetException(new InvalidOperationException(message["error"]?.GetValue<string>() ?? "extension request failed"));
+                if (message is null) continue;
+                try
+                {
+                    var kind = message["kind"]?.GetValue<string>();
+                    if (kind == "hello")
+                    {
+                        ExtensionVersion = message["version"]?.GetValue<string>();
+                        ExtensionUserAgent = message["userAgent"]?.GetValue<string>();
+                        ExtensionProtocol = message["protocolVersion"]?.GetValue<string>();
+                        ProfileId = message["profileId"]?.GetValue<string>();
+                        AccountEmail = message["email"]?.GetValue<string>();
+                        if (string.IsNullOrEmpty(AccountEmail))
+                        {
+                            AccountEmail = SessionTable.LookupChromeEmail(ProfileId, browserKind);
+                            if (!string.IsNullOrEmpty(AccountEmail)) message["email"] = AccountEmail;
+                        }
+                        log($"extension hello version={ExtensionVersion} protocol={ExtensionProtocol} profile={ProfileId} account={AccountEmail}");
+                        if (!string.IsNullOrEmpty(ExtensionProtocol) && ExtensionProtocol != "1")
+                        {
+                            log($"extension protocol {ExtensionProtocol} differs from host protocol 1");
+                        }
+                        try { OnHello?.Invoke(message); }
+                        catch (Exception error) { log($"session update failed: {error.Message}"); }
+                    }
+                    else if (kind == "response")
+                    {
+                        var requestId = message["requestId"]?.GetValue<string>();
+                        if (requestId is not null && pending.TryRemove(requestId, out var completion))
+                        {
+                            if (message["ok"]?.GetValue<bool>() == true) completion.TrySetResult(message["result"]?.DeepClone());
+                            else completion.TrySetException(new InvalidOperationException(message["error"]?.GetValue<string>() ?? "extension request failed"));
+                        }
+                    }
+                    else if (kind == "event")
+                    {
+                        var tabId = message["tabId"]?.ToString();
+                        var sessionId = message["sessionId"]?.ToString();
+                        var eventPayload = new JsonObject {
+                            ["method"] = message["method"]?.DeepClone(),
+                            ["params"] = message["params"]?.DeepClone() ?? new JsonObject(),
+                        };
+                        if (!string.IsNullOrEmpty(tabId))
+                        {
+                            Enqueue(pageSockets.Values.Where(s => s.TabId == tabId), eventPayload);
+                        }
+                        if (!string.IsNullOrEmpty(sessionId))
+                        {
+                            var browserPayload = eventPayload.DeepClone().AsObject();
+                            browserPayload["sessionId"] = sessionId;
+                            Enqueue(browserSockets.Values, browserPayload);
+                        }
+                    }
+                    else if (kind == "browserEvent")
+                    {
+                        Enqueue(browserSockets.Values, new JsonObject {
+                            ["method"] = message["method"]?.DeepClone(), ["params"] = message["params"]?.DeepClone() ?? new JsonObject(),
+                        });
+                    }
+                    else if (kind == "browserSessionEvent")
+                    {
+                        Enqueue(browserSockets.Values, new JsonObject {
+                            ["sessionId"] = message["sessionId"]?.DeepClone(),
+                            ["method"] = message["method"]?.DeepClone(),
+                            ["params"] = message["params"]?.DeepClone() ?? new JsonObject(),
+                        });
+                    }
+                    else if (kind == "bridgeWarning")
+                    {
+                        var warning = message["message"]?.GetValue<string>() ?? "unknown bridge warning";
+                        log($"extension warning: {warning}");
+                        Enqueue(browserSockets.Values, new JsonObject {
+                            ["method"] = "Raw.bridgeWarning",
+                            ["params"] = new JsonObject { ["message"] = warning },
+                        });
+                    }
                 }
-            } else if (kind == "event") {
-                var tabId = message["tabId"]?.ToString();
-                var sessionId = message["sessionId"]?.ToString();
-                var eventPayload = new JsonObject {
-                    ["method"] = message["method"]?.DeepClone(),
-                    ["params"] = message["params"]?.DeepClone() ?? new JsonObject(),
-                };
-                if (!string.IsNullOrEmpty(tabId)) {
-                    Enqueue(pageSockets.Values.Where(s => s.TabId == tabId), eventPayload);
+                catch (Exception fieldError) when (fieldError is JsonException or InvalidOperationException or FormatException)
+                {
+                    log($"ignoring malformed native payload: {fieldError.Message}");
                 }
-                if (!string.IsNullOrEmpty(sessionId)) {
-                    var browserPayload = eventPayload.DeepClone().AsObject();
-                    browserPayload["sessionId"] = sessionId;
-                    Enqueue(browserSockets.Values, browserPayload);
-                }
-            } else if (kind == "browserEvent") {
-                Enqueue(browserSockets.Values, new JsonObject {
-                    ["method"] = message["method"]?.DeepClone(), ["params"] = message["params"]?.DeepClone() ?? new JsonObject(),
-                });
-            } else if (kind == "browserSessionEvent") {
-                Enqueue(browserSockets.Values, new JsonObject {
-                    ["sessionId"] = message["sessionId"]?.DeepClone(),
-                    ["method"] = message["method"]?.DeepClone(),
-                    ["params"] = message["params"]?.DeepClone() ?? new JsonObject(),
-                });
-            } else if (kind == "bridgeWarning") {
-                var warning = message["message"]?.GetValue<string>() ?? "unknown bridge warning";
-                log($"extension warning: {warning}");
-                Enqueue(browserSockets.Values, new JsonObject {
-                    ["method"] = "Raw.bridgeWarning",
-                    ["params"] = new JsonObject { ["message"] = warning },
-                });
             }
+        }
+        finally
+        {
+            FailAllPending(new IOException("extension native channel closed"));
         }
     }
 

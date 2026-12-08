@@ -302,7 +302,7 @@
     document.addEventListener("visibilitychange", onHide);
 
     layout();
-    raf = requestAnimationFrame(draw);
+    if (!document.hidden) raf = requestAnimationFrame(draw);
     api.touch();
   }
 
@@ -312,53 +312,28 @@
   //   * motion is a short ease-out tween (quick off the mark, settling slowly)
   //     instead of a teleport, and the pointer stays on screen afterwards until
   //     the tab is detached or navigates.
-  function agentCursorShow(id, x, y, down) {
+  function agentCursorShow(id, x, y, down, idleMs) {
     // Injected standalone: everything it needs must live inside this function.
     // Hotspot of icons/pointer.png is (3, 9), hence the offsets below.
     const CURSOR_HOT_X = 3;
     const CURSOR_HOT_Y = 9;
     const KEY = "__rawCursorState";
     const FLOAT_RADIUS = 150; // px: idle drift never leaves this disc
+    const maxIdle = typeof idleMs === "number" && idleMs > 0 ? idleMs : 12000;
     let state = window[KEY];
 
-    if (!state || !state.node || !state.node.isConnected) {
-      const node = document.createElement("div");
-      node.id = id;
-      node.innerHTML = '<div class="raw-cursor-arrow"></div><div class="raw-cursor-ring"></div>';
-      (document.documentElement || document.body).appendChild(node);
-      node.style.transform = "translate3d(" + (x - CURSOR_HOT_X) + "px," + (y - CURSOR_HOT_Y) + "px,0)";
-      state = {
-        node, x, y, tx: x, ty: y, fromX: x, fromY: y, start: 0, duration: 0,
-        raf: 0, floatRaf: 0, anchorX: x, anchorY: y, floatStart: 0, p1: 0, p2: 0, p3: 0, p4: 0,
-      };
-      window[KEY] = state;
-    }
-
-    // Any real input ends the idle drift and the pointer continues from where
-    // the drift left it, so there is no visible snap.
-    if (state.floatRaf) {
-      cancelAnimationFrame(state.floatRaf);
-      state.floatRaf = 0;
-      // state.x/state.y already hold the drifted position, so the glide starts
-      // exactly where the pointer is on screen
-    }
-
-    state.tx = x;
-    state.ty = y;
-
-    if (down && state.node) {
-      state.node.classList.remove("raw-cursor-down");
-      void state.node.offsetWidth;
-      state.node.classList.add("raw-cursor-down");
-    }
-
     // Idle drift: a continuous, organic wander inside a disc around the point
-    // the pointer last rested at. Two superposed rotations with unrelated
-    // periods give a slow figure-eight-ish path that never parks, so the
-    // pointer keeps moving instead of hopping to a random target and waiting.
+    // the pointer last rested at. Automatically pauses when the tab is hidden
+    // or idle past idleMs, eliminating continuous 60fps background CPU drain.
     const FLOAT_A = FLOAT_RADIUS * 0.55;
     const FLOAT_B = FLOAT_RADIUS * 0.45; // A + B <= FLOAT_RADIUS
     const startFloat = () => {
+      if (!state.node || !state.node.isConnected) return;
+      if (document.hidden || state.idleStopped) return;
+      if (performance.now() - state.lastActive >= state.idleMs) {
+        state.idleStopped = true;
+        return;
+      }
       state.anchorX = state.x;
       state.anchorY = state.y;
       state.floatStart = performance.now();
@@ -367,7 +342,17 @@
       state.p3 = Math.random() * Math.PI * 2;
       state.p4 = Math.random() * Math.PI * 2;
       const tick = () => {
-        const t = performance.now() - state.floatStart;
+        if (!state.node || !state.node.isConnected || document.hidden) {
+          state.floatRaf = 0;
+          return;
+        }
+        const now = performance.now();
+        if (now - state.lastActive >= state.idleMs) {
+          state.floatRaf = 0;
+          state.idleStopped = true;
+          return;
+        }
+        const t = now - state.floatStart;
         const px = state.anchorX +
           FLOAT_A * Math.sin(t * 0.00091 + state.p1) +
           FLOAT_B * Math.sin(t * 0.00052 + state.p2);
@@ -389,6 +374,58 @@
       };
       state.floatRaf = requestAnimationFrame(tick);
     };
+
+    if (!state || !state.node || !state.node.isConnected) {
+      if (state && state.onVis) document.removeEventListener("visibilitychange", state.onVis);
+      const node = document.createElement("div");
+      node.id = id;
+      node.innerHTML = '<div class="raw-cursor-arrow"></div><div class="raw-cursor-ring"></div>';
+      (document.documentElement || document.body).appendChild(node);
+      node.style.transform = "translate3d(" + (x - CURSOR_HOT_X) + "px," + (y - CURSOR_HOT_Y) + "px,0)";
+      const onVis = () => {
+        if (document.hidden) {
+          if (state.floatRaf) {
+            cancelAnimationFrame(state.floatRaf);
+            state.floatRaf = 0;
+          }
+        } else if (!state.raf && !state.floatRaf && !state.idleStopped) {
+          if (performance.now() - state.lastActive < state.idleMs) state.startFloat();
+          else state.idleStopped = true;
+        }
+      };
+      state = {
+        node, x, y, tx: x, ty: y, fromX: x, fromY: y, start: 0, duration: 0,
+        raf: 0, floatRaf: 0, anchorX: x, anchorY: y, floatStart: 0, p1: 0, p2: 0, p3: 0, p4: 0,
+        lastActive: performance.now(), idleMs: maxIdle, idleStopped: false, onVis, startFloat,
+      };
+      document.addEventListener("visibilitychange", onVis);
+      window[KEY] = state;
+    } else {
+      state.startFloat = startFloat;
+    }
+
+    // Agent activity wakes the cursor from idle sleep and resets the idle timer.
+    state.lastActive = performance.now();
+    state.idleMs = maxIdle;
+    state.idleStopped = false;
+
+    // Any real input ends the idle drift and the pointer continues from where
+    // the drift left it, so there is no visible snap.
+    if (state.floatRaf) {
+      cancelAnimationFrame(state.floatRaf);
+      state.floatRaf = 0;
+      // state.x/state.y already hold the drifted position, so the glide starts
+      // exactly where the pointer is on screen
+    }
+
+    state.tx = x;
+    state.ty = y;
+
+    if (down && state.node) {
+      state.node.classList.remove("raw-cursor-down");
+      void state.node.offsetWidth;
+      state.node.classList.add("raw-cursor-down");
+    }
 
     if (state.raf) return;
     const dist = Math.hypot(state.tx - state.x, state.ty - state.y);
@@ -448,6 +485,7 @@
     if (state) {
       if (state.raf) cancelAnimationFrame(state.raf);
       if (state.floatRaf) cancelAnimationFrame(state.floatRaf);
+      if (state.onVis) document.removeEventListener("visibilitychange", state.onVis);
       if (window[KEY] === state) delete window[KEY];
     }
     const node = document.getElementById(id);
@@ -468,8 +506,52 @@
     const attachedTabs = new Set();
     const attachingTabs = new Map();
     const glowCssTabs = new Set();
+    const lastOverlayRefresh = new Map();
+    const overlayTimers = new Map();
+    const overlayInFlight = new Set();
+    const OVERLAY_THROTTLE_MS = 350;
+    const OVERLAY_QUIET_METHODS = new Set([
+      "Page.captureScreenshot",
+      "Page.printToPDF",
+      "DOM.getDocument",
+      "DOM.querySelector",
+      "DOM.querySelectorAll",
+      "DOM.getOuterHTML",
+      "Accessibility.getFullAXTree",
+      "Network.getCookies",
+      "Storage.getCookies",
+      "Page.getFrameTree",
+    ]);
+    const tabOverlayEpoch = new Map();
+    const OVERLAY_CAPTURE_METHODS = new Set([
+      "Page.captureScreenshot",
+      "Page.printToPDF",
+    ]);
     let discoverTargets = false;
     let autoAttachTargets = false;
+
+    function bumpOverlayEpoch(tabId) {
+      const next = (tabOverlayEpoch.get(tabId) ?? 0) + 1;
+      tabOverlayEpoch.set(tabId, next);
+      return next;
+    }
+
+    function isOverlayEpochCurrent(tabId, epoch) {
+      return attachedTabs.has(tabId) && (tabOverlayEpoch.get(tabId) ?? 0) === epoch;
+    }
+
+    function clearTabOverlayState(tabId) {
+      bumpOverlayEpoch(tabId);
+      glowCssTabs.delete(tabId);
+      lastOverlayRefresh.delete(tabId);
+      overlayInFlight.delete(tabId);
+      lastCursorPaint.delete(tabId);
+      const timer = overlayTimers.get(tabId);
+      if (timer) {
+        clearTimeout(timer);
+        overlayTimers.delete(tabId);
+      }
+    }
 
     async function ensureAttached(value) {
       const tabId = tabIdFrom(value);
@@ -511,8 +593,8 @@
       }
     }
 
-    async function showGlow(tabId) {
-      if (!attachedTabs.has(tabId)) return;
+    async function showGlow(tabId, epoch = tabOverlayEpoch.get(tabId) ?? 0) {
+      if (!isOverlayEpochCurrent(tabId, epoch)) return;
       if (!chromeApi.scripting?.insertCSS || !chromeApi.scripting?.executeScript) return;
       try {
         if (!glowCssTabs.has(tabId)) {
@@ -520,8 +602,10 @@
             target: { tabId, allFrames: false },
             css: AGENT_GLOW_CSS,
           });
+          if (!isOverlayEpochCurrent(tabId, epoch)) return;
           glowCssTabs.add(tabId);
         }
+        if (!isOverlayEpochCurrent(tabId, epoch)) return;
         await chromeApi.scripting.executeScript({
           target: { tabId },
           func: agentGlowShow,
@@ -563,6 +647,7 @@
     async function detach(value) {
       const tabId = tabIdFrom(value);
       const wasAttached = attachedTabs.delete(tabId);
+      clearTabOverlayState(tabId);
       await hideGlow(tabId);
       if (wasAttached) await chromeApi.debugger.detach({ tabId });
     }
@@ -585,6 +670,7 @@
 
     /** Paint the agent's pointer where it actually dispatched a mouse event. */
     async function paintAgentPointer(tabId, payload) {
+      if (!attachedTabs.has(tabId)) return;
       if (!chromeApi.scripting?.executeScript) return;
       if (String(payload?.method ?? "") !== "Input.dispatchMouseEvent") return;
       const params = payload?.params ?? {};
@@ -594,12 +680,14 @@
       const last = lastCursorPaint.get(tabId) ?? 0;
       // Moves are throttled: a drag can dispatch dozens per frame.
       if (!down && now - last < 45) return;
+      const epoch = tabOverlayEpoch.get(tabId) ?? 0;
       lastCursorPaint.set(tabId, now);
       try {
+        if (!isOverlayEpochCurrent(tabId, epoch)) return;
         await chromeApi.scripting.executeScript({
           target: { tabId },
           func: agentCursorShow,
-          args: [CURSOR_ID, params.x, params.y, down],
+          args: [CURSOR_ID, params.x, params.y, down, AGENT_GLOW_IDLE_MS],
         });
       } catch {
         // Restricted pages cannot host the overlay.
@@ -608,26 +696,90 @@
 
     /** Pull the runtime's identity onto the DOM, then repaint the banner. */
     async function refreshOverlay(tabId) {
+      const epoch = tabOverlayEpoch.get(tabId) ?? 0;
+      if (!isOverlayEpochCurrent(tabId, epoch)) return;
       if (!chromeApi.scripting?.executeScript) return;
+      if (overlayInFlight.has(tabId)) return;
+      overlayInFlight.add(tabId);
       try {
-        await chromeApi.scripting.executeScript({
-          target: { tabId },
-          world: "MAIN",
-          func: rawSyncOwnerAttr,
-          args: [],
-        });
-      } catch {
-        // Strict-CSP pages may reject MAIN-world injection; the banner then
-        // falls back to the generic label.
+        try {
+          await chromeApi.scripting.executeScript({
+            target: { tabId },
+            world: "MAIN",
+            func: rawSyncOwnerAttr,
+            args: [],
+          });
+        } catch {
+          // Strict-CSP pages may reject MAIN-world injection; the banner then
+          // falls back to the generic label.
+        }
+        if (!isOverlayEpochCurrent(tabId, epoch)) return;
+        await showGlow(tabId, epoch);
+      } finally {
+        overlayInFlight.delete(tabId);
       }
-      await showGlow(tabId);
+    }
+
+    /** Coalesced, non-blocking overlay refresh off the CDP command critical path. */
+    function scheduleOverlayRefresh(tabId) {
+      if (!attachedTabs.has(tabId) || !chromeApi.scripting?.executeScript) return;
+      const now = Date.now();
+      const last = lastOverlayRefresh.get(tabId) ?? 0;
+      const elapsed = now - last;
+      if (elapsed >= OVERLAY_THROTTLE_MS) {
+        const pendingTimer = overlayTimers.get(tabId);
+        if (pendingTimer) {
+          clearTimeout(pendingTimer);
+          overlayTimers.delete(tabId);
+        }
+        lastOverlayRefresh.set(tabId, now);
+        void refreshOverlay(tabId);
+        return;
+      }
+      if (overlayTimers.has(tabId)) return;
+      const timer = setTimeout(() => {
+        overlayTimers.delete(tabId);
+        if (!attachedTabs.has(tabId)) return;
+        lastOverlayRefresh.set(tabId, Date.now());
+        void refreshOverlay(tabId);
+      }, OVERLAY_THROTTLE_MS - elapsed);
+      overlayTimers.set(tabId, timer);
     }
 
     async function sendTabCommand(payload) {
-      const tab = await tabFor(payload);
-      const tabId = await ensureAttached(tab.id);
-      await refreshOverlay(tabId);
-      await paintAgentPointer(tabId, payload);
+      const rawId = payload.tabId ?? payload.targetId ?? payload.sessionId;
+      let tabId;
+      if (rawId !== undefined && rawId !== null && rawId !== "") {
+        const parsedId = tabIdFrom(rawId);
+        if (attachedTabs.has(parsedId)) {
+          tabId = parsedId;
+        } else {
+          const tab = await tabFor(payload);
+          tabId = await ensureAttached(tab.id);
+        }
+      } else {
+        const tab = await tabFor(payload);
+        tabId = await ensureAttached(tab.id);
+      }
+
+      const method = String(payload.method ?? "");
+      if (OVERLAY_CAPTURE_METHODS.has(method)) {
+        // Keep screenshots / PDFs completely clean: never trigger initial overlay
+        // injection and cancel any trailing timer that could flash mid-capture.
+        const pendingTimer = overlayTimers.get(tabId);
+        if (pendingTimer) {
+          clearTimeout(pendingTimer);
+          overlayTimers.delete(tabId);
+        }
+      } else if (!glowCssTabs.has(tabId)) {
+        // First command after attach or navigation: inject CSS + glow once.
+        lastOverlayRefresh.set(tabId, Date.now());
+        await refreshOverlay(tabId);
+      } else if (!OVERLAY_QUIET_METHODS.has(method)) {
+        // Subsequent commands: non-blocking coalesced refresh off the critical path.
+        scheduleOverlayRefresh(tabId);
+      }
+      void paintAgentPointer(tabId, payload);
 
       const timeoutMs = typeof payload.timeoutMs === "number" ? payload.timeoutMs : 30_000;
       return await new Promise((resolve, reject) => {
@@ -644,7 +796,6 @@
             if (!settled) {
               settled = true;
               clearTimeout(timer);
-              void refreshOverlay(tabId);
               resolve(res);
             }
           })
@@ -652,7 +803,6 @@
             if (!settled) {
               settled = true;
               clearTimeout(timer);
-              void refreshOverlay(tabId);
               reject(err);
             }
           });
@@ -709,7 +859,7 @@
           const tab = await chromeApi.tabs.get(tabIdFrom(explicit));
           await chromeApi.tabs.remove(tab.id);
           attachedTabs.delete(tab.id);
-          glowCssTabs.delete(tab.id);
+          clearTabOverlayState(tab.id);
           return { success: true };
         }
         case "Target.activateTarget": {
@@ -971,7 +1121,13 @@
           const windows = await chromeApi.windows.getAll({ windowTypes: ["normal"] });
           for (const win of windows) await chromeApi.windows.remove(win.id);
           attachedTabs.clear();
+          for (const timer of overlayTimers.values()) clearTimeout(timer);
+          overlayTimers.clear();
+          lastOverlayRefresh.clear();
+          overlayInFlight.clear();
+          lastCursorPaint.clear();
           glowCssTabs.clear();
+          tabOverlayEpoch.clear();
           return { ok: true, windows: windows.length };
         }
         default:
@@ -993,7 +1149,7 @@
           const tabId = tabIdFrom(payload.tabId);
           await chromeApi.tabs.remove(tabId);
           attachedTabs.delete(tabId);
-          glowCssTabs.delete(tabId);
+          clearTabOverlayState(tabId);
           return {};
         }
         case "activateTab":
@@ -1019,10 +1175,19 @@
       noteDetached(value) {
         const tabId = tabIdFrom(value);
         attachedTabs.delete(tabId);
+        clearTabOverlayState(tabId);
         void hideGlow(tabId);
       },
       noteNavigated(value) {
-        glowCssTabs.delete(tabIdFrom(value));
+        const tabId = tabIdFrom(value);
+        bumpOverlayEpoch(tabId);
+        glowCssTabs.delete(tabId);
+        lastOverlayRefresh.delete(tabId);
+        const timer = overlayTimers.get(tabId);
+        if (timer) {
+          clearTimeout(timer);
+          overlayTimers.delete(tabId);
+        }
       },
       isAttached(value) {
         return attachedTabs.has(tabIdFrom(value));

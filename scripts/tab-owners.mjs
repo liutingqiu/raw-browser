@@ -16,6 +16,37 @@ import path from "node:path";
 
 const VERSION = 1;
 const MAX_LABEL = 32;
+const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+/** stat-driven in-memory cache keyed by absolute file path. */
+const registryCache = new Map();
+
+function cloneState(state) {
+  const owners = {};
+  for (const [label, entry] of Object.entries(state.owners)) {
+    owners[label] = { label: entry.label, tabs: [...entry.tabs], updatedAt: entry.updatedAt };
+  }
+  return {
+    version: state.version,
+    owners,
+    tabs: { ...state.tabs },
+    groups: { ...state.groups },
+  };
+}
+
+function statKey(file) {
+  try {
+    const st = fs.statSync(file, { bigint: true });
+    return { ino: st.ino, size: st.size, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs };
+  } catch {
+    return null;
+  }
+}
+
+function sameStat(a, b) {
+  // On filesystems with ino === 0n (e.g. FAT32/SMB), bypass cache to avoid
+  // false hits on same-size in-place overwrites within one coarse mtime tick.
+  return a && b && a.ino !== 0n && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+}
 
 export function defaultRegistryPath() {
   const home = process.env.RAW_HOME || path.join(os.homedir(), ".raw");
@@ -62,24 +93,46 @@ function normalizeState(raw) {
   return { version: VERSION, owners: cleanOwners, tabs: cleanTabs, groups: cleanGroups };
 }
 
-export function readRegistry(file = defaultRegistryPath()) {
+function readRegistryCached(file = defaultRegistryPath()) {
+  const resolved = path.resolve(file);
+  const st = statKey(resolved);
+  if (!st) {
+    registryCache.delete(resolved);
+    return emptyState();
+  }
+  if (st.ino !== 0n) {
+    const cached = registryCache.get(resolved);
+    if (cached && sameStat(cached.stat, st)) return cached.state;
+  }
   try {
-    const text = fs.readFileSync(file, "utf8").replace(/^\ufeff/, "");
-    return normalizeState(JSON.parse(text));
+    const text = fs.readFileSync(resolved, "utf8").replace(/^\ufeff/, "");
+    const state = normalizeState(JSON.parse(text));
+    if (st.ino !== 0n) registryCache.set(resolved, { stat: st, state });
+    else registryCache.delete(resolved);
+    return state;
   } catch {
+    registryCache.delete(resolved);
     return emptyState();
   }
 }
 
+export function readRegistry(file = defaultRegistryPath()) {
+  return cloneState(readRegistryCached(file));
+}
+
 function writeRegistry(state, file) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  const resolved = path.resolve(file);
+  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  const tmp = `${resolved}.${process.pid}.${Date.now()}.tmp`;
   fs.writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
-  fs.renameSync(tmp, file);
+  fs.renameSync(tmp, resolved);
+  const st = statKey(resolved);
+  if (st && st.ino !== 0n) registryCache.set(resolved, { stat: st, state: cloneState(state) });
+  else registryCache.delete(resolved);
 }
 
 function sleepSync(ms) {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  Atomics.wait(SLEEP_BUF, 0, 0, ms);
 }
 
 /** Serialize read-modify-write across processes. */
@@ -87,6 +140,7 @@ function withLock(file, fn) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const lock = `${file}.lock`;
   const deadline = Date.now() + 5000;
+  let backoff = 1;
   for (;;) {
     let fd;
     try {
@@ -99,7 +153,8 @@ function withLock(file, fn) {
         /* the holder just released it */
       }
       if (Date.now() > deadline) throw new Error("timed out waiting for the tab ownership registry");
-      sleepSync(20);
+      sleepSync(backoff);
+      backoff = Math.min(20, backoff * 2);
       continue;
     }
     try {
@@ -141,7 +196,7 @@ export function claimTab(label, tabId, { file = defaultRegistryPath(), force = f
   const id = String(tabId);
   if (!id) throw new Error("claimTab needs a tab id");
   return withLock(file, () => {
-    const state = readRegistry(file);
+    const state = cloneState(readRegistryCached(file));
     const current = state.tabs[id];
     if (current && current !== owner) {
       if (!force) throw new Error(`tab ${id} is controlled by "${current}"`);
@@ -162,9 +217,10 @@ export function releaseTab(label, tabId, { file = defaultRegistryPath() } = {}) 
   const owner = sanitizeLabel(label);
   const id = String(tabId);
   return withLock(file, () => {
-    const state = readRegistry(file);
+    const state = cloneState(readRegistryCached(file));
     const current = state.tabs[id];
     if (current && current !== owner) throw new Error(`tab ${id} is controlled by "${current}"`);
+    if (!current && !(id in state.groups)) return state;
     detachTab(state, id);
     writeRegistry(state, file);
     return state;
@@ -175,7 +231,8 @@ export function releaseTab(label, tabId, { file = defaultRegistryPath() } = {}) 
 export function forgetTab(tabId, { file = defaultRegistryPath() } = {}) {
   const id = String(tabId);
   return withLock(file, () => {
-    const state = readRegistry(file);
+    const state = cloneState(readRegistryCached(file));
+    if (!state.tabs[id] && !(id in state.groups)) return state;
     detachTab(state, id);
     writeRegistry(state, file);
     return state;
@@ -186,8 +243,10 @@ export function forgetTab(tabId, { file = defaultRegistryPath() } = {}) {
 export function releaseAll(label, { file = defaultRegistryPath() } = {}) {
   const owner = sanitizeLabel(label);
   return withLock(file, () => {
-    const state = readRegistry(file);
-    for (const id of [...(state.owners[owner]?.tabs ?? [])]) detachTab(state, id);
+    const state = cloneState(readRegistryCached(file));
+    const tabs = state.owners[owner]?.tabs ?? [];
+    if (tabs.length === 0 && !state.owners[owner]) return state;
+    for (const id of [...tabs]) detachTab(state, id);
     writeRegistry(state, file);
     return state;
   });
@@ -199,7 +258,7 @@ export function renameOwner(fromLabel, toLabel, { file = defaultRegistryPath(), 
   const to = sanitizeLabel(toLabel);
   const filter = tabIds === undefined ? null : new Set([...tabIds].map(String));
   return withLock(file, () => {
-    const state = readRegistry(file);
+    const state = cloneState(readRegistryCached(file));
     if (from === to) return state;
     const entry = state.owners[from];
     if (!entry) return state;
@@ -227,8 +286,19 @@ export function renameOwner(fromLabel, toLabel, { file = defaultRegistryPath(), 
 /** Forget tabs that no longer exist in the browser. */
 export function pruneRegistry(validTabIds, { file = defaultRegistryPath() } = {}) {
   const valid = new Set([...validTabIds].map(String));
+  // Lock-free fast path: skip creating/deleting the lock file when nothing is stale.
+  const snapshot = readRegistryCached(file);
+  let hasStale = false;
+  for (const id of Object.keys(snapshot.tabs)) {
+    if (!valid.has(id)) {
+      hasStale = true;
+      break;
+    }
+  }
+  if (!hasStale) return cloneState(snapshot);
+
   return withLock(file, () => {
-    const state = readRegistry(file);
+    const state = cloneState(readRegistryCached(file));
     let changed = false;
     for (const id of Object.keys(state.tabs)) {
       if (!valid.has(id)) {
@@ -245,26 +315,34 @@ export function pruneRegistry(validTabIds, { file = defaultRegistryPath() } = {}
 export function setTabGroup(tabId, group, { file = defaultRegistryPath() } = {}) {
   const id = String(tabId);
   const name = String(group ?? "").trim();
+  const current = readRegistryCached(file);
+  if (!current.tabs[id]) return cloneState(current);
+  if (name ? current.groups[id] === name : !(id in current.groups)) return cloneState(current);
   return withLock(file, () => {
-    const state = readRegistry(file);
+    const state = cloneState(readRegistryCached(file));
     if (!state.tabs[id]) return state;
-    if (name) state.groups[id] = name;
-    else delete state.groups[id];
+    if (name) {
+      if (state.groups[id] === name) return state;
+      state.groups[id] = name;
+    } else {
+      if (!(id in state.groups)) return state;
+      delete state.groups[id];
+    }
     writeRegistry(state, file);
     return state;
   });
 }
 
 export function groupOf(tabId, { file = defaultRegistryPath() } = {}) {
-  return readRegistry(file).groups[String(tabId)] ?? null;
+  return readRegistryCached(file).groups[String(tabId)] ?? null;
 }
 
 export function ownerOf(tabId, { file = defaultRegistryPath() } = {}) {
-  const state = readRegistry(file);
+  const state = readRegistryCached(file);
   return state.tabs[String(tabId)] ?? null;
 }
 
 export function ownedTabIds(label, { file = defaultRegistryPath() } = {}) {
-  const state = readRegistry(file);
+  const state = readRegistryCached(file);
   return [...(state.owners[sanitizeLabel(label)]?.tabs ?? [])];
 }

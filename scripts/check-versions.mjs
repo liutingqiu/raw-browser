@@ -17,9 +17,11 @@ const hostMatch = /const string Version = "([^"]+)"/.exec(read("edge-bridge/host
 const mcpMatch = /serverInfo:\s*\{\s*name:\s*"raw-browser",\s*version:\s*"([^"]+)"/.exec(
   read("mcp/raw-browser-mcp.mjs"),
 );
+const helpersMatch = /\bHELPERS_VER\s*=\s*['"]([^'"]+)['"]/.exec(read("src/page-helpers.js"));
 
 if (!hostMatch) throw new Error("could not find the host version in edge-bridge/host/Program.cs");
 if (!mcpMatch) throw new Error("could not find serverInfo.version in mcp/raw-browser-mcp.mjs");
+if (!helpersMatch) throw new Error("could not find HELPERS_VER in src/page-helpers.js");
 
 const found = {
   "package.json": pkg,
@@ -27,6 +29,7 @@ const found = {
   "edge-bridge/extension/manifest.json": manifest,
   "edge-bridge/host/Program.cs": hostMatch[1],
   "mcp/raw-browser-mcp.mjs": mcpMatch[1],
+  "src/page-helpers.js": helpersMatch[1],
 };
 const versions = new Set(Object.values(found));
 if (versions.size !== 1) {

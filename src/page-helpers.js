@@ -3,7 +3,8 @@
  * Kept in a real .js file so regex escapes are not mangled by template literals.
  */
 (() => {
-  if (window.__mai) return 'ready';
+  const HELPERS_VER = '0.9.1';
+  if (window.__mai && globalThis.__rawHelpersVer === HELPERS_VER) return 'ready';
 
   const textOf = (el) => {
     const labelled = (el.getAttribute('aria-labelledby') || '')
@@ -521,6 +522,10 @@
     return { ok: true, strategy: 'input', length: next.length };
   };
 
-  Object.defineProperty(window, '__mai', { value: { find, findAll, describe, visible, textOf, rect, snapshot, setValue } });
+  Object.defineProperty(window, '__mai', {
+    value: { find, findAll, describe, visible, textOf, rect, snapshot, setValue },
+    configurable: true,
+  });
+  globalThis.__rawHelpersVer = HELPERS_VER;
   return 'ready';
 })()
