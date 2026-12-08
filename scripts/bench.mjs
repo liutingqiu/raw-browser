@@ -55,13 +55,14 @@ function summarize(samplesMs, totalWallMs = null, opsCount = null) {
   const n = sorted.length;
   const sum = sorted.reduce((acc, v) => acc + v, 0);
   const meanMs = n ? sum / n : 0;
-  const p50Ms = n ? sorted[Math.min(n - 1, Math.floor((n - 1) * 0.5))] : 0;
-  const p95Ms = n ? sorted[Math.min(n - 1, Math.floor((n - 1) * 0.95))] : 0;
+  const p50Ms = n ? sorted[Math.min(n - 1, Math.max(0, Math.ceil(n * 0.5) - 1))] : 0;
+  const p95Ms = n ? sorted[Math.min(n - 1, Math.max(0, Math.ceil(n * 0.95) - 1))] : 0;
   const wallMs = totalWallMs ?? sum;
   const count = opsCount ?? n;
   const opsPerSec = wallMs > 0 ? (count / wallMs) * 1000 : 0;
   return {
     count,
+    sampleCount: n,
     meanMs: Number(meanMs.toFixed(3)),
     p50Ms: Number(p50Ms.toFixed(3)),
     p95Ms: Number(p95Ms.toFixed(3)),
@@ -563,7 +564,7 @@ async function benchB1B2() {
       tabIds.push(JSON.parse(r.content[0].text).tabId);
     }
 
-    const B2B_BATCHES = 3;
+    const B2B_BATCHES = 10;
     const b2bSamples = [];
     const b2bStart = performance.now();
     for (let b = 0; b < B2B_BATCHES; b++) {
@@ -583,8 +584,8 @@ async function benchB1B2() {
       callsPerBatch: 8,
     };
 
-    // B2c: Multi-tab concurrent zero-delay burst (4 tabs x 4 calls = 16 calls/batch, 5 batches)
-    const B2C_BATCHES = 5;
+    // B2c: Multi-tab concurrent zero-delay burst (4 tabs x 4 calls = 16 calls/batch, 20 batches)
+    const B2C_BATCHES = 20;
     const b2cSamples = [];
     const b2cStart = performance.now();
     for (let b = 0; b < B2C_BATCHES; b++) {
@@ -982,10 +983,11 @@ async function benchB5() {
     const holWall = performance.now() - holStart;
     b5a = summarize(fastLatencies, holWall, fastLatencies.length);
 
-    // B5b: Single WS concurrent burst (20 requests x 15ms each, 3 rounds)
+    // B5b: Single WS concurrent burst (20 requests x 15ms each, 10 rounds)
+    const B5B_ROUNDS = 10;
     const b5bSamples = [];
     const b5bStart = performance.now();
-    for (let r = 0; r < 3; r++) {
+    for (let r = 0; r < B5B_ROUNDS; r++) {
       const t0 = performance.now();
       await Promise.all(
         Array.from({ length: 20 }, (_, i) => conn.send("Runtime.evaluate", { delayMs: 15, seq: i })),
@@ -993,14 +995,15 @@ async function benchB5() {
       b5bSamples.push(performance.now() - t0);
     }
     const b5bWall = performance.now() - b5bStart;
-    b5b = summarize(b5bSamples, b5bWall, 3 * 20);
+    b5b = summarize(b5bSamples, b5bWall, B5B_ROUNDS * 20);
     conn.close();
 
-    // B5c: 4 WS connections x 10 concurrent 10ms requests (3 rounds)
+    // B5c: 4 WS connections x 10 concurrent 10ms requests (10 rounds)
+    const B5C_ROUNDS = 10;
     const conns = await Promise.all([1, 2, 3, 4].map((i) => openHostWs(port, token, String(100 + i))));
     const b5cSamples = [];
     const b5cStart = performance.now();
-    for (let r = 0; r < 3; r++) {
+    for (let r = 0; r < B5C_ROUNDS; r++) {
       const t0 = performance.now();
       await Promise.all(
         conns.flatMap((c) =>
@@ -1010,7 +1013,7 @@ async function benchB5() {
       b5cSamples.push(performance.now() - t0);
     }
     const b5cWall = performance.now() - b5cStart;
-    b5c = summarize(b5cSamples, b5cWall, 3 * 40);
+    b5c = summarize(b5cSamples, b5cWall, B5C_ROUNDS * 40);
     for (const c of conns) c.close();
   } finally {
     await host.cleanup();

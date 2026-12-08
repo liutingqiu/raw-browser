@@ -988,7 +988,7 @@ function describeDragTarget(target: DragTarget): string {
   return isDragPoint(target) ? `${Math.round(target.x)},${Math.round(target.y)}` : String(target);
 }
 
-class PageHandle {
+export class PageHandle {
   private cdp: Cdp;
   private wsUrl: string;
   private knownTargetIds: Set<string>;
@@ -999,6 +999,7 @@ class PageHandle {
   private lastNetworkAt = Date.now();
   private networkEnabled = false;
   private accessibilityEnabled = false;
+  private accessibilityEnablePromise: Promise<void> | null = null;
   /** last known pointer position, so an interpolated move has an origin */
   private pointer: DragPoint | null = null;
 
@@ -1098,37 +1099,27 @@ class PageHandle {
   }
 
   private async evaluateWithHelpers(expression: string, timeoutMs = 30_000, awaitValue = false, retried = false): Promise<any> {
-    try {
-      if (!this.installed) {
-        const value = await this.evaluate(`(() => { ${INSTALL}; return (${expression}); })()`, timeoutMs);
-        this.installed = true;
-        return value;
-      }
-      const verLiteral = JSON.stringify(PAGE_HELPERS_VERSION);
-      const fused = `(${awaitValue ? 'async ' : ''}() => { if (typeof window.__mai === 'undefined' || globalThis.__rawHelpersVer !== ${verLiteral}) return { __rawNeedHelpers: true }; return { __rawOk: true, value: ${awaitValue ? 'await ' : ''}(${expression}) }; })()`;
-      const out = await this.evaluate(fused, timeoutMs);
-      if (out && typeof out === "object" && out.__rawOk === true) {
-        return out.value;
-      }
-      if (out && typeof out === "object" && out.__rawNeedHelpers === true) {
-        this.installed = false;
-        return await this.evaluateWithHelpers(expression, timeoutMs, awaitValue, true);
-      }
-      return out;
-    } catch (error) {
-      // This protocol rejection precedes execution. Never replay an action on
-      // a timeout, user exception, or context destruction during execution.
-      if (!retried && (error as { cdpCode?: number })?.cdpCode === -32000 && /Cannot find context with specified id/i.test((error as Error).message)) {
-        this.installed = false;
-        return await this.evaluateWithHelpers(expression, timeoutMs, awaitValue, true);
-      }
-      throw error;
+    if (!this.installed) {
+      const value = await this.evaluate(`(() => { ${INSTALL}; return (${expression}); })()`, timeoutMs);
+      this.installed = true;
+      return value;
     }
+    const verLiteral = JSON.stringify(PAGE_HELPERS_VERSION);
+    const fused = `(${awaitValue ? 'async ' : ''}() => { if (typeof window.__mai === 'undefined' || globalThis.__rawHelpersVer !== ${verLiteral}) return { __rawNeedHelpers: true }; return { __rawOk: true, value: ${awaitValue ? 'await ' : ''}(${expression}) }; })()`;
+    const out = await this.evaluate(fused, timeoutMs);
+    if (out && typeof out === "object" && out.__rawOk === true) {
+      return out.value;
+    }
+    if (!retried && out && typeof out === "object" && out.__rawNeedHelpers === true) {
+      this.installed = false;
+      return await this.evaluateWithHelpers(expression, timeoutMs, awaitValue, true);
+    }
+    return out;
   }
 
-  private async elementBox(selector: number | string) {
+  private async elementBox(selector: number | string, forAction = true) {
     const box = await this.evaluateWithHelpers(
-      `(() => { const el = window.__mai.find(${JSON.stringify(selector)}); return el ? window.__mai.rect(el) : null; })()`,
+      `(() => { const el = window.__mai.find(${JSON.stringify(selector)}); return el ? window.__mai.rect(el${forAction ? "" : ", false"}) : null; })()`,
     );
     if (!box) throw new Error(`element not found: ${String(selector)}`);
     return box as { x: number; y: number; w: number; h: number };
@@ -1908,7 +1899,7 @@ class PageHandle {
     const format = opts.format ?? "png";
     let clip = opts.clip;
     if (opts.element !== undefined) {
-      const box = await this.elementBox(opts.element);
+      const box = await this.elementBox(opts.element, false);
       clip = {
         x: box.x - box.w / 2,
         y: box.y - box.h / 2,
@@ -2096,6 +2087,10 @@ class PageHandle {
 
   /** raw CDP escape hatch */
   cdpSend(method: string, params: Record<string, unknown> = {}): Promise<any> {
+    if (method === "Accessibility.disable") {
+      this.accessibilityEnabled = false;
+      this.accessibilityEnablePromise = null;
+    }
     return this.cdp.send(method, params);
   }
 
@@ -2269,8 +2264,21 @@ class PageHandle {
    */
   async axSnapshot(opts: { max?: number; interestingOnly?: boolean } = {}) {
     if (!this.accessibilityEnabled) {
-      await this.cdp.send("Accessibility.enable");
-      this.accessibilityEnabled = true;
+      if (!this.accessibilityEnablePromise) {
+        const pending = this.cdp.send("Accessibility.enable").then(() => {
+          if (this.accessibilityEnablePromise === pending) {
+            this.accessibilityEnabled = true;
+            this.accessibilityEnablePromise = null;
+          }
+        }).catch((error) => {
+          if (this.accessibilityEnablePromise === pending) {
+            this.accessibilityEnablePromise = null;
+          }
+          throw error;
+        });
+        this.accessibilityEnablePromise = pending;
+      }
+      await this.accessibilityEnablePromise;
     }
     const { nodes } = (await this.cdp.send("Accessibility.getFullAXTree", {}, 30_000)) as { nodes?: any[] };
     const max = Math.trunc(Math.max(1, Math.min(Number(opts.max) || 500, 5000)));

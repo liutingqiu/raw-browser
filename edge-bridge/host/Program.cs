@@ -508,7 +508,8 @@ static async Task<JsonObject?> ReceiveJson(WebSocket socket, byte[]? sharedBuffe
             }
             if (read.MessageType == WebSocketMessageType.Close) return null;
             // Parsing finishes before reuse of the socket's buffer; JsonNode owns
-            // its data. The usual single-frame request needs no stream or copies.
+            // its data. The usual single-frame request avoids an outer MemoryStream
+            // and ToArray copy (JsonNode.Parse still copies into its own storage).
             if (stream is null && read.EndOfMessage)
             {
                 var single = JsonNode.Parse(buffer.AsSpan(0, read.Count));

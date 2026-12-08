@@ -11,12 +11,15 @@ follow Semantic Versioning.
 
 - DOM snapshots and text locators reuse geometry and style reads within each
   operation. Text locators extract each candidate's text once before sorting.
+  Visibility uses the element's computed visibility and checks display and
+  opacity along the composed tree, including assigned slots.
 - Direct CDP and the extension bridge combine helper installation and the first
   operation into one evaluation. Direct CDP also combines mutation waits with
-  helper validation, enables accessibility once per page handle, and decodes
-  screenshots once.
+  helper validation, shares accessibility enablement across concurrent calls
+  until CDP disables it, and decodes screenshots once.
 - The native host parses single-frame WebSocket requests from its receive
-  buffer and pools native-message buffers.
+  buffer, avoiding the outer `MemoryStream` and `ToArray` copy. Native-message
+  buffers return to the pool even if stdin closes partway through a payload.
 
 ### Fixed
 
@@ -25,36 +28,37 @@ follow Semantic Versioning.
   return the existing element-not-found error instead of using stale geometry.
 - **Injected helper refresh**: synchronized the helper version so existing
   pages load the updated reference validation on their next helper call.
-- **Same-origin iframe targets** clip to nested viewports and overflow
-  ancestors, account for frame borders and axis-aligned scaling, and reject
-  unsafe geometry before dispatch.
-- **Helper context recovery** retries once when CDP explicitly rejects the
-  request before execution because its context is missing. Ambiguous failures
-  propagate to the caller.
+- **Same-origin iframe input** clips at nested viewports and applicable
+  overflow ancestors, maps the frame's content box, and checks the hit at
+  each frame boundary and the final element. `find` and `findAll` report
+  observable element boxes outside the viewport.
+- **Helper refresh** reinstalls and runs the operation when the in-page guard
+  reports a missing or stale version. CDP errors propagate after one attempt.
 
 ### Paired benchmarks
 
 Four alternating pairs against `5b877e7` used the same runners and fixtures.
 Times are medians of the per-run means in milliseconds. The
 [full results](research/antigravity-browser-comparison.md#paired-benchmarks)
-include p95s, the entire B1–B6 suite, and all real DOM workloads.
+include sample counts, nearest-rank p95s, and per-pair means.
 
 | Workload | `5b877e7` | `0.9.2` | Change |
 |---|---:|---:|---:|
-| Large DOM snapshot | 27.7520 | 8.5341 | −69.2% |
-| Viewport snapshot | 24.9378 | 5.6355 | −77.4% |
-| Text locator, one match | 71.3089 | 13.4312 | −81.2% |
-| Text locator, many matches | 95.0280 | 13.2349 | −86.1% |
-| Mutation wait | 0.7738 | 0.6470 | −16.4% |
-| Cold helper and snapshot | 3.1872 | 2.5206 | −20.9% |
-| Nested iframe click | 16.7163 | 16.5486 | −1.0% |
-| Screenshot | 43.6991 | 46.4060 | +6.2% |
-| B1 single-tool aggregate | 0.3490 | 0.3940 | +12.9% |
-| B3 warm bridge helpers | 0.1820 | 0.1955 | +7.4% |
-| B5 single-WebSocket fast replies | 2.1995 | 2.5165 | +14.4% |
+| Large DOM snapshot | 28.8505 | 12.2293 | −57.6% |
+| Viewport snapshot | 26.1048 | 7.6306 | −70.8% |
+| Text locator, selective query | 69.8328 | 14.5333 | −79.2% |
+| Text locator, broad query | 92.4503 | 13.7856 | −85.1% |
+| `waitForMutation`, already satisfied | 3.5635 | 2.3470 | −34.1% |
+| `waitForMutation`, observer then mutation | 10.7157 | 9.4880 | −11.5% |
+| Cold helper and snapshot | 8.1170 | 6.6574 | −18.0% |
+| Nested iframe click | 16.5660 | 16.5768 | +0.1% |
+| Screenshot | 49.8876 | 49.8116 | −0.2% |
+| B1 single-tool aggregate | 0.6260 | 1.0995 | +75.6% |
+| B3 warm pooled bridge helpers | 0.3145 | 0.4235 | +34.7% |
+| B5a single-WebSocket fast replies | 3.3530 | 3.9475 | +17.7% |
 
 The snapshot fixture produced the same 37,646-character output while top-level
-computed style reads fell from 34,835 to 2,438. The first bridge helper
+computed style reads fell from 34,834 to 2,439. The first bridge helper
 operation used 1 CDP evaluation, down from 3.
 
 ## [0.9.1] - 2026-12-08

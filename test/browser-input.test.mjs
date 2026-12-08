@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
 
-import { interpolatePath, keyParams, modifierMask, normalizeUrl, readBridgeConfig } from "../src/browser.ts";
+import { PageHandle, interpolatePath, keyParams, modifierMask, normalizeUrl, readBridgeConfig } from "../src/browser.ts";
 
 const repo = path.resolve(import.meta.dirname, "..");
 const helpersSource = fs.readFileSync(path.join(repo, "src", "page-helpers.js"), "utf8");
@@ -535,4 +535,180 @@ test("readBridgeConfig reads the chrome config and tolerates a BOM", () => {
   assert.deepEqual({ ...readBridgeConfig(dir, "chrome-bridge.json") }, { token: "chrome-token", port: 9334 });
 
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("visibilityReader honors visibility:visible override and hides elements slotted into opacity:0 shadow wrapper", () => {
+  const { mai, window, state, makeElement } = loadHelpers();
+  const hiddenAncestor = makeElement({ tagName: "DIV" });
+  const visibleChild = makeElement({ tagName: "BUTTON", parentElement: hiddenAncestor, innerText: "Override" });
+  const shadowWrapper = makeElement({ tagName: "DIV" });
+  const slotEl = makeElement({ tagName: "SLOT", parentElement: shadowWrapper });
+  const slottedChild = makeElement({ tagName: "BUTTON", assignedSlot: slotEl, innerText: "Slotted" });
+  state.matched = [visibleChild, slottedChild];
+  window.getComputedStyle = (el) => {
+    if (el === hiddenAncestor) return { visibility: "hidden", display: "block", opacity: "1" };
+    if (el === visibleChild) return { visibility: "visible", display: "block", opacity: "1" };
+    if (el === shadowWrapper) return { visibility: "visible", display: "block", opacity: "0" };
+    return { visibility: "visible", display: "block", opacity: "1" };
+  };
+  const snap = mai.snapshot({ max: 20 });
+  assert.match(snap, /"Override"/);
+  assert.doesNotMatch(snap, /"Slotted"/);
+});
+
+test("describe returns observable geometry for off-viewport same-origin iframe elements without throwing", () => {
+  const { mai, document, window, state, makeElement } = loadHelpers();
+  window.innerWidth = 1000;
+  window.innerHeight = 800;
+  const frame = makeElement({
+    ownerDocument: document,
+    tagName: "IFRAME",
+    offsetWidth: 400,
+    offsetHeight: 200,
+    clientLeft: 2,
+    clientTop: 2,
+    getBoundingClientRect: () => ({ left: 1200, top: 20, right: 1600, bottom: 220, width: 400, height: 200 }),
+  });
+  const childDoc = {
+    querySelectorAll: (sel) => (sel === "#offscreen" ? [btn] : []),
+    elementFromPoint: () => btn,
+  };
+  const childWin = {
+    frameElement: frame,
+    document: childDoc,
+    innerWidth: 396,
+    innerHeight: 196,
+    getComputedStyle: () => ({ visibility: "visible", display: "block", opacity: "1", position: "static", overflow: "visible", paddingLeft: "0px", paddingTop: "0px" }),
+  };
+  childDoc.defaultView = childWin;
+  frame.contentDocument = childDoc;
+  const btn = makeElement({
+    ownerDocument: childDoc,
+    tagName: "BUTTON",
+    innerText: "Offscreen",
+    getBoundingClientRect: () => ({ left: 10, top: 10, right: 90, bottom: 40, width: 80, height: 30 }),
+  });
+  window.getComputedStyle = (el) => {
+    if (el === frame) return { visibility: "visible", display: "block", opacity: "1", position: "static", overflow: "visible", paddingLeft: "10px", paddingTop: "20px" };
+    return { visibility: "visible", display: "block", opacity: "1", position: "static", overflow: "visible" };
+  };
+  state.matched = [btn];
+  const info = mai.describe(btn);
+  assert.equal(info.box.left, 1222);
+  assert.equal(info.box.top, 52);
+  assert.equal(info.box.width, 80);
+  assert.equal(info.box.height, 30);
+  assert.throws(() => mai.rect(btn), /fully clipped/);
+});
+
+test("fixed-position iframe escapes non-containing overflow:hidden ancestor and maps iframe padding", () => {
+  const { mai, document, window, makeElement } = loadHelpers();
+  window.innerWidth = 1000;
+  window.innerHeight = 800;
+  const clipParent = makeElement({
+    ownerDocument: document,
+    tagName: "DIV",
+    offsetWidth: 50,
+    offsetHeight: 50,
+    clientLeft: 0,
+    clientTop: 0,
+    clientWidth: 50,
+    clientHeight: 50,
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 50, bottom: 50, width: 50, height: 50 }),
+  });
+  const frame = makeElement({
+    ownerDocument: document,
+    parentElement: clipParent,
+    tagName: "IFRAME",
+    offsetWidth: 300,
+    offsetHeight: 200,
+    clientLeft: 4,
+    clientTop: 6,
+    getBoundingClientRect: () => ({ left: 100, top: 100, right: 400, bottom: 300, width: 300, height: 200 }),
+  });
+  const childDoc = {};
+  const childWin = {
+    frameElement: frame,
+    document: childDoc,
+    innerWidth: 200,
+    innerHeight: 100,
+    getComputedStyle: () => ({ visibility: "visible", display: "block", opacity: "1", position: "static", overflow: "visible" }),
+  };
+  childDoc.defaultView = childWin;
+  frame.contentDocument = childDoc;
+  const btn = makeElement({
+    ownerDocument: childDoc,
+    tagName: "BUTTON",
+    getBoundingClientRect: () => ({ left: 10, top: 20, right: 50, bottom: 60, width: 40, height: 40 }),
+  });
+  document.elementFromPoint = () => frame;
+  childDoc.elementFromPoint = () => btn;
+  window.getComputedStyle = (el) => {
+    if (el === clipParent) return { visibility: "visible", display: "block", opacity: "1", position: "static", overflow: "hidden", overflowX: "hidden", overflowY: "hidden" };
+    if (el === frame) return { visibility: "visible", display: "block", opacity: "1", position: "fixed", overflow: "visible", paddingLeft: "50px", paddingTop: "30px" };
+    return { visibility: "visible", display: "block", opacity: "1", position: "static", overflow: "visible" };
+  };
+  const r = mai.rect(btn);
+  // ox = 100 + 4 + 50 = 154, oy = 100 + 6 + 30 = 136; btn center = (30, 40) -> (184, 176)
+  assert.equal(r.x, 184);
+  assert.equal(r.y, 176);
+});
+
+test("PageHandle never replays fill, selectOption, or setValue after -32000 missing-context error", async () => {
+  const sideEffects = { fill: 0, select: 0, setValue: 0 };
+  const cdp = {
+    on: () => () => {},
+    async send(method, params) {
+      if (method !== "Runtime.evaluate") return {};
+      const expr = String(params?.expression ?? "");
+      if (expr.includes("HELPERS_VER")) return { result: { value: { ok: true, strategy: "input", length: 4 } } };
+      if (expr.includes("setValue") && expr.includes("fill-val")) sideEffects.fill++;
+      else if (expr.includes("setValue") && expr.includes("set-val")) sideEffects.setValue++;
+      else if (expr.includes("SELECT")) sideEffects.select++;
+      throw Object.assign(new Error("Cannot find context with specified id"), { cdpCode: -32000 });
+    },
+  };
+  const page = new PageHandle(cdp, "ws://127.0.0.1/devtools/page/1", new Set());
+  // Warm install once via fill so subsequent calls go through the warm helper path.
+  await page.fill("#input", "warm");
+  await assert.rejects(() => page.fill("#input", "fill-val"), /Cannot find context with specified id/);
+  await assert.rejects(() => page.selectOption("#sel", "opt"), /Cannot find context with specified id/);
+  await assert.rejects(() => page.setValue("#input", "set-val"), /Cannot find context with specified id/);
+  assert.deepEqual(sideEffects, { fill: 1, select: 1, setValue: 1 });
+});
+
+test("PageHandle deduplicates concurrent Accessibility.enable and clears cache on cdpSend Accessibility.disable", async () => {
+  let enableCalls = 0;
+  let releaseEnable;
+  const cdp = {
+    on: () => () => {},
+    send(method) {
+      if (method === "Accessibility.enable") {
+        enableCalls++;
+        return new Promise((resolve) => {
+          releaseEnable = () => resolve({});
+        });
+      }
+      if (method === "Accessibility.disable") return Promise.resolve({});
+      if (method === "Accessibility.getFullAXTree") {
+        return Promise.resolve({ nodes: [{ nodeId: "1", role: { value: "button" }, name: { value: "Go" } }] });
+      }
+      return Promise.resolve({});
+    },
+  };
+  const page = new PageHandle(cdp, "ws://127.0.0.1/devtools/page/2", new Set());
+  const first = page.axSnapshot();
+  const second = page.axSnapshot();
+  assert.equal(enableCalls, 1, "concurrent cold axSnapshot calls must share one Accessibility.enable");
+  releaseEnable();
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(a.length, 1);
+  assert.equal(b.length, 1);
+  await page.axSnapshot();
+  assert.equal(enableCalls, 1, "warm axSnapshot reuses cached enabled state");
+  await page.cdpSend("Accessibility.disable");
+  const third = page.axSnapshot();
+  assert.equal(enableCalls, 2, "cdpSend Accessibility.disable must invalidate the cache");
+  releaseEnable();
+  await third;
 });

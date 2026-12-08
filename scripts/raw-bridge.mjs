@@ -813,57 +813,47 @@ export function createBridgeClient({
    * Execute an expression that depends on `window.__mai`.
    * On a warm channel where helpers were already verified/installed, folds the
    * sentinel check and expression into a single CDP round-trip; if the document
-   * navigated or changed context, transparently re-injects and retries once.
+   * navigated and dropped the helper sentinel, transparently re-injects once.
    */
   async function evalWithHelpers(channel, bodyExpr, ctx = {}, retried = false) {
-    try {
-      if (!channel.helpersInstalled) {
-        const combined = `(() => { ${getHelpersSource()}; return (${bodyExpr}); })()`;
-        const result = await channel.send(
-          "Runtime.evaluate",
-          { expression: combined, returnByValue: true, awaitPromise: true, userGesture: true },
-          ctx.timeoutMs,
-          ctx.signal,
-        );
-        if (result?.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text ?? "evaluation failed");
-        channel.helpersInstalled = true;
-        return result?.result?.value;
-      }
-      const verLiteral = JSON.stringify(PAGE_HELPERS_VERSION);
-      const fused = `(() => { if (typeof window.__mai === 'undefined' || globalThis.__rawHelpersVer !== ${verLiteral}) return { __rawNeedHelpers: true }; return { __rawOk: true, value: (${bodyExpr}) }; })()`;
-      const r = await channel.send(
+    if (!channel.helpersInstalled) {
+      const combined = `(() => { ${getHelpersSource()}; return (${bodyExpr}); })()`;
+      const result = await channel.send(
         "Runtime.evaluate",
-        {
-          expression: fused,
-          returnByValue: true,
-          awaitPromise: true,
-          userGesture: true,
-        },
+        { expression: combined, returnByValue: true, awaitPromise: true, userGesture: true },
         ctx.timeoutMs,
         ctx.signal,
       );
-      if (r?.exceptionDetails) {
-        throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? "evaluation failed");
-      }
-      const out = r?.result?.value;
-      if (out && typeof out === "object" && out.__rawOk === true) {
-        return out.value;
-      }
-      // Context changed / navigated or mock responded directly without sentinel wrapper.
-      if (out && typeof out === "object" && out.__rawNeedHelpers === true) {
-        channel.helpersInstalled = false;
-        return await evalWithHelpers(channel, bodyExpr, ctx, true);
-      }
-      return out;
-    } catch (error) {
-      // A missing context rejects before script execution. Other failures can
-      // follow a successful action and must never trigger a replay.
-      if (!retried && error?.cdpCode === -32000 && /Cannot find context with specified id/i.test(error.message)) {
-        channel.helpersInstalled = false;
-        return await evalWithHelpers(channel, bodyExpr, ctx, true);
-      }
-      throw error;
+      if (result?.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text ?? "evaluation failed");
+      channel.helpersInstalled = true;
+      return result?.result?.value;
     }
+    const verLiteral = JSON.stringify(PAGE_HELPERS_VERSION);
+    const fused = `(() => { if (typeof window.__mai === 'undefined' || globalThis.__rawHelpersVer !== ${verLiteral}) return { __rawNeedHelpers: true }; return { __rawOk: true, value: (${bodyExpr}) }; })()`;
+    const r = await channel.send(
+      "Runtime.evaluate",
+      {
+        expression: fused,
+        returnByValue: true,
+        awaitPromise: true,
+        userGesture: true,
+      },
+      ctx.timeoutMs,
+      ctx.signal,
+    );
+    if (r?.exceptionDetails) {
+      throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? "evaluation failed");
+    }
+    const out = r?.result?.value;
+    if (out && typeof out === "object" && out.__rawOk === true) {
+      return out.value;
+    }
+    // Document navigated and dropped the helper sentinel (or mock responded directly).
+    if (!retried && out && typeof out === "object" && out.__rawNeedHelpers === true) {
+      channel.helpersInstalled = false;
+      return await evalWithHelpers(channel, bodyExpr, ctx, true);
+    }
+    return out;
   }
 
   async function resolveTab(explicit, ctx = {}) {
