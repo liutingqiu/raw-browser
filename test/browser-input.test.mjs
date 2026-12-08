@@ -92,6 +92,7 @@ function loadHelpers() {
 
   const makeElement = (overrides = {}) => {
     const el = new FakeInput();
+    el.nodeType = 1;
     el.tagName = "INPUT";
     el.isConnected = true;
     el.getBoundingClientRect = () => ({ x: 10, y: 10, left: 10, top: 10, right: 110, bottom: 30, width: 100, height: 20 });
@@ -116,6 +117,39 @@ function loadHelpers() {
 
   return { mai: window.__mai, window, document, state, makeElement };
 }
+
+test("snapshot shares ancestor style reads only within one operation", () => {
+  const { mai, window, state, makeElement } = loadHelpers();
+  const parent = makeElement();
+  const elements = Array.from({ length: 100 }, (_, i) => makeElement({ parentElement: parent, innerText: `Item ${i}` }));
+  state.matched = elements;
+  let reads = 0;
+  let hidden = false;
+  window.getComputedStyle = (el) => {
+    reads++;
+    return { visibility: "visible", display: "block", opacity: el === parent && hidden ? "0" : "1" };
+  };
+  const first = mai.snapshot({ max: 2000 });
+  assert.match(first, /\[99\] input "Item 99"/);
+  assert.equal(reads, 101, "shared ancestor must be read once");
+  hidden = true;
+  assert.match(mai.snapshot(), /no interactive elements found/);
+  hidden = false;
+  assert.equal(mai.snapshot({ max: 2000 }), first, "no cached style may survive a snapshot");
+});
+
+test("text locators preserve shortest stable match and extract each candidate once", () => {
+  const { mai, state, makeElement } = loadHelpers();
+  let reads = 0;
+  const items = ["choose long", "choose", "choose"].map((text) => {
+    const el = makeElement();
+    Object.defineProperty(el, "innerText", { get() { reads++; return text; } });
+    return el;
+  });
+  state.matched = items;
+  assert.deepEqual([...mai.findAll("text=choose")], [items[1], items[2], items[0]]);
+  assert.equal(reads, 3);
+});
 
 /* ------------------------------ setValue ------------------------------ */
 

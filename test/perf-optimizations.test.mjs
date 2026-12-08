@@ -12,7 +12,7 @@ import path from "node:path";
 import readline from "node:readline";
 import vm from "node:vm";
 
-import { createBridgeClient, resolveBridgeConfig, PAGE_HELPERS_VERSION } from "../scripts/raw-bridge.mjs";
+import { createBridgeClient, resolveBridgeConfig, resolveHelpersPath, PAGE_HELPERS_VERSION } from "../scripts/raw-bridge.mjs";
 import { claimTab, ownerOf, ownedTabIds, pruneRegistry, readRegistry } from "../scripts/tab-owners.mjs";
 import { accessFor, readPermissions } from "../scripts/permissions.mjs";
 
@@ -20,6 +20,7 @@ const REPO = path.resolve(import.meta.dirname, "..");
 const MCP_SCRIPT = path.join(REPO, "mcp", "raw-browser-mcp.mjs");
 const STUB_CLI = path.join(REPO, "test-support", "stub-bridge.mjs");
 const BRIDGE_CORE = path.join(REPO, "edge-bridge", "extension", "bridge-core.js");
+const HELPERS_SOURCE = fs.readFileSync(resolveHelpersPath(), "utf8");
 const BUILT_HOST = path.join(
   REPO,
   "edge-bridge",
@@ -141,6 +142,7 @@ function startMockBridge(token) {
     inFlightEvals: 0,
     maxConcurrentEvals: 0,
     httpCalls: [],
+    evalErrors: [],
   };
 
   function makeTab(id, url = "https://mock.test/") {
@@ -212,20 +214,21 @@ function startMockBridge(token) {
       };
       if (method === "Runtime.evaluate") {
         stats.evalCalls++;
+        if (stats.evalErrors.length) {
+          socket.write(wsFrame(JSON.stringify({ id, error: stats.evalErrors.shift() })));
+          return;
+        }
         stats.inFlightEvals++;
         if (stats.inFlightEvals > stats.maxConcurrentEvals) stats.maxConcurrentEvals = stats.inFlightEvals;
         try {
-          const expr = String(params.expression ?? "");
+          let expr = String(params.expression ?? "");
           const delayMatch = /\/\*delay:(\d+)\*\//.exec(expr);
           if (delayMatch) await new Promise((r) => setTimeout(r, Number(delayMatch[1])));
           const tab = tabs.get(pageTabId) ?? [...tabs.values()][0];
-          if (expr.length > 4000 && expr.includes("__mai")) {
+          if (expr.includes(HELPERS_SOURCE)) {
             stats.helpersInjections++;
-            const verMatch =
-              /__rawHelpersVer\s*=\s*(['"])([^'"]+)\1/.exec(expr) ??
-              /HELPERS_VER\s*=\s*(['"])([^'"]+)\1/.exec(expr);
-            tab._vm.installHelpers(verMatch ? verMatch[2] : undefined);
-            return reply({ result: { value: "ready" } });
+            tab._vm.installHelpers(PAGE_HELPERS_VERSION);
+            expr = expr.replace(HELPERS_SOURCE, "'ready'");
           }
           const val = await vm.runInContext(expr, tab._vm.ctx);
           return reply({ result: { value: val } });
@@ -359,6 +362,7 @@ test("Perf/Bridge: persistent WS pool reuses sockets, auto-reconnects after drop
     assert.equal(mock.stats.wsConnections, 1);
     assert.equal(mock.stats.helpersInjections, 1);
     const evalsAfterFirst = mock.stats.evalCalls;
+    assert.equal(evalsAfterFirst, 1, "cold helper install and operation share one Runtime.evaluate");
 
     // Repeated helper-using calls reuse the same WS socket AND hit the in-page sentinel (1 eval per op, 0 re-injections).
     const t2 = await client.run(["text", "201", "#main"]);
@@ -379,6 +383,7 @@ test("Perf/Bridge: persistent WS pool reuses sockets, auto-reconnects after drop
     assert.equal(t3.ok, true);
     assert.equal(t3.value, "text-201-nav1");
     assert.equal(mock.stats.helpersInjections, 2, "must automatically re-inject page-helpers after navigation");
+    assert.equal(mock.stats.evalCalls - evalsAfterFirst - 4, 2, "stale guard plus one fused reinstall");
 
     // Verify sentinel version constant matches.
     const ver = await client.run(["eval", "201", "globalThis.__rawHelpersVer"]);
@@ -402,6 +407,31 @@ test("Perf/Bridge: persistent WS pool reuses sockets, auto-reconnects after drop
 /* ------------------------------------------------------------------ *
  * 2. MCP in-process fast path, multi-tab concurrency, & RAW_CLI fallback
  * ------------------------------------------------------------------ */
+
+test("Bridge retries a rejected missing context once and never replays ambiguous actions", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "raw-context-retry-"));
+  const mock = await startMockBridge("context-token");
+  fs.writeFileSync(path.join(home, "chrome-bridge.json"), JSON.stringify({ token: "context-token", port: mock.port }));
+  const client = createBridgeClient({ browser: "chrome", env: { ...process.env, RAW_HOME: home } });
+  try {
+    assert.equal((await client.run(["fill", "201", "#input", "warm"])).ok, true);
+    const missing = { code: -32000, message: "Cannot find context with specified id" };
+    mock.stats.evalErrors.push(missing);
+    assert.equal((await client.run(["fill", "201", "#input", "recovered"])).ok, true);
+    mock.stats.evalErrors.push({ code: -32000, message: "Execution context was destroyed." });
+    let before = mock.stats.evalCalls;
+    assert.equal((await client.run(["fill", "201", "#input", "ambiguous"])).ok, false);
+    assert.equal(mock.stats.evalCalls - before, 1);
+    mock.stats.evalErrors.push(missing, missing);
+    before = mock.stats.evalCalls;
+    assert.equal((await client.run(["fill", "201", "#input", "bounded"])).ok, false);
+    assert.equal(mock.stats.evalCalls - before, 2, "a second context failure must escape");
+  } finally {
+    await client.close();
+    await mock.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
 
 test("Perf/MCP: in-process fast path runs distinct tabs concurrently while keeping RAW_CLI subprocess fallback intact", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "raw-perf-mcp-"));
@@ -716,6 +746,8 @@ test(
       }
 
       child.stdin.write(nativeFrame({ kind: "hello", extensionId: "test", version: "0.9.2", protocolVersion: "1", userAgent: "Test/1" }));
+      child.stdin.write(nativeFrame([])); // wrong JSON root must not poison pooled buffers
+      child.stdin.write(nativeFrame(null));
 
       let outBuf = Buffer.alloc(0);
       child.stdout.on("data", (chunk) => {
@@ -767,6 +799,12 @@ test(
       // 1. Send malformed JSON + wrong-typed field; connection must stay alive and keep serving.
       ws.send("{not-valid-json");
       ws.send(JSON.stringify({ id: 999, method: 12345 }));
+
+      // More than one 64 KB receive buffer: exercise fragmented WS assembly,
+      // UTF-8 boundaries, pooled native payloads, and a smaller following frame.
+      const largeTag = "fragment-中😀".repeat(12000);
+      assert.equal((await send(1000, "Runtime.evaluate", { tag: largeTag })).tag, largeTag);
+      assert.equal((await send(1001, "Runtime.evaluate", { tag: "small" })).tag, "small");
 
       // 2. HoL test: slow 250ms request followed immediately by 5 fast 0ms requests on the SAME WS.
       const slowStart = performance.now();

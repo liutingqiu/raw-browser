@@ -46,6 +46,14 @@ const server = http.createServer((req, res) => {
     return;
   }
   res.setHeader("content-type", "text/html; charset=utf-8");
+  if (req.url === "/geometry-frame") {
+    res.end('<style>body{margin:0}</style><iframe style="border:4px solid;width:300px;height:120px" src="/geometry-nested"></iframe>');
+    return;
+  }
+  if (req.url === "/geometry-nested") {
+    res.end('<style>body{margin:0}</style><button id="clipped" style="position:absolute;left:100px;top:10px;width:240px;height:35px" onclick="this.dataset.hit=1">Clipped nested</button>');
+    return;
+  }
   res.end(html);
 });
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -56,6 +64,10 @@ const script = `
   await page.goto(${JSON.stringify(url)});
   await page.fill("#name", "raw user");
   await page.selectOption("#choice", { label: "Label B" });
+  if (await page.eval("Promise.resolve(1n)") !== 1n || !Object.is(await page.eval("-0"), -0) || !Number.isNaN(await page.eval("NaN"))) {
+    throw new Error("page.eval changed CDP special values");
+  }
+  if (await page.eval("{ answer: 42 }") !== 42) throw new Error("page.eval changed script completion");
   if (await page.eval("document.querySelector('#name').value") !== "raw user") throw new Error("fill did not land");
   if (await page.eval("document.querySelector('#choice').value") !== "b") throw new Error("select did not land");
   await page.waitForFunction("async () => true", { timeout: 2000 });
@@ -78,6 +90,8 @@ const script = `
   if (!Array.isArray(frames) || frames.length < 2) throw new Error("frame tree did not include the iframe");
   const ax = await page.axSnapshot();
   if (!Array.isArray(ax) || !ax.length) throw new Error("accessibility snapshot was empty");
+  const smallAx = await page.axSnapshot({ max: 1.9 });
+  if (smallAx.length !== 1) throw new Error('accessibility fractional limit changed');
   const snapshotRef = async (label) => {
     const line = (await page.snapshot()).split("\\n").find((line) => line.includes('"' + label + '"'));
     if (!line) throw new Error("snapshot missing " + label);
@@ -105,6 +119,46 @@ const script = `
   await page.eval("document.querySelector('iframe').remove()");
   if (await page.find(removedFrameRef)) throw new Error("removed iframe kept its ref");
   console.log("snapshot ref identity, stale click/fill, shadow removal, and iframe lifecycle passed");
+  await page.eval(${JSON.stringify(`document.body.insertAdjacentHTML('beforeend', '<div id="clip" style="width:160px;height:90px;overflow:clip;transform:scale(1.2);transform-origin:0 0"><iframe id="geometry" style="border:8px solid;width:300px;height:200px" src="/geometry-frame"></iframe></div>'); void 0`)});
+  await page.waitForSelector('#clipped');
+  const clippedBox = await page.find('#clipped');
+  if (!(clippedBox.box.width > 0 && clippedBox.box.width < 240)) throw new Error('nested frame was not clipped');
+  await page.click('#clipped');
+  if (await page.eval("document.querySelector('#geometry').contentDocument.querySelector('iframe').contentDocument.querySelector('#clipped').dataset.hit") !== '1') throw new Error('nested border/scale/clip click missed');
+  await page.eval("document.querySelector('#clip').style.transform='rotate(12deg)'; void 0");
+  let unsafeRejected = false;
+  try { await page.click('#clipped'); } catch (e) { unsafeRejected = /non-axis-aligned/.test(e.message); }
+  if (!unsafeRejected) throw new Error('rotated frame was not rejected');
+  await page.eval("document.querySelector('#clip').style.transform='scale(1.2)'; document.querySelector('#clip').style.width='0px'; void 0");
+  let clippedRejected = false;
+  try { await page.click('#clipped'); } catch (e) { clippedRejected = /fully clipped/.test(e.message); }
+  if (!clippedRejected) throw new Error('fully clipped frame was not rejected');
+  await page.eval("document.querySelector('#clip').remove(); void 0");
+  await page.waitForMutation('#name', { state: 'attached', timeout: 2000 });
+  await page.eval("setTimeout(()=>document.body.insertAdjacentHTML('beforeend','<button id=mutated>Later</button>'),30); void 0");
+  await page.waitForMutation('#mutated', { timeout: 2000 });
+  await page.eval(${JSON.stringify(`document.body.insertAdjacentHTML('beforeend','<div id="many"></div>'); document.querySelector('#many').innerHTML = Array.from({length:1200},(_,i)=>'<button>Item '+i+'</button>').join(''); void 0`)});
+  const large = await page.snapshot({ root: '#many', max: 2000 });
+  if (!large.includes('[1199] button "Item 1199"')) throw new Error('large DOM snapshot truncated unexpectedly');
+  await page.eval("document.querySelector('#many').remove(); void 0");
+  const send = page.cdp.send.bind(page.cdp);
+  let rejected = 0;
+  page.cdp.send = (method, ...args) => {
+    if (method === 'Runtime.evaluate' && rejected++ === 0) return Promise.reject(Object.assign(new Error('Cannot find context with specified id'), { cdpCode: -32000 }));
+    return send(method, ...args);
+  };
+  await page.fill('#name', 'recovered');
+  page.cdp.send = send;
+  if (await page.eval("document.querySelector('#name').value") !== 'recovered') throw new Error('missing-context recovery failed');
+  let replayCount = 0;
+  page.cdp.send = (method, ...args) => {
+    if (method === 'Runtime.evaluate') { replayCount++; return Promise.reject(Object.assign(new Error('Execution context was destroyed.'), { cdpCode: -32000 })); }
+    return send(method, ...args);
+  };
+  try { await page.fill('#name', 'unsafe replay'); } catch { /* expected */ }
+  page.cdp.send = send;
+  if (replayCount !== 1) throw new Error('action was replayed after an ambiguous failure');
+  console.log('nested frame clipping, border/scale geometry, transform rejection, mutation waits, and bounded context recovery passed');
   const first = await space("first");
   const firstPage = await first.newPage(${JSON.stringify(url)});
   await firstPage.eval("document.cookie='isolated=first'");

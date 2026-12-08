@@ -3,7 +3,7 @@
  * Reproducible zero-external-network benchmark suite for raw-browser (B1-B6).
  *
  * Usage:
- *   node scripts/bench.mjs [--json <out.json>]
+ *   node scripts/bench.mjs [--repo <built checkout>] [--json <out.json>]
  *
  * Isolated: uses only temp directories under os.tmpdir() and loopback sockets.
  * Never reads or modifies ~/.raw or any running user bridge/MCP process.
@@ -16,23 +16,21 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import vm from "node:vm";
 
-import {
-  claimTab,
-  ownedTabIds,
-  ownerOf,
-  pruneRegistry,
-  readRegistry,
-} from "./tab-owners.mjs";
-import { accessFor, readPermissions } from "./permissions.mjs";
-import * as rawBridgeMod from "./raw-bridge.mjs";
-
-const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const repoFlag = process.argv.indexOf("--repo");
+const REPO = path.resolve(repoFlag >= 0 ? process.argv[repoFlag + 1] : path.join(path.dirname(fileURLToPath(import.meta.url)), ".."));
+const [{ claimTab, ownedTabIds, ownerOf, pruneRegistry, readRegistry }, { accessFor, readPermissions }, rawBridgeMod] = await Promise.all([
+  import(pathToFileURL(path.join(REPO, "scripts/tab-owners.mjs"))),
+  import(pathToFileURL(path.join(REPO, "scripts/permissions.mjs"))),
+  import(pathToFileURL(path.join(REPO, "scripts/raw-bridge.mjs"))),
+]);
 const MCP_SCRIPT = path.join(REPO, "mcp", "raw-browser-mcp.mjs");
 const BRIDGE_SCRIPT = path.join(REPO, "scripts", "raw-bridge.mjs");
 const BRIDGE_CORE_PATH = path.join(REPO, "edge-bridge", "extension", "bridge-core.js");
+const HELPERS_SOURCE = fs.readFileSync(path.join(REPO, "dist/page-helpers.js"), "utf8");
+const HELPERS_VERSION = /\bHELPERS_VER\s*=\s*(['"])([^'"]+)\1/.exec(HELPERS_SOURCE)[2];
 const BUILT_HOST = path.join(
   REPO,
   "edge-bridge",
@@ -324,8 +322,8 @@ function startMockBridge(token) {
       try {
         if (method === "Runtime.evaluate") {
           metrics.evalCalls++;
-          const expr = String(params.expression ?? "");
-          metrics.evalBytes += expr.length;
+          let expr = String(params.expression ?? "");
+          metrics.evalBytes += Buffer.byteLength(expr);
           const tab = tabs.get(pageTabId) ?? [...tabs.values()][0];
           if (!tab) return sendErr("tab not found");
 
@@ -334,13 +332,10 @@ function startMockBridge(token) {
             await new Promise((r) => setTimeout(r, Number(delayMatch[1])));
           }
 
-          if (expr.length > 4000 && expr.includes("__mai")) {
+          if (expr.includes(HELPERS_SOURCE)) {
             metrics.helpersInjections++;
-            const verMatch =
-              /__rawHelpersVer\s*=\s*(['"])([^'"]+)\1/.exec(expr) ??
-              /\bHELPERS_VER\s*=\s*(['"])([^'"]+)\1/.exec(expr);
-            tab._vm.installMockHelpers(verMatch ? verMatch[2] : undefined);
-            return sendReply({ result: { type: "string", value: "ready" } });
+            tab._vm.installMockHelpers(HELPERS_VERSION);
+            expr = expr.replace(HELPERS_SOURCE, "'ready'");
           }
 
           try {
@@ -658,8 +653,9 @@ async function benchB3() {
     const client = hasClient ? rawBridgeMod.createBridgeClient({ browser: "chrome", env: { ...process.env, ...env } }) : null;
 
     const invoke = async (argv) => {
-      if (client) return await client.run(argv);
-      return await runBridgeCli(["--chrome", ...argv], env);
+      if (!client) return await runBridgeCli(["--chrome", ...argv], env);
+      const result = await client.run(argv);
+      if (!result.ok) throw new Error(`${argv[0]} failed: ${result.text}`);
     };
 
     const ops = [
@@ -672,7 +668,10 @@ async function benchB3() {
     ];
 
     // Warmup one full cycle
-    for (const argv of ops) await invoke(argv);
+    await invoke(ops[0]);
+    const coldEvalCalls = mock.metrics.evalCalls;
+    const coldEvalBytes = mock.metrics.evalBytes;
+    for (const argv of ops.slice(1)) await invoke(argv);
 
     mock.resetMetrics();
     const CYCLES = 10;
@@ -695,6 +694,8 @@ async function benchB3() {
         wsConnections: mock.metrics.wsConnections,
         evalCalls: mock.metrics.evalCalls,
         evalBytes: mock.metrics.evalBytes,
+        coldEvalCalls,
+        coldEvalBytes,
         helpersInjections: mock.metrics.helpersInjections,
       },
     };

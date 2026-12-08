@@ -7,6 +7,17 @@ follow Semantic Versioning.
 
 ## [0.9.2] - 2026-12-08
 
+### Changed
+
+- DOM snapshots and text locators reuse geometry and style reads within each
+  operation. Text locators extract each candidate's text once before sorting.
+- Direct CDP and the extension bridge combine helper installation and the first
+  operation into one evaluation. Direct CDP also combines mutation waits with
+  helper validation, enables accessibility once per page handle, and decodes
+  screenshots once.
+- The native host parses single-frame WebSocket requests from its receive
+  buffer and pools native-message buffers.
+
 ### Fixed
 
 - **Stale snapshot refs**: numeric element refs now expire when the original
@@ -14,6 +25,37 @@ follow Semantic Versioning.
   return the existing element-not-found error instead of using stale geometry.
 - **Injected helper refresh**: synchronized the helper version so existing
   pages load the updated reference validation on their next helper call.
+- **Same-origin iframe targets** clip to nested viewports and overflow
+  ancestors, account for frame borders and axis-aligned scaling, and reject
+  unsafe geometry before dispatch.
+- **Helper context recovery** retries once when CDP explicitly rejects the
+  request before execution because its context is missing. Ambiguous failures
+  propagate to the caller.
+
+### Paired benchmarks
+
+Four alternating pairs against `5b877e7` used the same runners and fixtures.
+Times are medians of the per-run means in milliseconds. The
+[full results](research/antigravity-browser-comparison.md#paired-benchmarks)
+include p95s, the entire B1–B6 suite, and all real DOM workloads.
+
+| Workload | `5b877e7` | `0.9.2` | Change |
+|---|---:|---:|---:|
+| Large DOM snapshot | 27.7520 | 8.5341 | −69.2% |
+| Viewport snapshot | 24.9378 | 5.6355 | −77.4% |
+| Text locator, one match | 71.3089 | 13.4312 | −81.2% |
+| Text locator, many matches | 95.0280 | 13.2349 | −86.1% |
+| Mutation wait | 0.7738 | 0.6470 | −16.4% |
+| Cold helper and snapshot | 3.1872 | 2.5206 | −20.9% |
+| Nested iframe click | 16.7163 | 16.5486 | −1.0% |
+| Screenshot | 43.6991 | 46.4060 | +6.2% |
+| B1 single-tool aggregate | 0.3490 | 0.3940 | +12.9% |
+| B3 warm bridge helpers | 0.1820 | 0.1955 | +7.4% |
+| B5 single-WebSocket fast replies | 2.1995 | 2.5165 | +14.4% |
+
+The snapshot fixture produced the same 37,646-character output while top-level
+computed style reads fell from 34,835 to 2,438. The first bridge helper
+operation used 1 CDP evaluation, down from 3.
 
 ## [0.9.1] - 2026-12-08
 

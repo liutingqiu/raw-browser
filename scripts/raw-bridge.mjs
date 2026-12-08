@@ -550,7 +550,7 @@ export function createBridgeClient({
       pending.delete(message.id);
       clearTimeout(entry.timer);
       if (entry.cleanupAbort) entry.cleanupAbort();
-      if (message.error) entry.reject(new Error(message.error.message ?? JSON.stringify(message.error)));
+      if (message.error) entry.reject(Object.assign(new Error(message.error.message ?? JSON.stringify(message.error)), { cdpCode: message.error.code }));
       else entry.resolve(message.result);
     });
 
@@ -815,38 +815,55 @@ export function createBridgeClient({
    * sentinel check and expression into a single CDP round-trip; if the document
    * navigated or changed context, transparently re-injects and retries once.
    */
-  async function evalWithHelpers(channel, bodyExpr, ctx = {}) {
-    if (!channel.helpersInstalled) {
-      await ensureHelpers(channel, ctx);
-      return await evaluateChannel(channel, bodyExpr, ctx);
+  async function evalWithHelpers(channel, bodyExpr, ctx = {}, retried = false) {
+    try {
+      if (!channel.helpersInstalled) {
+        const combined = `(() => { ${getHelpersSource()}; return (${bodyExpr}); })()`;
+        const result = await channel.send(
+          "Runtime.evaluate",
+          { expression: combined, returnByValue: true, awaitPromise: true, userGesture: true },
+          ctx.timeoutMs,
+          ctx.signal,
+        );
+        if (result?.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text ?? "evaluation failed");
+        channel.helpersInstalled = true;
+        return result?.result?.value;
+      }
+      const verLiteral = JSON.stringify(PAGE_HELPERS_VERSION);
+      const fused = `(() => { if (typeof window.__mai === 'undefined' || globalThis.__rawHelpersVer !== ${verLiteral}) return { __rawNeedHelpers: true }; return { __rawOk: true, value: (${bodyExpr}) }; })()`;
+      const r = await channel.send(
+        "Runtime.evaluate",
+        {
+          expression: fused,
+          returnByValue: true,
+          awaitPromise: true,
+          userGesture: true,
+        },
+        ctx.timeoutMs,
+        ctx.signal,
+      );
+      if (r?.exceptionDetails) {
+        throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? "evaluation failed");
+      }
+      const out = r?.result?.value;
+      if (out && typeof out === "object" && out.__rawOk === true) {
+        return out.value;
+      }
+      // Context changed / navigated or mock responded directly without sentinel wrapper.
+      if (out && typeof out === "object" && out.__rawNeedHelpers === true) {
+        channel.helpersInstalled = false;
+        return await evalWithHelpers(channel, bodyExpr, ctx, true);
+      }
+      return out;
+    } catch (error) {
+      // A missing context rejects before script execution. Other failures can
+      // follow a successful action and must never trigger a replay.
+      if (!retried && error?.cdpCode === -32000 && /Cannot find context with specified id/i.test(error.message)) {
+        channel.helpersInstalled = false;
+        return await evalWithHelpers(channel, bodyExpr, ctx, true);
+      }
+      throw error;
     }
-    const verLiteral = JSON.stringify(PAGE_HELPERS_VERSION);
-    const fused = `(() => { if (typeof window.__mai === 'undefined' || globalThis.__rawHelpersVer !== ${verLiteral}) return { __rawNeedHelpers: true }; return { __rawOk: true, value: (${bodyExpr}) }; })()`;
-    const r = await channel.send(
-      "Runtime.evaluate",
-      {
-        expression: fused,
-        returnByValue: true,
-        awaitPromise: true,
-        userGesture: true,
-      },
-      ctx.timeoutMs,
-      ctx.signal,
-    );
-    if (r?.exceptionDetails) {
-      throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? "evaluation failed");
-    }
-    const out = r?.result?.value;
-    if (out && typeof out === "object" && out.__rawOk === true) {
-      return out.value;
-    }
-    // Context changed / navigated or mock responded directly without sentinel wrapper.
-    if (out && typeof out === "object" && out.__rawNeedHelpers === true) {
-      channel.helpersInstalled = false;
-      await ensureHelpers(channel, ctx);
-      return await evaluateChannel(channel, bodyExpr, ctx);
-    }
-    return out;
   }
 
   async function resolveTab(explicit, ctx = {}) {

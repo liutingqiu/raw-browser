@@ -19,30 +19,52 @@
     ].join(' ').replace(/\s+/g, ' ').trim();
   };
 
-  const visible = (el) => {
-    const r = el.getBoundingClientRect();
-    if (r.width < 1 || r.height < 1) return false;
-    const view = el.ownerDocument && el.ownerDocument.defaultView;
-    const s = (view || window).getComputedStyle(el);
-    if (s.visibility === 'hidden' || s.visibility === 'collapse' || s.display === 'none' || Number(s.opacity) === 0) return false;
-    // Ancestors can hide a child that still has a non-zero box. Walk up,
-    // crossing a shadow boundary through the host element.
-    let node = el.parentElement || (el.parentNode && el.parentNode.host) || null;
-    while (node && node.nodeType === 1) {
-      const parentStyle = (view || window).getComputedStyle(node);
-      if (parentStyle.display === 'none' || parentStyle.visibility === 'hidden' || parentStyle.visibility === 'collapse' || Number(parentStyle.opacity) === 0) {
-        return false;
+  // A reader lives for one synchronous operation only: styles/boxes must never
+  // survive a user action or a page mutation. Shared ancestors are read once.
+  const visibilityReader = () => {
+    const ancestors = new Map();
+    const boxes = new Map();
+    const frames = new Map();
+    const box = (el) => {
+      if (!boxes.has(el)) boxes.set(el, el.getBoundingClientRect());
+      return boxes.get(el);
+    };
+    const styled = (el) => {
+      const path = [];
+      let node = el;
+      while (node && node.nodeType === 1 && !ancestors.has(node)) {
+        path.push(node);
+        node = node.parentElement || (node.parentNode && node.parentNode.host) || null;
       }
-      node = node.parentElement || (node.parentNode && node.parentNode.host) || null;
-    }
-    let win = el.ownerDocument && el.ownerDocument.defaultView;
-    while (win && win !== window) {
-      const frame = win.frameElement;
-      if (!frame || !visible(frame)) return false;
-      win = frame.ownerDocument && frame.ownerDocument.defaultView;
-    }
-    return true;
+      let shown = !node || ancestors.get(node) !== false;
+      for (let i = path.length - 1; i >= 0; i--) {
+        const item = path[i];
+        if (shown) {
+          const view = item.ownerDocument && item.ownerDocument.defaultView;
+          const s = (view || window).getComputedStyle(item);
+          shown = s.visibility !== 'hidden' && s.visibility !== 'collapse' && s.display !== 'none' && Number(s.opacity) !== 0;
+        }
+        ancestors.set(item, shown);
+      }
+      return ancestors.get(el) !== false;
+    };
+    const visible = (el) => {
+      const r = box(el);
+      if (r.width < 1 || r.height < 1) return false;
+      if (!styled(el)) return false;
+      let win = el.ownerDocument && el.ownerDocument.defaultView;
+      while (win && win !== window) {
+        const frame = win.frameElement;
+        if (!frame) return false;
+        if (!frames.has(frame)) frames.set(frame, visible(frame));
+        if (!frames.get(frame)) return false;
+        win = frame.ownerDocument && frame.ownerDocument.defaultView;
+      }
+      return true;
+    };
+    return { visible, box };
   };
+  const visible = (el) => visibilityReader().visible(el);
 
   const INTERACTIVE =
     'a,button,input,textarea,select,[role=button],[role=link],[role=checkbox],[role=tab],[role=textbox],[onclick],[contenteditable=true]';
@@ -77,8 +99,10 @@
   /** top document plus every reachable same-origin frame document */
   const documents = () => {
     const out = [];
+    const seen = new Set();
     const visit = (doc) => {
-      if (!doc || out.includes(doc)) return;
+      if (!doc || seen.has(doc)) return;
+      seen.add(doc);
       out.push(doc);
       let frames = [];
       try {
@@ -176,13 +200,18 @@
     if (needle !== null) {
       const lower = needle.toLowerCase();
       if (!lower) return [];
+      const { visible } = visibilityReader();
       return queryAll(TEXTY)
-        .filter((el) => visible(el) && textOf(el).toLowerCase().includes(lower))
-        .sort((a, b) => textOf(a).length - textOf(b).length);
+        .filter(visible)
+        .map((el) => ({ el, text: textOf(el) }))
+        .filter((item) => item.text.toLowerCase().includes(lower))
+        .sort((a, b) => a.text.length - b.text.length)
+        .map((item) => item.el);
     }
 
     const roleMatch = ROLE_RE.exec(s);
     if (roleMatch) {
+      const { visible } = visibilityReader();
       const role = roleMatch[1].toLowerCase();
       const name = (roleMatch[2] || '').toLowerCase();
       return queryAll(roleSelector(role)).filter(
@@ -215,16 +244,70 @@
     const r = el.getBoundingClientRect();
     let left = r.left;
     let top = r.top;
+    let right = r.right === undefined ? r.left + r.width : r.right;
+    let bottom = r.bottom === undefined ? r.top + r.height : r.bottom;
     let win = el.ownerDocument && el.ownerDocument.defaultView;
     while (win && win !== window) {
       const frame = win.frameElement;
       if (!frame) break;
+      // Read geometry only after all scrolling. Clip in each child viewport
+      // before mapping into its parent's coordinates, including frame borders.
+      if (Number.isFinite(win.innerWidth)) {
+        left = Math.max(0, left); right = Math.min(win.innerWidth, right);
+        top = Math.max(0, top); bottom = Math.min(win.innerHeight, bottom);
+      }
       const fr = frame.getBoundingClientRect();
-      left += fr.left;
-      top += fr.top;
+      const sx = frame.offsetWidth ? fr.width / frame.offsetWidth : 1;
+      const sy = frame.offsetHeight ? fr.height / frame.offsetHeight : 1;
+      const ox = fr.left + (frame.clientLeft || 0) * sx;
+      const oy = fr.top + (frame.clientTop || 0) * sy;
+      left = ox + left * sx; right = ox + right * sx;
+      top = oy + top * sy; bottom = oy + bottom * sy;
+      const view = frame.ownerDocument.defaultView || window;
+      let node = frame;
+      while (node && node.nodeType === 1) {
+        const style = view.getComputedStyle(node);
+        const transform = style.transform;
+        if (transform && transform !== 'none') {
+          const m = /^matrix\(([^)]+)\)$/.exec(transform);
+          const values = m ? m[1].split(',').map(Number) : [];
+          if (values.length !== 6 || !values.every(Number.isFinite) || values[0] <= 0 || values[3] <= 0 || Math.abs(values[1]) > 1e-7 || Math.abs(values[2]) > 1e-7) {
+            throw new Error('cannot safely target an iframe with a non-axis-aligned transform');
+          }
+        }
+        if ((style.rotate && style.rotate !== 'none' && !/^0(?:deg|rad|turn)?$/.test(style.rotate)) || (style.perspective && style.perspective !== 'none')) {
+          throw new Error('cannot safely target an iframe with a non-axis-aligned transform');
+        }
+        if (style.scale && style.scale !== 'none' && style.scale.split(/\s+/).some((n) => !(parseFloat(n) > 0))) {
+          throw new Error('cannot safely target an iframe with a reflected transform');
+        }
+        const clipX = node !== frame && /^(hidden|clip|scroll|auto)$/.test(style.overflowX || style.overflow || '');
+        const clipY = node !== frame && /^(hidden|clip|scroll|auto)$/.test(style.overflowY || style.overflow || '');
+        if (clipX || clipY) {
+          const nr = node.getBoundingClientRect();
+          const nx = node.offsetWidth ? nr.width / node.offsetWidth : 1;
+          const ny = node.offsetHeight ? nr.height / node.offsetHeight : 1;
+          if (clipX) {
+            left = Math.max(left, nr.left + (node.clientLeft || 0) * nx);
+            right = Math.min(right, nr.left + ((node.clientLeft || 0) + node.clientWidth) * nx);
+          }
+          if (clipY) {
+            top = Math.max(top, nr.top + (node.clientTop || 0) * ny);
+            bottom = Math.min(bottom, nr.top + ((node.clientTop || 0) + node.clientHeight) * ny);
+          }
+        }
+        node = node.parentElement || (node.parentNode && node.parentNode.host) || null;
+      }
       win = frame.ownerDocument && frame.ownerDocument.defaultView;
     }
-    return { x: left + r.width / 2, y: top + r.height / 2, w: r.width, h: r.height };
+    if (frames.length) {
+      if (Number.isFinite(window.innerWidth)) {
+        left = Math.max(0, left); right = Math.min(window.innerWidth, right);
+        top = Math.max(0, top); bottom = Math.min(window.innerHeight, bottom);
+      }
+      if (right <= left || bottom <= top) throw new Error('iframe target is fully clipped');
+    }
+    return { x: (left + right) / 2, y: (top + bottom) / 2, w: right - left, h: bottom - top };
   };
   const rect = (el) => absoluteRect(el, true);
 
@@ -266,10 +349,11 @@
     const max = Math.max(1, Math.min(Number(opts.max) || 400, 2000));
     const root = opts.root ? document.querySelector(opts.root) : null;
     if (opts.root && !root) return '(snapshot root not found: ' + opts.root + ')';
+    const { visible, box } = visibilityReader();
 
     const inViewport = (el) => {
       if (scope !== 'viewport') return true;
-      const r = el.getBoundingClientRect();
+      const r = box(el);
       return r.bottom > 0 && r.top < window.innerHeight && r.right > 0 && r.left < window.innerWidth;
     };
 

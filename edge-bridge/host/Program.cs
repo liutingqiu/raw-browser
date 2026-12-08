@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net.WebSockets;
@@ -490,27 +491,40 @@ static async Task<bool> WaitForPortAsync(int port, TimeSpan timeout)
 
 static async Task<JsonObject?> ReceiveJson(WebSocket socket, byte[]? sharedBuffer = null)
 {
-    using var stream = new MemoryStream();
+    MemoryStream? stream = null;
     var buffer = sharedBuffer ?? new byte[64 * 1024];
-    while (true)
+    try
     {
-        WebSocketReceiveResult read;
-        try
+        while (true)
         {
-            read = await socket.ReceiveAsync(buffer, CancellationToken.None);
+            WebSocketReceiveResult read;
+            try
+            {
+                read = await socket.ReceiveAsync(buffer, CancellationToken.None);
+            }
+            catch (WebSocketException)
+            {
+                return null;
+            }
+            if (read.MessageType == WebSocketMessageType.Close) return null;
+            // Parsing finishes before reuse of the socket's buffer; JsonNode owns
+            // its data. The usual single-frame request needs no stream or copies.
+            if (stream is null && read.EndOfMessage)
+            {
+                var single = JsonNode.Parse(buffer.AsSpan(0, read.Count));
+                if (single is not JsonObject item) throw new JsonException("expected JSON object");
+                return item;
+            }
+            stream ??= new MemoryStream();
+            stream.Write(buffer, 0, read.Count);
+            if (stream.Length > 64 * 1024 * 1024) throw new InvalidOperationException("bridge message exceeded 64 MB");
+            if (read.EndOfMessage) break;
         }
-        catch (WebSocketException)
-        {
-            return null;
-        }
-        if (read.MessageType == WebSocketMessageType.Close) return null;
-        stream.Write(buffer, 0, read.Count);
-        if (stream.Length > 64 * 1024 * 1024) throw new InvalidOperationException("bridge message exceeded 64 MB");
-        if (read.EndOfMessage) break;
+        var parsed = JsonNode.Parse(stream.GetBuffer().AsSpan(0, checked((int)stream.Length)));
+        if (parsed is not JsonObject obj) throw new JsonException("expected JSON object");
+        return obj;
     }
-    var parsed = JsonNode.Parse(stream.ToArray());
-    if (parsed is not JsonObject obj) throw new JsonException("expected JSON object");
-    return obj;
+    finally { stream?.Dispose(); }
 }
 
 sealed class SocketRegistration(string? tabId, WebSocket socket)
@@ -768,18 +782,19 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
             {
                 var length = BitConverter.ToInt32(sizeBytes, 0);
                 if (length <= 0 || length > 64 * 1024 * 1024) throw new InvalidOperationException("invalid native message length");
-                var payload = new byte[length];
-                if (!await ReadExactlyOrEof(input, payload)) break;
+                var payload = ArrayPool<byte>.Shared.Rent(length);
                 JsonObject? message;
                 try
                 {
-                    message = JsonNode.Parse(payload)?.AsObject();
+                    if (!await ReadExactlyOrEof(input, payload.AsMemory(0, length))) break;
+                    message = JsonNode.Parse(payload.AsSpan(0, length))?.AsObject();
                 }
                 catch (Exception parseError) when (parseError is JsonException or InvalidOperationException)
                 {
                     log($"ignoring malformed native JSON: {parseError.Message}");
                     continue;
                 }
+                finally { ArrayPool<byte>.Shared.Return(payload); }
                 if (message is null) continue;
                 try
                 {
@@ -882,12 +897,12 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
         finally { outputLock.Release(); }
     }
 
-    static async Task<bool> ReadExactlyOrEof(Stream stream, byte[] buffer)
+    static async Task<bool> ReadExactlyOrEof(Stream stream, Memory<byte> buffer)
     {
         var offset = 0;
         while (offset < buffer.Length)
         {
-            var count = await stream.ReadAsync(buffer.AsMemory(offset));
+            var count = await stream.ReadAsync(buffer[offset..]);
             if (count == 0) return false;
             offset += count;
         }

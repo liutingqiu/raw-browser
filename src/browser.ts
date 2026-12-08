@@ -136,10 +136,10 @@ class Cdp {
       } catch {
         return;
       }
-      if (msg.id && this.pending.has(msg.id)) {
-        const p = this.pending.get(msg.id)!;
+      const p = msg.id ? this.pending.get(msg.id) : undefined;
+      if (p) {
         this.pending.delete(msg.id);
-        if (msg.error) p.reject(new Error(`${msg.error.message ?? "cdp error"} ${JSON.stringify(msg.error.data ?? "")}`.trim()));
+        if (msg.error) p.reject(Object.assign(new Error(`${msg.error.message ?? "cdp error"} ${JSON.stringify(msg.error.data ?? "")}`.trim()), { cdpCode: msg.error.code }));
         else p.resolve(msg.result);
         return;
       }
@@ -998,6 +998,7 @@ class PageHandle {
   private netInFlight = 0;
   private lastNetworkAt = Date.now();
   private networkEnabled = false;
+  private accessibilityEnabled = false;
   /** last known pointer position, so an interpolated move has an origin */
   private pointer: DragPoint | null = null;
 
@@ -1096,23 +1097,33 @@ class PageHandle {
     this.installed = true;
   }
 
-  private async evaluateWithHelpers(expression: string, timeoutMs = 30_000): Promise<any> {
-    if (!this.installed) {
-      await this.ensureHelpers();
-      return await this.evaluate(expression, timeoutMs);
+  private async evaluateWithHelpers(expression: string, timeoutMs = 30_000, awaitValue = false, retried = false): Promise<any> {
+    try {
+      if (!this.installed) {
+        const value = await this.evaluate(`(() => { ${INSTALL}; return (${expression}); })()`, timeoutMs);
+        this.installed = true;
+        return value;
+      }
+      const verLiteral = JSON.stringify(PAGE_HELPERS_VERSION);
+      const fused = `(${awaitValue ? 'async ' : ''}() => { if (typeof window.__mai === 'undefined' || globalThis.__rawHelpersVer !== ${verLiteral}) return { __rawNeedHelpers: true }; return { __rawOk: true, value: ${awaitValue ? 'await ' : ''}(${expression}) }; })()`;
+      const out = await this.evaluate(fused, timeoutMs);
+      if (out && typeof out === "object" && out.__rawOk === true) {
+        return out.value;
+      }
+      if (out && typeof out === "object" && out.__rawNeedHelpers === true) {
+        this.installed = false;
+        return await this.evaluateWithHelpers(expression, timeoutMs, awaitValue, true);
+      }
+      return out;
+    } catch (error) {
+      // This protocol rejection precedes execution. Never replay an action on
+      // a timeout, user exception, or context destruction during execution.
+      if (!retried && (error as { cdpCode?: number })?.cdpCode === -32000 && /Cannot find context with specified id/i.test((error as Error).message)) {
+        this.installed = false;
+        return await this.evaluateWithHelpers(expression, timeoutMs, awaitValue, true);
+      }
+      throw error;
     }
-    const verLiteral = JSON.stringify(PAGE_HELPERS_VERSION);
-    const fused = `(() => { if (typeof window.__mai === 'undefined' || globalThis.__rawHelpersVer !== ${verLiteral}) return { __rawNeedHelpers: true }; return { __rawOk: true, value: (${expression}) }; })()`;
-    const out = await this.evaluate(fused, timeoutMs);
-    if (out && typeof out === "object" && out.__rawOk === true) {
-      return out.value;
-    }
-    if (out && typeof out === "object" && out.__rawNeedHelpers === true) {
-      this.installed = false;
-      await this.ensureHelpers();
-      return await this.evaluate(expression, timeoutMs);
-    }
-    return out;
   }
 
   private async elementBox(selector: number | string) {
@@ -1753,8 +1764,7 @@ class PageHandle {
   ) {
     const timeout = opts.timeout ?? 20_000;
     const state = opts.state ?? "visible";
-    await this.ensureHelpers();
-    const result = await this.evaluate(
+    const result = await this.evaluateWithHelpers(
       `(() => {
         const sel = ${JSON.stringify(selector)};
         const state = ${JSON.stringify(state)};
@@ -1774,13 +1784,15 @@ class PageHandle {
           const observer = new MutationObserver(() => {
             if (!check()) return;
             observer.disconnect();
+            clearTimeout(timer);
             resolve('matched');
           });
           observer.observe(root, { childList: true, subtree: true, attributes: true, characterData: true });
-          setTimeout(() => { observer.disconnect(); resolve(null); }, ${timeout});
+          const timer = setTimeout(() => { observer.disconnect(); resolve(null); }, ${timeout});
         });
       })()`,
       timeout + 5_000,
+      true,
     );
     if (result !== "matched") {
       throw new Error(`timed out after ${timeout}ms waiting for ${selector} to be ${state}`);
@@ -1912,12 +1924,13 @@ class PageHandle {
       captureBeyondViewport: opts.fullPage === true || clip !== undefined,
     });
     const data = r.data as string;
-    const bytes = Buffer.from(data, "base64").length;
+    const buffer = Buffer.from(data, "base64");
+    const bytes = buffer.length;
     const file = path.resolve(
       opts.path ?? path.join(DOWNLOAD_DIR, `screenshot-${new Date().toISOString().replace(/[:.]/g, "-")}.${format === "jpeg" ? "jpg" : "png"}`),
     );
     ensureDir(path.dirname(file));
-    fs.writeFileSync(file, Buffer.from(data, "base64"));
+    fs.writeFileSync(file, buffer);
 
     const mime = format === "jpeg" ? "image/jpeg" : "image/png";
     let attached = false;
@@ -2255,21 +2268,26 @@ class PageHandle {
    * that are far more stable than CSS classes.
    */
   async axSnapshot(opts: { max?: number; interestingOnly?: boolean } = {}) {
-    await this.cdp.send("Accessibility.enable");
+    if (!this.accessibilityEnabled) {
+      await this.cdp.send("Accessibility.enable");
+      this.accessibilityEnabled = true;
+    }
     const { nodes } = (await this.cdp.send("Accessibility.getFullAXTree", {}, 30_000)) as { nodes?: any[] };
-    const max = Math.max(1, Math.min(Number(opts.max) || 500, 5000));
+    const max = Math.trunc(Math.max(1, Math.min(Number(opts.max) || 500, 5000)));
     const interest = opts.interestingOnly !== false;
-    return (nodes ?? [])
-      .filter((node) => !node.ignored)
-      .filter((node) => !interest || node.role?.value !== "generic")
-      .slice(0, max)
-      .map((node) => ({
+    const out = [];
+    for (const node of nodes ?? []) {
+      if (node.ignored || (interest && node.role?.value === "generic")) continue;
+      out.push({
         role: node.role?.value ?? "",
         name: node.name?.value ?? "",
         description: node.description?.value ?? "",
         value: node.value?.value,
         nodeId: node.nodeId,
-      }));
+      });
+      if (out.length >= max) break;
+    }
+    return out;
   }
 
   /** inject a stylesheet into a tab (this tab by default) */

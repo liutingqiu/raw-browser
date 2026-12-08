@@ -24,7 +24,11 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: npm
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 9.0.x
       - run: npm ci
+      - run: dotnet build edge-bridge/host/RawEdgeBridge.csproj -c Release --nologo -warnaserror
       - run: npm run check
       - name: the published entry point must boot
         run: node dist/browser-cli.js --help
