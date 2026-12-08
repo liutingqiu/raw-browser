@@ -3,7 +3,7 @@
  * Kept in a real .js file so regex escapes are not mangled by template literals.
  */
 (() => {
-  const HELPERS_VER = '0.9.1';
+  const HELPERS_VER = '0.9.2';
   if (window.__mai && globalThis.__rawHelpersVer === HELPERS_VER) return 'ready';
 
   const textOf = (el) => {
@@ -128,10 +128,33 @@
   /** element references handed out by snapshot(), kept out of the DOM */
   const refs = new Map();
 
+  // A node can still be connected to a document whose iframe was removed or
+  // navigated. Validate the entire embedding chain before using its geometry.
+  const refConnected = (el) => {
+    if (!el.isConnected) return false;
+    try {
+      let doc = el.ownerDocument;
+      while (doc && doc !== document) {
+        const frame = doc.defaultView && doc.defaultView.frameElement;
+        if (!frame || !frame.isConnected || frame.contentDocument !== doc) return false;
+        doc = frame.ownerDocument;
+      }
+      return doc === document;
+    } catch {
+      // A frame may have navigated across origins since the last snapshot.
+      return false;
+    }
+  };
+
   /** every locator syntax: number | css | css= | xpath= | text= | :has-text() | role= */
   const findAll = (sel) => {
     if (typeof sel === 'number' || (typeof sel === 'string' && /^\d+$/.test(sel.trim()) && !sel.includes('='))) {
-      const el = refs.get(Number(sel));
+      const index = Number(sel);
+      const el = refs.get(index);
+      if (el && !refConnected(el)) {
+        refs.delete(index);
+        return [];
+      }
       return el ? [el] : [];
     }
     if (sel === undefined || sel === null || sel === '') return [];

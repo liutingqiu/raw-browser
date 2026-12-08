@@ -119,9 +119,9 @@ test("raw-bridge CLI: tabs preserves windowId, groupId, discarded and status and
     if (req.url === "/json/version") {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({
-        Browser: "RawChromeBridge/0.9.1",
+        Browser: "RawChromeBridge/0.9.2",
         "Protocol-Version": "1.3",
-        "Raw-Extension-Version": "0.9.1",
+        "Raw-Extension-Version": "0.9.2",
         "Raw-Account": "work@example.com",
         "Raw-Profile-Id": "prof-a",
       }));

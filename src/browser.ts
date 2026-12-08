@@ -747,7 +747,7 @@ export async function getSpace(name: string): Promise<Space> {
  * ------------------------------------------------------------------ */
 
 const INSTALL = fs.readFileSync(new URL("./page-helpers.js", import.meta.url), "utf8");
-const PAGE_HELPERS_VERSION = /\bHELPERS_VER\s*=\s*(['"])([^'"]+)\1/.exec(INSTALL)?.[2] ?? "0.9.1";
+const PAGE_HELPERS_VERSION = /\bHELPERS_VER\s*=\s*(['"])([^'"]+)\1/.exec(INSTALL)?.[2] ?? "0.9.2";
 
 /* ------------------------------------------------------------------ *
  * key / mouse helpers

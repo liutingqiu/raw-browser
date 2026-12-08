@@ -260,9 +260,9 @@ function startMockBridge(token) {
     if (urlPath === "/json/version") {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({
-        Browser: "RawChromeBridge/0.9.1",
+        Browser: "RawChromeBridge/0.9.2",
         "Protocol-Version": "1.3",
-        "Raw-Extension-Version": "0.9.1",
+        "Raw-Extension-Version": "0.9.2",
       }));
       return;
     }
@@ -870,7 +870,7 @@ async function spawnHostInstance(port, token) {
   child.stdin.write(nativeFrame({
     kind: "hello",
     extensionId: "bench",
-    version: "0.9.1",
+    version: "0.9.2",
     protocolVersion: "1",
     userAgent: "RawBench/1",
   }));

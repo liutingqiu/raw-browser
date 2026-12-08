@@ -161,7 +161,7 @@ function startMockBridge(token) {
     }
     if (req.url === "/json/version") {
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ Browser: "RawChromeBridge/0.9.1", "Protocol-Version": "1.3", "Raw-Extension-Version": "0.9.1" }));
+      res.end(JSON.stringify({ Browser: "RawChromeBridge/0.9.2", "Protocol-Version": "1.3", "Raw-Extension-Version": "0.9.2" }));
       return;
     }
     if (req.url === "/json/list") {
@@ -715,7 +715,7 @@ test(
         await new Promise((r) => setTimeout(r, 50));
       }
 
-      child.stdin.write(nativeFrame({ kind: "hello", extensionId: "test", version: "0.9.1", protocolVersion: "1", userAgent: "Test/1" }));
+      child.stdin.write(nativeFrame({ kind: "hello", extensionId: "test", version: "0.9.2", protocolVersion: "1", userAgent: "Test/1" }));
 
       let outBuf = Buffer.alloc(0);
       child.stdout.on("data", (chunk) => {

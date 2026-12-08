@@ -5,6 +5,16 @@ follow Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-08
+
+### Fixed
+
+- **Stale snapshot refs**: numeric element refs now expire when the original
+  element or its embedding iframe is removed or the frame navigates. Actions
+  return the existing element-not-found error instead of using stale geometry.
+- **Injected helper refresh**: synchronized the helper version so existing
+  pages load the updated reference validation on their next helper call.
+
 ## [0.9.1] - 2026-12-08
 
 Stabilization and packaging release. For users upgrading from npm `0.7.0`, this
@@ -364,7 +374,8 @@ agent runtime that calls this server.
 - Strict TypeScript checking, a locked development toolchain, and full CLI protocol, setup, and permission smoke tests now gate publication.
 - Browser smoke testing uses a disposable profile and covers forms, iframes, downloads, screenshots, isolated spaces, cleanup, and CPU timeouts.
 
-[Unreleased]: https://github.com/liutingqiu/raw-browser/compare/v0.9.1...HEAD
+[Unreleased]: https://github.com/liutingqiu/raw-browser/compare/v0.9.2...HEAD
+[0.9.2]: https://github.com/liutingqiu/raw-browser/releases/tag/v0.9.2
 [0.9.1]: https://github.com/liutingqiu/raw-browser/releases/tag/v0.9.1
 [0.9.0]: https://github.com/liutingqiu/raw-browser/releases/tag/v0.9.0
 [0.7.0]: https://github.com/liutingqiu/raw-browser/releases/tag/v0.7.0

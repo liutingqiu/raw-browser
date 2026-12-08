@@ -52,6 +52,8 @@ function loadHelpers() {
   const state = { matched: [], exec: [] };
 
   const document = {
+    title: "Test page",
+    body: { innerText: "" },
     querySelectorAll(selector) {
       return selector === "iframe,frame" ? [] : state.matched;
     },
@@ -85,12 +87,18 @@ function loadHelpers() {
   window.window = window;
   Object.defineProperty(document, "defaultView", { get: () => window });
 
-  const context = vm.createContext({ window, document, Event: FakeEvent, console });
+  const context = vm.createContext({ window, document, location: { href: "https://test.invalid/" }, Event: FakeEvent, console });
   vm.runInContext(helpersSource, context, { filename: "page-helpers.js" });
 
   const makeElement = (overrides = {}) => {
     const el = new FakeInput();
     el.tagName = "INPUT";
+    el.isConnected = true;
+    el.getBoundingClientRect = () => ({ x: 10, y: 10, left: 10, top: 10, right: 110, bottom: 30, width: 100, height: 20 });
+    el.getAttribute = () => null;
+    el.removeAttribute = () => {};
+    el.innerText = "";
+    el.textContent = "";
     el.isContentEditable = false;
     el.events = [];
     el.classList = { contains: () => false };
@@ -126,6 +134,56 @@ test("setValue writes through the Monaco editor that owns the element", () => {
 
   assert.deepEqual({ ...result }, { ok: true, strategy: "monaco", length: 8 });
   assert.deepEqual(written, ["print(1)"]);
+});
+
+test("snapshot refs expire when their original element is detached", () => {
+  const { mai, makeElement, state } = loadHelpers();
+  const el = makeElement();
+  state.matched = [el];
+
+  const snapshot = mai.snapshot();
+  assert.match(snapshot, /\[0\] input/);
+  assert.equal(mai.findAll(0).length, 1);
+  assert.equal(mai.findAll(0)[0], el);
+
+  el.isConnected = false;
+  assert.equal(mai.findAll(0).length, 0);
+  assert.equal(mai.findAll(0).length, 0);
+});
+
+test("snapshot refs preserve identity after a move and never retarget a replacement", () => {
+  const { mai, makeElement, state } = loadHelpers();
+  const original = makeElement();
+  state.matched = [original];
+  mai.snapshot();
+  assert.equal(mai.find("0"), original);
+  state.matched = [makeElement()];
+  assert.equal(mai.find("0"), original, "connected original keeps its identity");
+  original.isConnected = false;
+  assert.equal(mai.find("0"), null, "a matching replacement must not inherit the ref");
+  mai.snapshot();
+  assert.equal(mai.find(0), state.matched[0], "a fresh snapshot can reference the replacement");
+});
+
+test("snapshot refs reject disconnected, navigated, and inaccessible embedding frames", () => {
+  const { mai, makeElement, state, document, window } = loadHelpers();
+  const frame = makeElement({ ownerDocument: document, tagName: "IFRAME" });
+  const childDoc = { defaultView: { frameElement: frame, getComputedStyle: window.getComputedStyle } };
+  frame.contentDocument = childDoc;
+  const el = makeElement({ ownerDocument: childDoc });
+  state.matched = [el];
+  mai.snapshot();
+  assert.equal(mai.find(0), el);
+  frame.isConnected = false;
+  assert.equal(mai.find(0), null);
+  frame.isConnected = true;
+  mai.snapshot();
+  frame.contentDocument = {};
+  assert.equal(mai.find(0), null, "old document must not survive iframe navigation");
+  frame.contentDocument = childDoc;
+  mai.snapshot();
+  Object.defineProperty(childDoc.defaultView, "frameElement", { get() { throw new Error("SecurityError"); } });
+  assert.equal(mai.find(0), null, "cross-origin navigation fails closed");
 });
 
 test("setValue refuses to guess when several Monaco editors exist and none owns the element", () => {

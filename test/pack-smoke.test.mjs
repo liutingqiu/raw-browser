@@ -93,9 +93,9 @@ function startMockBridge(token) {
     if (req.url === "/json/version") {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({
-        Browser: "RawChromeBridge/0.9.1",
+        Browser: "RawChromeBridge/0.9.2",
         "Protocol-Version": "1.3",
-        "Raw-Extension-Version": "0.9.1",
+        "Raw-Extension-Version": "0.9.2",
       }));
       return;
     }
@@ -239,7 +239,7 @@ test("npm pack smoke: unpacked tarball runs raw-bridge (with dist/page-helpers.j
         });
 
       const init = await call("initialize", { protocolVersion: "2024-11-05" });
-      assert.equal(init.result.serverInfo.version, "0.9.1");
+      assert.equal(init.result.serverInfo.version, "0.9.2");
       assert.equal(typeof init.result.instructions, "string");
 
       const list = await call("tools/list");

@@ -78,6 +78,33 @@ const script = `
   if (!Array.isArray(frames) || frames.length < 2) throw new Error("frame tree did not include the iframe");
   const ax = await page.axSnapshot();
   if (!Array.isArray(ax) || !ax.length) throw new Error("accessibility snapshot was empty");
+  const snapshotRef = async (label) => {
+    const line = (await page.snapshot()).split("\\n").find((line) => line.includes('"' + label + '"'));
+    if (!line) throw new Error("snapshot missing " + label);
+    return Number(line.slice(1, line.indexOf("]")));
+  };
+  const nameRef = await snapshotRef("raw user Name");
+  await page.eval("document.body.append(document.querySelector('#name'))");
+  if (!(await page.find(nameRef))) throw new Error("moving a connected node invalidated its ref");
+  await page.eval("document.querySelector('#name').replaceWith(document.querySelector('#name').cloneNode(true))");
+  let staleClickRejected = false;
+  try { await page.click(nameRef); } catch (error) { staleClickRejected = /element not found/.test(error.message); }
+  if (!staleClickRejected) throw new Error("stale click was not rejected");
+  let staleFillRejected = false;
+  try { await page.fill(String(nameRef), "wrong target"); } catch (error) { staleFillRejected = /element not found/.test(error.message); }
+  if (!staleFillRejected) throw new Error("stale fill was not rejected");
+  if (await page.eval("document.querySelector('#name').value") !== "raw user") throw new Error("stale fill changed replacement");
+  const shadowRef = await snapshotRef("Shadow");
+  await page.eval("document.querySelector('#shadow-host').remove()");
+  if (await page.find(shadowRef)) throw new Error("removed shadow root kept its ref");
+  const frameRef = await snapshotRef("Go");
+  await page.eval("document.querySelector('iframe').srcdoc = '<button>After</button>'");
+  await page.waitForFunction("() => document.querySelector('iframe').contentDocument?.body?.textContent === 'After'", { timeout: 2000 });
+  if (await page.find(frameRef)) throw new Error("navigated iframe kept its old ref");
+  const removedFrameRef = await snapshotRef("After");
+  await page.eval("document.querySelector('iframe').remove()");
+  if (await page.find(removedFrameRef)) throw new Error("removed iframe kept its ref");
+  console.log("snapshot ref identity, stale click/fill, shadow removal, and iframe lifecycle passed");
   const first = await space("first");
   const firstPage = await first.newPage(${JSON.stringify(url)});
   await firstPage.eval("document.cookie='isolated=first'");
