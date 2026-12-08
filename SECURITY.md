@@ -31,3 +31,17 @@ Configuration, downloads, bridge tokens and the dedicated browser profile are st
 `~/.raw/`. Remote page content is untrusted input to the model and can influence subsequent tool
 calls; use the calling agent's permission mode when reviewing content that should not trigger state
 changes automatically.
+
+### Profile identification and escape hatches
+
+- **Local profile labeling**: on startup, `edge-bridge/extension/service-worker.js` queries
+  `https://accounts.google.com/ListAccounts?gpsia=1&source=ogb&json=standard` and
+  `https://mail.google.com/mail/u/0/feed/atom` with browser credentials solely to identify the
+  signed-in email for multi-profile routing. If that returns empty, the native host falls back to
+  reading the browser's local `Local State` profile cache. The resolved email is stored only locally
+  in `~/.raw/{chrome,edge}-sessions.json` and exposed on loopback `/json/version` behind the bridge
+  token; it is never transmitted to any third party.
+- **`raw_call` escape hatch**: the MCP `raw_call` tool (and `raw-bridge call`) forwards arbitrary
+  `Raw.*` or browser-level CDP methods directly to the bridge and is **not** subject to MCP
+  tab-ownership checks. Treat `raw_call` as full browser authority and restrict or review it in the
+  calling agent's policy layer (for example, HOL Guard blocks `raw_eval` and `raw_call` by default).

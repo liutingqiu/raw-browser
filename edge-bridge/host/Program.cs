@@ -7,7 +7,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading.Channels;
 
-const string Version = "0.9.0";
+const string Version = "0.9.1";
 
 var processName = Process.GetCurrentProcess().ProcessName;
 string? forcedBrowser = Environment.GetEnvironmentVariable("RAW_BRIDGE_BROWSER");
@@ -95,7 +95,7 @@ if (!await WaitForPortAsync(port, TimeSpan.FromSeconds(10)))
     return 3;
 }
 
-var native = new NativeChannel(Console.OpenStandardInput(), Console.OpenStandardOutput(), Log);
+var native = new NativeChannel(Console.OpenStandardInput(), Console.OpenStandardOutput(), browserKind, Log);
 var builder = WebApplication.CreateSlimBuilder(args);
 builder.Logging.ClearProviders();
 builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
@@ -181,8 +181,7 @@ app.MapGet("/json/list", async (HttpContext context) =>
 app.MapMethods("/json/new", ["GET", "PUT"], async (HttpContext context) =>
 {
     if (!Authorized(context)) return Results.Unauthorized();
-    var raw = context.Request.QueryString.Value?.TrimStart('?') ?? "about%3Ablank";
-    var url = Uri.UnescapeDataString(raw);
+    var url = ParseNewTabUrl(context.Request.QueryString.Value);
     var active = !string.Equals(context.Request.Headers["X-Raw-Tab-Active"], "0", StringComparison.Ordinal);
     var tab = await native.RequestAsync("createTab", new JsonObject { ["url"] = url, ["active"] = active });
     var id = tab?["id"]?.GetValue<string>() ?? throw new InvalidOperationException("extension returned no tab id");
@@ -257,6 +256,31 @@ static bool FixedEquals(string left, string right)
     var a = Encoding.UTF8.GetBytes(left);
     var b = Encoding.UTF8.GetBytes(right);
     return a.Length == b.Length && CryptographicOperations.FixedTimeEquals(a, b);
+}
+
+static string ParseNewTabUrl(string? queryString)
+{
+    var raw = queryString?.TrimStart('?') ?? "";
+    if (string.IsNullOrWhiteSpace(raw)) return "about:blank";
+    // Strip any bridge auth `token=...` query parameter so the secret never
+    // leaks into chrome.tabs.create or browser history.
+    var segments = raw.Split('&', StringSplitOptions.RemoveEmptyEntries);
+    var kept = new List<string>(segments.Length);
+    foreach (var segment in segments)
+    {
+        var eq = segment.IndexOf('=');
+        var key = eq >= 0 ? Uri.UnescapeDataString(segment[..eq]) : Uri.UnescapeDataString(segment);
+        if (string.Equals(key, "token", StringComparison.OrdinalIgnoreCase)) continue;
+        kept.Add(segment);
+    }
+    if (kept.Count == 0) return "about:blank";
+    var joined = string.Join("&", kept);
+    if (kept.Count == 1 && kept[0].StartsWith("url=", StringComparison.OrdinalIgnoreCase))
+    {
+        joined = kept[0][4..];
+    }
+    var url = Uri.UnescapeDataString(joined).Trim();
+    return string.IsNullOrEmpty(url) ? "about:blank" : url;
 }
 
 static async Task PumpPageSocket(WebSocket socket, Guid connection, string tabId, NativeChannel native)
@@ -375,7 +399,7 @@ sealed class SocketRegistration(string? tabId, WebSocket socket)
         });
 }
 
-sealed class NativeChannel(Stream input, Stream output, Action<string> log)
+sealed class NativeChannel(Stream input, Stream output, string browserKind, Action<string> log)
 {
     readonly ConcurrentDictionary<string, TaskCompletionSource<JsonNode?>> pending = new();
     readonly ConcurrentDictionary<Guid, SocketRegistration> pageSockets = new();
@@ -577,7 +601,7 @@ sealed class NativeChannel(Stream input, Stream output, Action<string> log)
                 AccountEmail = message["email"]?.GetValue<string>();
                 if (string.IsNullOrEmpty(AccountEmail))
                 {
-                    AccountEmail = SessionTable.LookupChromeEmail(ProfileId);
+                    AccountEmail = SessionTable.LookupChromeEmail(ProfileId, browserKind);
                     if (!string.IsNullOrEmpty(AccountEmail)) message["email"] = AccountEmail;
                 }
                 log($"extension hello version={ExtensionVersion} protocol={ExtensionProtocol} profile={ProfileId} account={AccountEmail}");
@@ -700,7 +724,7 @@ static class SessionTable
             {
                 foreach (var previous in sessions.Where(s => s.ProfileId == profileId && s.Pid != pid).ToList())
                 {
-                    TryKill(previous.Pid);
+                    TryKill(previous.Pid, log);
                     sessions.Remove(previous);
                     log($"retired pid={previous.Pid} for profile {profileId}");
                 }
@@ -795,22 +819,46 @@ static class SessionTable
         File.Move(tmp, path, overwrite: true);
     }
 
-    /// Chrome does not tell a native host which profile launched it. The
+    static string BrowserUserDataDir(string browserKind)
+    {
+        var isEdge = string.Equals(browserKind, "edge", StringComparison.OrdinalIgnoreCase);
+        if (OperatingSystem.IsWindows())
+        {
+            var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            return isEdge
+                ? Path.Combine(localAppData, "Microsoft", "Edge", "User Data")
+                : Path.Combine(localAppData, "Google", "Chrome", "User Data");
+        }
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (OperatingSystem.IsMacOS())
+        {
+            return isEdge
+                ? Path.Combine(home, "Library", "Application Support", "Microsoft Edge")
+                : Path.Combine(home, "Library", "Application Support", "Google", "Chrome");
+        }
+        var configRoot = Environment.GetEnvironmentVariable("XDG_CONFIG_HOME");
+        if (string.IsNullOrWhiteSpace(configRoot)) configRoot = Path.Combine(home, ".config");
+        return isEdge
+            ? Path.Combine(configRoot, "microsoft-edge")
+            : Path.Combine(configRoot, "google-chrome");
+    }
+
+    /// Chrome/Edge do not tell a native host which profile launched it. The
     /// extension stores its own id per profile; the profile picker name is the
-    /// address shown in Chrome's Local State.
-    public static string LookupChromeEmail(string? profileId)
+    /// address shown in the browser's Local State.
+    public static string LookupChromeEmail(string? profileId, string browserKind = "chrome")
     {
         if (string.IsNullOrEmpty(profileId)) return "";
         try
         {
-            var chrome = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config", "google-chrome");
-            var localState = Path.Combine(chrome, "Local State");
+            var userDataDir = BrowserUserDataDir(browserKind);
+            var localState = Path.Combine(userDataDir, "Local State");
             if (!File.Exists(localState)) return "";
             var info = JsonNode.Parse(File.ReadAllText(localState))?["profile"]?["info_cache"]?.AsObject();
             if (info is null) return "";
             foreach (var profile in info)
             {
-                var folder = Path.Combine(chrome, profile.Key, "Local Extension Settings", "gfpadofoapicldopjkghnfbnbkljihmk");
+                var folder = Path.Combine(userDataDir, profile.Key, "Local Extension Settings", "gfpadofoapicldopjkghnfbnbkljihmk");
                 if (!Directory.Exists(folder)) continue;
                 var found = false;
                 foreach (var file in Directory.EnumerateFiles(folder))
@@ -845,13 +893,23 @@ static class SessionTable
         if (pid <= 0) return false;
         try
         {
-            var process = Process.GetProcessById(pid);
+            using var process = Process.GetProcessById(pid);
             return !process.HasExited;
         }
         catch
         {
             return false;
         }
+    }
+
+    static bool IsBridgeHostProcess(string? processName)
+    {
+        if (string.IsNullOrWhiteSpace(processName)) return false;
+        var name = processName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+            ? processName[..^4]
+            : processName;
+        return string.Equals(name, "raw-edge-bridge", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(name, "raw-chrome-bridge", StringComparison.OrdinalIgnoreCase);
     }
 
     static bool CanBind(int port)
@@ -869,11 +927,16 @@ static class SessionTable
         }
     }
 
-    static void TryKill(int pid)
+    static void TryKill(int pid, Action<string>? log = null)
     {
         try
         {
-            var process = Process.GetProcessById(pid);
+            using var process = Process.GetProcessById(pid);
+            if (!IsBridgeHostProcess(process.ProcessName))
+            {
+                log?.Invoke($"skipping kill for reused pid={pid} ({process.ProcessName})");
+                return;
+            }
             process.Kill();
             process.WaitForExit(2000);
         }

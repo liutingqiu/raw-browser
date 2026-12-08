@@ -27,7 +27,7 @@ export const EXPECTED_EXTENSION_ID = "gfpadofoapicldopjkghnfbnbkljihmk";
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPT_DIR, "..");
 const HOST_PROJECT = path.join(REPO_ROOT, "edge-bridge", "host", "RawEdgeBridge.csproj");
-const DEFAULT_RELEASE_BASE = "https://github.com/liutingqiu/raw-browser/releases/download";
+export const DEFAULT_RELEASE_BASE = "https://github.com/liutingqiu/raw-browser/releases/download";
 const PACKAGE = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"));
 
 function pathFor(platform) {
@@ -238,7 +238,8 @@ function checksumFor(text, asset) {
 export function releaseAssetUrls(releaseBase, version, assetName) {
   const base = String(releaseBase).replace(/\/+$/, "");
   const versioned = `${base}/v${version}/${assetName}`;
-  const latest = `${base}/latest/download/${assetName}`;
+  const latestBase = `${base.replace(/\/download$/, "")}/latest/download`;
+  const latest = `${latestBase}/${assetName}`;
   return versioned === latest ? [versioned] : [versioned, latest];
 }
 
@@ -275,15 +276,15 @@ async function downloadPrebuilt(plan, destination, releaseBase) {
     fs.writeFileSync(archive, Buffer.from(await response.arrayBuffer()));
 
     try {
-      let sumsResponse = await fetch(`${base}/v${plan.version}/SHA256SUMS.txt`, {
-        redirect: "follow",
-        signal: AbortSignal.timeout(30_000),
-      });
-      if (!sumsResponse.ok) {
-        sumsResponse = await fetch(`${base}/latest/download/SHA256SUMS.txt`, {
+      const sumsUrls = releaseAssetUrls(base, plan.version, "SHA256SUMS.txt");
+      const orderedSumsUrls = usedUrl === urls[1] && sumsUrls.length > 1 ? [sumsUrls[1], sumsUrls[0]] : sumsUrls;
+      let sumsResponse;
+      for (const sumsUrl of orderedSumsUrls) {
+        sumsResponse = await fetch(sumsUrl, {
           redirect: "follow",
           signal: AbortSignal.timeout(30_000),
         });
+        if (sumsResponse.ok) break;
       }
       if (sumsResponse.ok) {
         const expected = checksumFor(await sumsResponse.text(), plan.assetName);

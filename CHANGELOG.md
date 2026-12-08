@@ -5,26 +5,60 @@ follow Semantic Versioning.
 
 ## [Unreleased]
 
-### Fixed
+## [0.9.1] - 2026-12-08
 
-- **One bridge host per signed-in profile.** A newly started host used to kill
-  every other host with the same name, so several Chrome or Edge profiles took
-  turns owning the single bridge port and the extension hello flooded the log.
-  Each profile now keeps its own host. Chrome ports start at 9334 and Edge
-  ports at 9333, with sixteen ports available. A reconnect retires only the
-  previous host of that same profile.
+Stabilization and packaging release. For users upgrading from npm `0.7.0`, this
+release includes all `0.9.0` browser-native changes (tab ownership, automatic
+tab groups, origin permissions, 27 MCP tools, per-profile bridge hosts, and the
+removal of the old multi-agent substrate) together with the fixes below.
 
 ### Added
 
-- The extension hello carries a stable per-profile id. The host writes
-  `~/.raw/chrome-sessions.json` or `~/.raw/edge-sessions.json` with the profile
-  id, port, and account address. On Chrome the address comes from the profile
-  picker when the hello does not include one.
-- `"account"` in `~/.raw/browser-profiles/current.json` (or
-  `RAW_BROWSER_ACCOUNT`) selects which live profile `raw` drives. The value is
-  the email or the profile id. `raw status` lists every connected profile.
-  With more than one profile and no account selected, `raw run` stops and
-  prints the list instead of attaching to an arbitrary one.
+- **Configurable MCP tab-hygiene instructions**: the MCP `initialize` response
+  now includes practical shared-browser tab-hygiene guidelines by default. Set
+  `RAW_MCP_INSTRUCTIONS=off` (or `0` / `false`) to omit `instructions`.
+- **Unpacked tarball smoke test**: `npm test` now packs `raw-browser` into a
+  temporary directory without `src/` and verifies `raw-bridge` (including
+  `dist/page-helpers.js` loading), `raw-mcp`, and `dist/browser-cli.js`.
+
+### Changed
+
+- **Slimmer npm package**: excluded demo media (`assets/demo.gif`,
+  `assets/demo.mp4`, `assets/social-card.*`) and dev/CI-only scripts from
+  `package.json#files`, keeping runtime/installer scripts and
+  `assets/architecture.svg`.
+
+### Fixed
+
+- **Published `raw-bridge` `ENOENT`**: `scripts/raw-bridge.mjs` now loads
+  `dist/page-helpers.js` first and falls back to `src/page-helpers.js` only in
+  unbuilt local checkouts.
+- **Tab-group reuse in MCP**: `scripts/raw-bridge.mjs` `tabs` now preserves
+  `windowId`, `groupId`, `discarded`, and `status`, restoring `ensureGrouped`
+  group lookup and reuse.
+- **Multi-profile `RAW_HOME` & `sessions.json` support**: `scripts/raw-bridge.mjs`
+  and `mcp/raw-browser-mcp.mjs` now respect `RAW_HOME` and select live profile
+  ports/tokens from `{browser}-sessions.json` via `RAW_BROWSER_ACCOUNT` or
+  `browser-profiles/current.json`, falling back to `{browser}-bridge.json`.
+- **Multi-session MCP ownership isolation**: MCP processes without
+  `RAW_OWNER_LABEL` now generate unique process-scoped default labels,
+  `raw_claim { label }` only renames tabs claimed by that MCP session, and
+  non-default profile ports store ownership in
+  `tab-owners-<browser>-<port>.json`.
+- **First-run lock directory**: `scripts/tab-owners.mjs` creates missing parent
+  directories before creating the `.lock` file, preventing `ENOENT` on a fresh
+  `$RAW_HOME`.
+- **Invalid `raw_use` error shape**: `raw_use` now returns `{ text, isError: true }`
+  when given an unsupported browser name.
+- **Installer `latest` fallback URLs**: fixed `scripts/install-edge-bridge.mjs`
+  and `scripts/install-edge-bridge.ps1` so fallback asset and `SHA256SUMS.txt`
+  downloads use `.../releases/latest/download/<asset>` without duplicating
+  `/download/`.
+- **Native host safety and cross-platform profile lookup**: `edge-bridge/host/Program.cs`
+  now checks `ProcessName` (`raw-edge-bridge` / `raw-chrome-bridge`) before
+  retiring a previous PID, maps Chrome and Edge user data directories on Linux,
+  macOS, and Windows in `LookupChromeEmail`, and strips `?token=` from
+  `/json/new` so bridge secrets never reach `chrome.tabs.create`.
 
 ## [0.9.0] - 2026-11-14
 
@@ -37,6 +71,13 @@ verifier — was removed before this release; orchestration now belongs to the
 agent runtime that calls this server.
 
 ### Added
+
+- **One bridge host per signed-in profile**: each Chrome or Edge profile keeps
+  its own native host (Chrome ports start at `9334`, Edge at `9333`, sixteen
+  ports per browser), writes `~/.raw/{chrome,edge}-sessions.json`, and retires
+  only the previous host of that same profile. `"account"` in
+  `~/.raw/browser-profiles/current.json` (or `RAW_BROWSER_ACCOUNT`) selects
+  which live profile `raw` drives.
 
 - **Origin permissions**: `~/.raw/permissions.json` with `allow` / `ask` / `deny`
   per origin, plus `raw_approve` for session or persistent approval.
@@ -323,7 +364,8 @@ agent runtime that calls this server.
 - Strict TypeScript checking, a locked development toolchain, and full CLI protocol, setup, and permission smoke tests now gate publication.
 - Browser smoke testing uses a disposable profile and covers forms, iframes, downloads, screenshots, isolated spaces, cleanup, and CPU timeouts.
 
-[Unreleased]: https://github.com/liutingqiu/raw-browser/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/liutingqiu/raw-browser/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/liutingqiu/raw-browser/releases/tag/v0.9.1
 [0.9.0]: https://github.com/liutingqiu/raw-browser/releases/tag/v0.9.0
 [0.7.0]: https://github.com/liutingqiu/raw-browser/releases/tag/v0.7.0
 [0.6.2]: https://github.com/liutingqiu/raw-browser/releases/tag/v0.6.2

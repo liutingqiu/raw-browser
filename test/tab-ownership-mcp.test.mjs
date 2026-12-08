@@ -277,3 +277,89 @@ test("TabOwnership: every claimed tab joins a model-named task group", async () 
     a.close();
   }
 });
+
+test("TabOwnership: two MCP processes without RAW_OWNER_LABEL do not collide", async () => {
+  const world = makeWorld();
+  const a = await boot(world, { RAW_OWNER_LABEL: "" });
+  const b = await boot(world, { RAW_OWNER_LABEL: "" });
+  try {
+    const openedA = await a.tool("raw_goto", { url: "https://a.example/" });
+    assert.equal(openedA.isError, false, openedA.text);
+    const openedB = await b.tool("raw_goto", { url: "https://b.example/" });
+    assert.equal(openedB.isError, false, openedB.text);
+    assert.notEqual(openedA.data.label, openedB.data.label);
+    assert.notEqual(openedA.data.tabId, openedB.data.tabId);
+
+    // Process B cannot write to or close Process A's tab without clone/force.
+    const writeDenied = await b.tool("raw_click", { selector: "#go", tabId: openedA.data.tabId });
+    assert.equal(writeDenied.isError, true);
+    assert.match(writeDenied.text, /read-only/);
+
+    const closeDenied = await b.tool("raw_close", { tabId: openedA.data.tabId });
+    assert.equal(closeDenied.isError, true);
+    assert.match(closeDenied.text, /pass "force": true/);
+  } finally {
+    a.close();
+    b.close();
+  }
+});
+
+test("TabOwnership: renaming in one MCP session never hijacks another session's tabs", async () => {
+  const world = makeWorld();
+  const a = await boot(world, { RAW_OWNER_LABEL: "shared" });
+  const b = await boot(world, { RAW_OWNER_LABEL: "shared" });
+  try {
+    const tabA = await a.tool("raw_new", { url: "https://a.example/" });
+    assert.equal(tabA.isError, false, tabA.text);
+    const tabB = await b.tool("raw_new", { url: "https://b.example/" });
+    assert.equal(tabB.isError, false, tabB.text);
+
+    // Process B renames itself to "worker-b": only tabB moves; tabA stays with "shared".
+    const renamed = await b.tool("raw_claim", { label: "worker-b", url: "https://b2.example/" });
+    assert.equal(renamed.isError, false, renamed.text);
+
+    const tabsA = await a.tool("raw_tabs");
+    assert.equal(tabsA.data.find((tab) => tab.id === tabA.data.tabId).owner, "shared");
+    assert.equal(tabsA.data.find((tab) => tab.id === tabA.data.tabId).owned, true);
+    assert.equal(tabsA.data.find((tab) => tab.id === tabB.data.tabId).owner, "worker-b");
+  } finally {
+    a.close();
+    b.close();
+  }
+});
+
+test("TabOwnership: multi-profile bridge ports isolate tab-owners registries", async () => {
+  const world = makeWorld();
+  fs.writeFileSync(
+    path.join(world.home, "chrome-bridge.json"),
+    JSON.stringify({ version: 1, token: "tok", port: 9334 }),
+  );
+  fs.writeFileSync(
+    path.join(world.home, "chrome-sessions.json"),
+    JSON.stringify({
+      sessions: [
+        { pid: process.pid, port: 9334, profileId: "prof-1", email: "one@example.com" },
+        { pid: process.pid, port: 9335, profileId: "prof-2", email: "two@example.com" },
+      ],
+    }),
+  );
+  const p1 = await boot(world, { RAW_BRIDGE_BROWSER: "chrome", RAW_BROWSER_ACCOUNT: "one@example.com" });
+  const p2 = await boot(world, { RAW_BRIDGE_BROWSER: "chrome", RAW_BROWSER_ACCOUNT: "two@example.com" });
+  try {
+    // Both profiles claim the same numeric tab id "999" without colliding across profiles.
+    const c1 = await p1.tool("raw_claim", { label: "agent-one", tabId: "999" });
+    assert.equal(c1.isError, false, c1.text);
+    const c2 = await p2.tool("raw_claim", { label: "agent-two", tabId: "999" });
+    assert.equal(c2.isError, false, c2.text);
+
+    assert.equal(fs.existsSync(path.join(world.home, "tab-owners-chrome.json")), true);
+    assert.equal(fs.existsSync(path.join(world.home, "tab-owners-chrome-9335.json")), true);
+    const reg1 = JSON.parse(fs.readFileSync(path.join(world.home, "tab-owners-chrome.json"), "utf8"));
+    const reg2 = JSON.parse(fs.readFileSync(path.join(world.home, "tab-owners-chrome-9335.json"), "utf8"));
+    assert.equal(reg1.tabs["999"], "agent-one");
+    assert.equal(reg2.tabs["999"], "agent-two");
+  } finally {
+    p1.close();
+    p2.close();
+  }
+});

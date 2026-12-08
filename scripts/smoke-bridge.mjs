@@ -146,6 +146,43 @@ async function runMode({ kind, port, token, versionField }) {
     const badHost = await request(port, "/json/version", { token, headers: { Host: "evil.example" } });
     if (badHost.status !== 400) throw new Error(`non-loopback Host returned ${badHost.status}`);
 
+    // Verify /json/new strips ?token= before forwarding createTab to the extension.
+    let seenCreateUrl = null;
+    let outBuf = Buffer.alloc(0);
+    const onStdout = (chunk) => {
+      outBuf = Buffer.concat([outBuf, chunk]);
+      while (outBuf.length >= 4) {
+        const len = outBuf.readInt32LE(0);
+        if (outBuf.length < 4 + len) break;
+        const msg = JSON.parse(outBuf.subarray(4, 4 + len).toString("utf8"));
+        outBuf = outBuf.subarray(4 + len);
+        if (msg.kind === "request" && msg.op === "createTab") {
+          seenCreateUrl = msg.payload?.url ?? "";
+          child.stdin.write(frame({
+            kind: "response",
+            requestId: msg.requestId,
+            ok: true,
+            result: { id: "42", title: "new", url: seenCreateUrl },
+          }));
+        }
+      }
+    };
+    child.stdout.on("data", onStdout);
+    try {
+      const created = await request(port, `/json/new?https%3A%2F%2Fexample.com%2Fpath&token=${encodeURIComponent(token)}`);
+      if (created.status !== 200) throw new Error(`/json/new returned ${created.status}`);
+      if (seenCreateUrl !== "https://example.com/path") {
+        throw new Error(`/json/new leaked or corrupted url: ${seenCreateUrl}`);
+      }
+      const createdBlank = await request(port, `/json/new?token=${encodeURIComponent(token)}`);
+      if (createdBlank.status !== 200) throw new Error(`/json/new?token= returned ${createdBlank.status}`);
+      if (seenCreateUrl !== "about:blank") {
+        throw new Error(`/json/new?token= did not strip token: ${seenCreateUrl}`);
+      }
+    } finally {
+      child.stdout.off("data", onStdout);
+    }
+
     console.log(`${kind} host smoke passed on ${port}`);
   } finally {
     try { child.stdin.end(); } catch { /* already closed */ }

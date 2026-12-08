@@ -26,28 +26,126 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const isChromeTarget = process.argv.includes("--chrome") ||
   stringEq(process.env.RAW_BRIDGE_BROWSER, "chrome");
 function stringEq(a, b) { return typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase(); }
 
-const DEFAULT_CONFIG_FILE = isChromeTarget ? "chrome-bridge.json" : "edge-bridge.json";
-const CONFIG = process.env.RAW_BRIDGE_CONFIG || path.join(os.homedir(), ".raw", DEFAULT_CONFIG_FILE);
 const TIMEOUT_MS = Number(process.env.RAW_BRIDGE_TIMEOUT_MS ?? 45_000);
 
-function readConfig() {
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
+}
+
+function readConfiguredAccount(rawHome, browserKind, env = process.env) {
+  const envAccount = typeof env.RAW_BROWSER_ACCOUNT === "string" ? env.RAW_BROWSER_ACCOUNT.trim() : "";
+  if (envAccount) return envAccount;
+  try {
+    const file = path.join(rawHome, "browser-profiles", "current.json");
+    const current = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\ufeff/, ""));
+    const mode = typeof current?.mode === "string" ? current.mode.toLowerCase() : "";
+    const modeBrowser =
+      mode === "chrome-extension" ? "chrome"
+      : mode === "edge-extension" ? "edge"
+      : mode === "extension" ? (stringEq(current?.browser, "chrome") ? "chrome" : "edge")
+      : "";
+    if (modeBrowser && modeBrowser !== browserKind) return "";
+    if (typeof current?.account === "string" && current.account.trim()) {
+      return current.account.trim();
+    }
+  } catch {
+    /* current.json is optional */
+  }
+  return "";
+}
+
+function readLiveSessions(rawHome, browserKind) {
+  try {
+    const file = path.join(rawHome, `${browserKind}-sessions.json`);
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\ufeff/, ""));
+    return (parsed?.sessions ?? []).filter(
+      (session) =>
+        Number.isInteger(session?.pid) &&
+        Number.isInteger(session?.port) &&
+        session.port >= 1 &&
+        session.port <= 65535 &&
+        pidAlive(session.pid),
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function resolveBridgeConfig({
+  browser = isChromeTarget ? "chrome" : "edge",
+  env = process.env,
+} = {}) {
+  const isChrome = stringEq(browser, "chrome");
+  const browserKind = isChrome ? "chrome" : "edge";
+  const defaultPort = isChrome ? 9334 : 9333;
+  const rawHome = env.RAW_HOME || path.join(os.homedir(), ".raw");
+  const configPath = env.RAW_BRIDGE_CONFIG || path.join(rawHome, `${browserKind}-bridge.json`);
+
   let parsed;
   try {
-    parsed = JSON.parse(fs.readFileSync(CONFIG, "utf8").replace(/^﻿/, ""));
+    parsed = JSON.parse(fs.readFileSync(configPath, "utf8").replace(/^\ufeff/, ""));
   } catch {
     throw new Error(
-      `no bridge config at ${CONFIG}. Install the extension bridge first (see scripts/install-edge-bridge.mjs).`,
+      `no bridge config at ${configPath}. Install the extension bridge first (see scripts/install-edge-bridge.mjs).`,
     );
   }
   if (typeof parsed.token !== "string" || parsed.token.length === 0) {
-    throw new Error(`bridge config at ${CONFIG} has no token`);
+    throw new Error(`bridge config at ${configPath} has no token`);
   }
-  return { token: parsed.token, port: Number(parsed.port) || (isChromeTarget ? 9334 : 9333) };
+  const fallbackPort = Number(parsed.port) || defaultPort;
+
+  const configuredPort = env.RAW_BROWSER_PORT;
+  if (configuredPort !== undefined && String(configuredPort).trim() !== "") {
+    const port = Number(configuredPort);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error(`invalid RAW_BROWSER_PORT "${configuredPort}" (expected 1-65535)`);
+    }
+    return { token: parsed.token, port, browser: browserKind, configPath };
+  }
+
+  const sessions = readLiveSessions(rawHome, browserKind);
+  if (sessions.length > 0) {
+    const wanted = readConfiguredAccount(rawHome, browserKind, env);
+    let selected = null;
+    if (wanted) {
+      selected =
+        sessions.find((session) => session.email === wanted || session.profileId === wanted) ??
+        sessions.find((session) => typeof session.email === "string" && stringEq(session.email, wanted)) ??
+        null;
+    } else {
+      selected = sessions.find((session) => session.port === fallbackPort) ?? sessions[0];
+    }
+    if (selected) {
+      const token =
+        typeof selected.token === "string" && selected.token.length > 0 ? selected.token : parsed.token;
+      return {
+        token,
+        port: selected.port,
+        browser: browserKind,
+        configPath,
+        profileId: selected.profileId ?? "",
+        email: selected.email ?? "",
+      };
+    }
+  }
+
+  return { token: parsed.token, port: fallbackPort, browser: browserKind, configPath };
+}
+
+function readConfig() {
+  return resolveBridgeConfig({ browser: isChromeTarget ? "chrome" : "edge", env: process.env });
 }
 
 // Read the token only when a command actually needs the bridge, so --help and
@@ -240,7 +338,11 @@ function waitForLoad(channel, timeoutMs = 15_000) {
   });
 }
 
-const HELPERS_PATH = new URL("../src/page-helpers.js", import.meta.url);
+const DIST_HELPERS_PATH = new URL("../dist/page-helpers.js", import.meta.url);
+const SRC_HELPERS_PATH = new URL("../src/page-helpers.js", import.meta.url);
+export function resolveHelpersPath() {
+  return fs.existsSync(DIST_HELPERS_PATH) ? DIST_HELPERS_PATH : SRC_HELPERS_PATH;
+}
 let helpersSource = null;
 
 /**
@@ -254,7 +356,7 @@ async function ensureHelpers(channel) {
   });
   if (present?.result?.value === true) return;
   if (helpersSource === null) {
-    helpersSource = fs.readFileSync(HELPERS_PATH, "utf8");
+    helpersSource = fs.readFileSync(resolveHelpersPath(), "utf8");
   }
   await channel.send("Runtime.evaluate", { expression: helpersSource, returnByValue: true, awaitPromise: true });
 }
@@ -363,6 +465,8 @@ const commands = {
       protocol: version["Protocol-Version"],
       extension: version["Raw-Extension-Version"],
       port: config().port,
+      ...(version["Raw-Account"] ? { account: version["Raw-Account"] } : {}),
+      ...(version["Raw-Profile-Id"] ? { profileId: version["Raw-Profile-Id"] } : {}),
     };
   },
 
@@ -373,6 +477,10 @@ const commands = {
       title: target.title,
       url: target.url,
       active: target.active === true,
+      ...(target.windowId !== undefined ? { windowId: target.windowId } : {}),
+      ...(target.groupId !== undefined ? { groupId: target.groupId } : {}),
+      ...(target.discarded !== undefined ? { discarded: target.discarded } : {}),
+      ...(target.status !== undefined ? { status: target.status } : {}),
     }));
   },
 
@@ -686,37 +794,51 @@ Tab ids come from \`tabs\`; omit one to use the active tab.
 Pass --chrome (or set RAW_BRIDGE_BROWSER=chrome) for the Chrome bridge.`);
 }
 
-const rawCliArgs = process.argv.slice(2).filter((arg) => arg !== "--chrome");
-const [command, ...args] = rawCliArgs;
+async function runCli() {
+  const rawCliArgs = process.argv.slice(2).filter((arg) => arg !== "--chrome");
+  const [command, ...args] = rawCliArgs;
 
-// a leading numeric tabId is optional for the tab-scoped commands
-const TAB_SCOPED = new Set(["goto", "eval", "title", "url", "text", "html", "snapshot", "click", "fill", "press", "scroll", "select", "screenshot", "cookies", "proxy", "history", "frames", "notify"]);
+  // a leading numeric tabId is optional for the tab-scoped commands
+  const TAB_SCOPED = new Set(["goto", "eval", "title", "url", "text", "html", "snapshot", "click", "fill", "press", "scroll", "select", "screenshot", "cookies", "proxy", "history", "frames", "notify"]);
 
-if (!command || command === "help" || command === "--help" || command === "-h") {
-  usage();
-  process.exit(command ? 0 : 1);
+  if (!command || command === "help" || command === "--help" || command === "-h") {
+    usage();
+    process.exit(command ? 0 : 1);
+  }
+
+  const handler = commands[command];
+  if (!handler) {
+    console.error(`unknown command: ${command}\n`);
+    usage();
+    process.exit(1);
+  }
+
+  let argv = [...args];
+  let tabId;
+  if (TAB_SCOPED.has(command) && argv.length && /^\d+$/.test(argv[0])) {
+    tabId = argv.shift();
+  }
+
+  try {
+    const result = TAB_SCOPED.has(command)
+      ? await handler(tabId, ...argv)
+      : await handler(...argv);
+    console.log(JSON.stringify(result, null, 2));
+    process.exit(0);
+  } catch (error) {
+    console.log(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }, null, 2));
+    process.exit(1);
+  }
 }
 
-const handler = commands[command];
-if (!handler) {
-  console.error(`unknown command: ${command}\n`);
-  usage();
-  process.exit(1);
-}
+const invokedDirectly = process.argv[1] && (() => {
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  }
+})();
 
-let argv = [...args];
-let tabId;
-if (TAB_SCOPED.has(command) && argv.length && /^\d+$/.test(argv[0])) {
-  tabId = argv.shift();
-}
-
-try {
-  const result = TAB_SCOPED.has(command)
-    ? await handler(tabId, ...argv)
-    : await handler(...argv);
-  console.log(JSON.stringify(result, null, 2));
-  process.exit(0);
-} catch (error) {
-  console.log(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }, null, 2));
-  process.exit(1);
+if (invokedDirectly) {
+  await runCli();
 }

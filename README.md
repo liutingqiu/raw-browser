@@ -249,8 +249,9 @@ From a source checkout, point the client at `mcp/raw-browser-mcp.mjs` instead:
 
 The server remembers the current tab, returns screenshots as image content,
 serializes tool calls, and supports cancellation. Set `RAW_CLI` when
-`raw-bridge.mjs` is not next to the server, and `RAW_BRIDGE_BROWSER=edge|chrome`
-to pick a bridge. The server is registered in the
+`raw-bridge.mjs` is not next to the server, `RAW_BRIDGE_BROWSER=edge|chrome`
+to pick a bridge, and `RAW_MCP_INSTRUCTIONS=off` (or `0` / `false`) to omit
+the built-in tab-hygiene `instructions` from the `initialize` response. The server is registered in the
 [HOL Guard](https://github.com/hashgraph-online/hol-guard) MCP catalog as
 `mcp.raw-browser`: read-only tools inherit normal policy, navigation, input and
 cookie reads are reviewed, and `raw_eval` / `raw_call` are blocked.
@@ -355,7 +356,7 @@ See [SECURITY.md](SECURITY.md).
 
 ```bash
 npm run typecheck   # strict TypeScript
-npm test            # 83 unit and integration tests
+npm test            # 94 unit and integration tests
 npm run build
 npm run smoke:browser
 npm run check       # all of the above plus the browser smoke test

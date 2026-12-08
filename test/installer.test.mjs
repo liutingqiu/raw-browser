@@ -6,12 +6,14 @@ import fs from "node:fs";
 import path from "node:path";
 
 import {
+  DEFAULT_RELEASE_BASE,
   EXPECTED_EXTENSION_ID,
   extensionIdFromManifestKey,
   hostFilename,
   hostRid,
   nativeMessagingDir,
   planInstall,
+  releaseAssetUrls,
 } from "../scripts/install-edge-bridge.mjs";
 
 const repo = path.resolve(import.meta.dirname, "..");
@@ -95,4 +97,25 @@ test("the installer keeps one stable host path per browser", () => {
   assert.equal(windows.assetName, "raw-bridge-host-win-x64.zip");
   assert.equal(windows.edgeHost, "C:\\Users\\me\\.raw\\edge-bridge\\current\\raw-edge-bridge.exe");
   assert.equal(windows.chromeHost, "C:\\Users\\me\\.raw\\edge-bridge\\current\\raw-chrome-bridge.exe");
+});
+
+test("installer fallback URLs do not duplicate /download/ for GitHub Releases", () => {
+  assert.deepEqual(
+    releaseAssetUrls(DEFAULT_RELEASE_BASE, "0.9.1", "raw-bridge-host-linux-x64.tar.gz"),
+    [
+      "https://github.com/liutingqiu/raw-browser/releases/download/v0.9.1/raw-bridge-host-linux-x64.tar.gz",
+      "https://github.com/liutingqiu/raw-browser/releases/latest/download/raw-bridge-host-linux-x64.tar.gz",
+    ],
+  );
+  assert.deepEqual(
+    releaseAssetUrls(DEFAULT_RELEASE_BASE, "0.9.1", "SHA256SUMS.txt"),
+    [
+      "https://github.com/liutingqiu/raw-browser/releases/download/v0.9.1/SHA256SUMS.txt",
+      "https://github.com/liutingqiu/raw-browser/releases/latest/download/SHA256SUMS.txt",
+    ],
+  );
+  const ps1 = fs.readFileSync(path.join(repo, "scripts", "install-edge-bridge.ps1"), "utf8");
+  assert.doesNotMatch(ps1, /\$releaseRepo\/latest\/download/);
+  assert.match(ps1, /\$releaseRoot\/latest\/download\/\$asset/);
+  assert.match(ps1, /\$releaseRoot\/latest\/download\/SHA256SUMS\.txt/);
 });

@@ -425,6 +425,10 @@ test("bridge source has generic host routing, endpoint authentication, and no cr
   }
   assert.match(gitignore, /edge-bridge\/extension\.pem/);
   assert.match(gitignore, /edge-bridge\/extension\.crx/);
+  assert.match(host, /IsBridgeHostProcess\(process\.ProcessName\)/);
+  assert.match(host, /ParseNewTabUrl\(context\.Request\.QueryString\.Value\)/);
+  assert.match(host, /OperatingSystem\.IsWindows\(\)/);
+  assert.match(host, /OperatingSystem\.IsMacOS\(\)/);
 });
 
 /* ------------------- extension-only capabilities ------------------- */

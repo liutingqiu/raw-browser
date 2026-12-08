@@ -10,9 +10,11 @@ values are returned only when a script explicitly calls a cookie API.
 - `extension/`: an unpacked Manifest V3 extension that works in both Edge and
   Chrome. It uses `chrome.debugger` for page-level CDP and connects to the local
   native host.
-- `host/`: a .NET native-messaging host. It exposes a token-protected CDP facade
-  on loopback for the existing Raw browser runtime: Edge on `127.0.0.1:9333`,
-  Chrome on `127.0.0.1:9334`.
+- `host/`: a .NET native-messaging host. Each signed-in browser profile keeps
+  its own host and exposes a token-protected CDP facade on loopback: Edge ports
+  start at `127.0.0.1:9333` and Chrome ports start at `127.0.0.1:9334` (sixteen
+  ports per browser), recorded in `~/.raw/edge-sessions.json` and
+  `~/.raw/chrome-sessions.json`.
 - `scripts/install-edge-bridge.mjs`: the cross-platform installer for macOS,
   Linux and Windows (on Windows it delegates to the PowerShell script).
 - `scripts/install-edge-bridge.ps1`: the Windows installer. It builds or
@@ -126,12 +128,15 @@ extensions page for **Raw Browser Bridge**; if it is missing, load
 running a different profile from the one the extension was loaded into.
 
 The host process is started by the extension, not by the installer, and it
-exits when the extension detaches. Only one host serves each port: a host that
-is launched through native messaging retires older instances of the same
-browser build, and the extension therefore keeps a single native port. If the
-port flaps between samples, look for repeated `connect()` calls in
-`service-worker.js`; every extra port starts another host that kills the
-previous one.
+exits when the extension detaches. Each signed-in browser profile keeps its own
+host on a free port in the browser's 16-port range (starting at `9333` for Edge
+and `9334` for Chrome) and writes its PID, port, profile id, and account email
+to `~/.raw/edge-sessions.json` or `~/.raw/chrome-sessions.json`. When a profile
+reconnects, its new host retires only the previous host of that same profile, so
+multiple signed-in profiles can stay connected side by side. Set `"account"` in
+`~/.raw/browser-profiles/current.json` (or `RAW_BROWSER_ACCOUNT`) to pick a
+specific profile when several are live. If a single profile's port flaps, look
+for repeated `connect()` calls in `service-worker.js`.
 
 Ephemeral Raw Spaces remain unavailable because extensions cannot create an
 incognito browser context equivalent to CDP `Target.createBrowserContext`.

@@ -24,7 +24,8 @@ $previous = Join-Path $installRoot "previous"
 $configDir = Join-Path $env:USERPROFILE ".raw"
 $expectedExtensionId = "gfpadofoapicldopjkghnfbnbkljihmk"
 $hostName = "com.raw.edge_bridge"
-$releaseRepo = "https://github.com/liutingqiu/raw-browser/releases/download"
+$releaseRoot = "https://github.com/liutingqiu/raw-browser/releases"
+$releaseRepo = "$releaseRoot/download"
 
 if ($PreferPrebuilt -and $BuildFromSource) {
   throw "use either -PreferPrebuilt or -BuildFromSource, not both"
@@ -75,7 +76,7 @@ function Get-ManifestVersion([string]$ManifestPath) {
 function Get-PrebuiltHost([string]$Version, [string]$Destination) {
   $asset = "raw-bridge-host-win-x64.zip"
   $url = "$releaseRepo/v$Version/$asset"
-  $latestUrl = "$releaseRepo/latest/download/$asset"
+  $latestUrl = "$releaseRoot/latest/download/$asset"
   $temp = Join-Path ([System.IO.Path]::GetTempPath()) ("raw-bridge-" + [Guid]::NewGuid().ToString("n"))
   $zip = Join-Path $temp $asset
   New-Item -ItemType Directory -Path $temp -Force | Out-Null
@@ -97,10 +98,11 @@ function Get-PrebuiltHost([string]$Version, [string]$Destination) {
   # file is a warning; a mismatch is fatal.
   try {
     $sumsUrl = "$releaseRepo/v$Version/SHA256SUMS.txt"
+    $latestSumsUrl = "$releaseRoot/latest/download/SHA256SUMS.txt"
     try {
       $sums = (Invoke-WebRequest -Uri $sumsUrl -UseBasicParsing).Content
     } catch {
-      $sums = (Invoke-WebRequest -Uri "$releaseRepo/latest/download/SHA256SUMS.txt" -UseBasicParsing).Content
+      $sums = (Invoke-WebRequest -Uri $latestSumsUrl -UseBasicParsing).Content
     }
     $line = ($sums -split "`n") | Where-Object { $_ -match [regex]::Escape($asset) } | Select-Object -First 1
     if ($line) {

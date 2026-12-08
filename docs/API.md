@@ -209,10 +209,10 @@ in `$RAW_HOME/tab-owners-<browser>.json` and shared by every process.
 
 | Tool | Parameters | What it does |
 |---|---|---|
-| `raw_claim` | `label`, `group`?, `tabId`?, `url`?, `force`? | Open a tab (or take `tabId`) and claim it; it joins the `group` task group (default: the label) |
+| `raw_claim` | `label`?, `group`?, `tabId`?, `url`?, `force`? | Open a tab (or take `tabId`) and claim it; it joins the `group` task group (default: the label) |
 | `raw_release` | `tabId`? | Give a tab back without closing it |
 | `raw_close` | `tabId`?, `force`? | Close a tab and release it; another agent's tab needs `force: true` |
-| `raw_clone` | `tabId`? | Copy a tab's URL and scroll position into a new tab this agent owns |
+| `raw_clone` | `tabId`?, `url`? | Copy a tab's URL and scroll position (or an explicit `url`) into a new tab this agent owns |
 | `raw_group` | `group`?, `color`?, `close`?, `ungroup`? | Regroup a task's tabs, ungroup them, or close the whole group |
 
 Target resolution:
@@ -238,8 +238,7 @@ not ownership-checked, so agents should not use it to reach foreign tabs.
 | `raw_press` | `key`, `tabId`? | `Enter`, `Tab`, `Escape`, arrows, letters, or a chord like `Control+a` |
 | `raw_select` | `selector`, `value`, `tabId`? | Choose a `<select>` option by value or label |
 | `raw_scroll` | `dy`?, `tabId`? | Scroll and return the new `scrollY` |
-| `raw_wait` | `selector`, `state`?, `timeoutMs`? | Wait for attached/visible/hidden/detached |
-| `raw_group` | `label`?, `color`?, `group`? | Put this agent's tabs into one Chrome tab group |
+| `raw_wait` | `selector`, `state`?, `timeoutMs`?, `tabId`? | Wait for attached/visible/hidden/detached |
 | `raw_run` | `code`, `timeoutMs`?, `tabId`? | Run a snippet with `page` bound to the agent's tab |
 
 ## MCP origin permissions
