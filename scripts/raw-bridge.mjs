@@ -19,68 +19,121 @@
  * Every command prints JSON, so a caller can parse it instead of scraping
  * prose. Exit code is 0 on success and 1 on any failure.
  *
+ * Also exportable in-process via `createBridgeClient()` with persistent HTTP
+ * keep-alive and pooled WebSocket connections for high-throughput MCP dispatch.
+ *
  * Note: `cookies` and `eval` return whatever the page holds, which can include
  * live session material. That is the point of the tool, but treat the output
  * as a secret when you redirect it anywhere.
  */
 import fs from "node:fs";
+import nodeHttp from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+
+export const PAGE_HELPERS_VERSION = "0.9.1";
 
 const isChromeTarget = process.argv.includes("--chrome") ||
   stringEq(process.env.RAW_BRIDGE_BROWSER, "chrome");
 function stringEq(a, b) { return typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase(); }
 
-const TIMEOUT_MS = Number(process.env.RAW_BRIDGE_TIMEOUT_MS ?? 45_000);
+const DEFAULT_TIMEOUT_MS = Number(process.env.RAW_BRIDGE_TIMEOUT_MS ?? 45_000);
+const DEFAULT_IDLE_TIMEOUT_MS = Number(process.env.RAW_BRIDGE_IDLE_MS ?? 120_000);
+
+/* ------------------------------------------------------------------ *
+ * stat-driven JSON & PID caches for config / session resolution
+ * ------------------------------------------------------------------ */
+
+const jsonFileCache = new Map();
+const pidAliveCache = new Map();
+const PID_CACHE_TTL_MS = 200;
+
+function statFileKey(file) {
+  try {
+    const st = fs.statSync(file, { bigint: true });
+    return { ino: st.ino, size: st.size, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs };
+  } catch {
+    return null;
+  }
+}
+
+function sameStatKey(a, b) {
+  return a && b && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+}
+
+function readJsonCached(file) {
+  const resolved = path.resolve(file);
+  const st = statFileKey(resolved);
+  if (!st) {
+    jsonFileCache.delete(resolved);
+    return { ok: false, data: null };
+  }
+  const cached = jsonFileCache.get(resolved);
+  if (cached && sameStatKey(cached.stat, st)) return { ok: true, data: cached.data };
+  try {
+    const data = JSON.parse(fs.readFileSync(resolved, "utf8").replace(/^\ufeff/, ""));
+    jsonFileCache.set(resolved, { stat: st, data });
+    return { ok: true, data };
+  } catch {
+    jsonFileCache.delete(resolved);
+    return { ok: false, data: null };
+  }
+}
 
 function pidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (pid === process.pid) return true;
+  const now = Date.now();
+  const cached = pidAliveCache.get(pid);
+  if (cached && now - cached.at < PID_CACHE_TTL_MS) return cached.alive;
+  let alive;
   try {
     process.kill(pid, 0);
-    return true;
+    alive = true;
   } catch (error) {
-    return error?.code === "EPERM";
+    alive = error?.code === "EPERM";
   }
+  pidAliveCache.set(pid, { alive, at: now });
+  if (pidAliveCache.size > 128) {
+    for (const [k, v] of pidAliveCache) {
+      if (now - v.at >= PID_CACHE_TTL_MS) pidAliveCache.delete(k);
+    }
+  }
+  return alive;
 }
 
 function readConfiguredAccount(rawHome, browserKind, env = process.env) {
   const envAccount = typeof env.RAW_BROWSER_ACCOUNT === "string" ? env.RAW_BROWSER_ACCOUNT.trim() : "";
   if (envAccount) return envAccount;
-  try {
-    const file = path.join(rawHome, "browser-profiles", "current.json");
-    const current = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\ufeff/, ""));
-    const mode = typeof current?.mode === "string" ? current.mode.toLowerCase() : "";
-    const modeBrowser =
-      mode === "chrome-extension" ? "chrome"
-      : mode === "edge-extension" ? "edge"
-      : mode === "extension" ? (stringEq(current?.browser, "chrome") ? "chrome" : "edge")
-      : "";
-    if (modeBrowser && modeBrowser !== browserKind) return "";
-    if (typeof current?.account === "string" && current.account.trim()) {
-      return current.account.trim();
-    }
-  } catch {
-    /* current.json is optional */
+  const file = path.join(rawHome, "browser-profiles", "current.json");
+  const { ok, data: current } = readJsonCached(file);
+  if (!ok || !current) return "";
+  const mode = typeof current?.mode === "string" ? current.mode.toLowerCase() : "";
+  const modeBrowser =
+    mode === "chrome-extension" ? "chrome"
+    : mode === "edge-extension" ? "edge"
+    : mode === "extension" ? (stringEq(current?.browser, "chrome") ? "chrome" : "edge")
+    : "";
+  if (modeBrowser && modeBrowser !== browserKind) return "";
+  if (typeof current?.account === "string" && current.account.trim()) {
+    return current.account.trim();
   }
   return "";
 }
 
 function readLiveSessions(rawHome, browserKind) {
-  try {
-    const file = path.join(rawHome, `${browserKind}-sessions.json`);
-    const parsed = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\ufeff/, ""));
-    return (parsed?.sessions ?? []).filter(
-      (session) =>
-        Number.isInteger(session?.pid) &&
-        Number.isInteger(session?.port) &&
-        session.port >= 1 &&
-        session.port <= 65535 &&
-        pidAlive(session.pid),
-    );
-  } catch {
-    return [];
-  }
+  const file = path.join(rawHome, `${browserKind}-sessions.json`);
+  const { ok, data: parsed } = readJsonCached(file);
+  if (!ok || !parsed) return [];
+  return (parsed?.sessions ?? []).filter(
+    (session) =>
+      Number.isInteger(session?.pid) &&
+      Number.isInteger(session?.port) &&
+      session.port >= 1 &&
+      session.port <= 65535 &&
+      pidAlive(session.pid),
+  );
 }
 
 export function resolveBridgeConfig({
@@ -93,10 +146,8 @@ export function resolveBridgeConfig({
   const rawHome = env.RAW_HOME || path.join(os.homedir(), ".raw");
   const configPath = env.RAW_BRIDGE_CONFIG || path.join(rawHome, `${browserKind}-bridge.json`);
 
-  let parsed;
-  try {
-    parsed = JSON.parse(fs.readFileSync(configPath, "utf8").replace(/^\ufeff/, ""));
-  } catch {
+  const { ok, data: parsed } = readJsonCached(configPath);
+  if (!ok || !parsed || typeof parsed !== "object") {
     throw new Error(
       `no bridge config at ${configPath}. Install the extension bridge first (see scripts/install-edge-bridge.mjs).`,
     );
@@ -144,29 +195,6 @@ export function resolveBridgeConfig({
   return { token: parsed.token, port: fallbackPort, browser: browserKind, configPath };
 }
 
-function readConfig() {
-  return resolveBridgeConfig({ browser: isChromeTarget ? "chrome" : "edge", env: process.env });
-}
-
-// Read the token only when a command actually needs the bridge, so --help and
-// argument errors work before the bridge is installed.
-let _config = null;
-function config() {
-  return (_config ??= readConfig());
-}
-function bridgeBase() {
-  return `http://127.0.0.1:${config().port}`;
-}
-function bridgeHeaders() {
-  return { "X-Raw-Bridge-Token": config().token };
-}
-const bridgeName = isChromeTarget ? "Chrome" : "Edge";
-/** Agent tabs open behind the human's, so focus never jumps. */
-const BACKGROUND = process.env.RAW_TAB_BACKGROUND === "1";
-const tabActiveHeader = { "X-Raw-Tab-Active": BACKGROUND ? "0" : "1" };
-const installHint =
-  `node scripts/install-edge-bridge.mjs --browser ${isChromeTarget ? "chrome" : "edge"}`;
-
 /**
  * Bare host names get https; explicit schemes are left alone. The browser
  * runtime already did this, but the bridge path sent the raw string to
@@ -182,223 +210,17 @@ function normalizeUrl(value) {
   return `https://${url}`;
 }
 
-async function http(pathname, init = {}) {
-  let response;
-  try {
-    response = await fetch(`${bridgeBase()}${pathname}`, {
-      ...init,
-      headers: { ...bridgeHeaders(), ...(init.headers ?? {}) },
-      signal: AbortSignal.timeout(TIMEOUT_MS),
-    });
-  } catch (error) {
-    const cause = error?.cause?.code ? ` (${error.cause.code})` : "";
-    throw new Error(
-      `cannot reach the ${bridgeName} bridge on 127.0.0.1:${config().port}${cause}. ` +
-        `Check that the Raw Browser Bridge extension is loaded in ${bridgeName} and its native host is installed — ` +
-        `install with: ${installHint}`,
-    );
-  }
-  if (!response.ok) {
-    throw new Error(`${pathname} returned ${response.status}: ${(await response.text()).slice(0, 200)}`);
-  }
-  const text = await response.text();
-  if (!text) return null;
-  try {
-    return JSON.parse(text);
-  } catch {
-    return text;
-  }
-}
-
-/** close a WebSocket and wait for the close handshake, so process.exit()
- * does not tear down a libuv handle that is still closing. */
-function closeWebSocket(socket) {
-  return new Promise((resolve) => {
-    if (!socket || socket.readyState === WebSocket.CLOSED) {
-      resolve();
-      return;
-    }
-    let settled = false;
-    const done = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(done, 500);
-    socket.addEventListener("close", done, { once: true });
-    try {
-      socket.close();
-    } catch {
-      done();
-    }
-  });
-}
-
-/** open a CDP-over-WebSocket channel: /devtools/browser/... or /devtools/page/{id} */
-function openSocket(kind, tabId) {
-  const route = kind === "browser" ? "/devtools/browser/raw-edge" : `/devtools/page/${encodeURIComponent(tabId)}`;
-  const url = `${bridgeBase().replace("http", "ws")}${route}?token=${encodeURIComponent(config().token)}`;
-  const socket = new WebSocket(url);
-  let counter = 0;
-  const pending = new Map();
-  const listeners = new Map();
-
-  socket.addEventListener("message", (event) => {
-    let message;
-    try {
-      message = JSON.parse(String(event.data));
-    } catch {
-      return;
-    }
-    if (message.method) {
-      for (const listener of listeners.get(message.method) ?? []) {
-        try {
-          listener(message.params);
-        } catch {
-          /* one listener must not break the socket */
-        }
-      }
-      return;
-    }
-    const entry = pending.get(message.id);
-    if (!entry) return;
-    pending.delete(message.id);
-    clearTimeout(entry.timer);
-    if (message.error) entry.reject(new Error(message.error.message ?? JSON.stringify(message.error)));
-    else entry.resolve(message.result);
-  });
-
-  const ready = new Promise((resolve, reject) => {
-    socket.addEventListener("open", resolve);
-    socket.addEventListener("error", () =>
-      reject(new Error(`the ${bridgeName} bridge on 127.0.0.1:${config().port} refused the debugger socket; reload the extension or reinstall the host: ${installHint}`)));
-  });
-
-  const send = async (method, params = {}) => {
-    await ready;
-    const id = ++counter;
-    return await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        if (pending.delete(id)) reject(new Error(`${method} timed out after ${TIMEOUT_MS}ms`));
-      }, TIMEOUT_MS);
-      pending.set(id, { resolve, reject, timer });
-      socket.send(JSON.stringify({ id, method, params }));
-    });
-  };
-
-  const on = (method, listener) => {
-    let set = listeners.get(method);
-    if (!set) listeners.set(method, (set = new Set()));
-    set.add(listener);
-    return () => set.delete(listener);
-  };
-
-  return { send, on, close: () => closeWebSocket(socket), ready };
-}
-
-/** Run an expression, allowing top-level await and returning its value. */
-async function evaluateChannel(channel, expression, opts = {}) {
-  const wrapped = `(async () => { return (${expression}); })()`;
-  const run = async (source) => channel.send("Runtime.evaluate", {
-    expression: source,
-    returnByValue: true,
-    awaitPromise: true,
-    userGesture: true,
-  });
-  let result = await run(wrapped);
-  // A statement (rather than an expression) only compiles in the raw form.
-  if (result?.exceptionDetails && /SyntaxError/.test(result.exceptionDetails.text ?? "")) {
-    result = await run(expression);
-  }
-  if (result?.exceptionDetails) {
-    throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text ?? "evaluation failed");
-  }
-  if (result?.result && "unserializableValue" in result.result && result.result.unserializableValue !== undefined) {
-    return result.result.unserializableValue;
-  }
-  return result?.result?.value;
-}
-
-/** Wait for a load, or for a same-document navigation, instead of sleeping. */
-function waitForLoad(channel, timeoutMs = 15_000) {
-  return new Promise((resolve) => {
-    let done = false;
-    const offLoad = channel.on("Page.loadEventFired", finish);
-    const offWithin = channel.on("Page.navigatedWithinDocument", finish);
-    const timer = setTimeout(finish, timeoutMs);
-    function finish() {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      offLoad();
-      offWithin();
-      resolve();
-    }
-  });
-}
-
 const DIST_HELPERS_PATH = new URL("../dist/page-helpers.js", import.meta.url);
 const SRC_HELPERS_PATH = new URL("../src/page-helpers.js", import.meta.url);
 export function resolveHelpersPath() {
   return fs.existsSync(DIST_HELPERS_PATH) ? DIST_HELPERS_PATH : SRC_HELPERS_PATH;
 }
-let helpersSource = null;
-
-/**
- * Install the same locator/rich-editor engine the runtime uses, so the CLI
- * and MCP tools do not silently lag behind page.setValue().
- */
-async function ensureHelpers(channel) {
-  const present = await channel.send("Runtime.evaluate", {
-    expression: "typeof window.__mai !== 'undefined'",
-    returnByValue: true,
-  });
-  if (present?.result?.value === true) return;
-  if (helpersSource === null) {
-    helpersSource = fs.readFileSync(resolveHelpersPath(), "utf8");
+let cachedHelpersSource = null;
+function getHelpersSource() {
+  if (cachedHelpersSource === null) {
+    cachedHelpersSource = fs.readFileSync(resolveHelpersPath(), "utf8");
   }
-  await channel.send("Runtime.evaluate", { expression: helpersSource, returnByValue: true, awaitPromise: true });
-}
-
-async function withPage(tabId, fn) {
-  const channel = openSocket("page", await resolveTab(tabId));
-  try {
-    return await fn(channel);
-  } finally {
-    await channel.close();
-  }
-}
-
-async function callBrowser(method, params = {}) {
-  const channel = openSocket("browser");
-  try {
-    return await channel.send(method, params);
-  } finally {
-    await channel.close();
-  }
-}
-
-async function callPage(tabId, method, params = {}) {
-  const channel = openSocket("page", tabId);
-  try {
-    return await channel.send(method, params);
-  } finally {
-    await channel.close();
-  }
-}
-
-async function evaluate(tabId, expression) {
-  return await withPage(tabId, (channel) => evaluateChannel(channel, expression));
-}
-
-/** pick a tab: the given id, or the active one */
-async function resolveTab(explicit) {
-  if (explicit !== undefined && explicit !== "") return String(explicit);
-  const targets = await http("/json/list");
-  const active = targets.find((target) => target.active) ?? targets[0];
-  if (!active) throw new Error("no open tab to work with");
-  return String(active.id);
+  return cachedHelpersSource;
 }
 
 /* Minimal key table: enough for form submission and navigation, not a full IME. */
@@ -457,309 +279,985 @@ function keySpec(chord) {
   throw new Error(`unsupported key "${chord}"`);
 }
 
-const commands = {
-  async status() {
-    const version = await http("/json/version");
-    return {
-      bridge: version.Browser,
-      protocol: version["Protocol-Version"],
-      extension: version["Raw-Extension-Version"],
-      port: config().port,
-      ...(version["Raw-Account"] ? { account: version["Raw-Account"] } : {}),
-      ...(version["Raw-Profile-Id"] ? { profileId: version["Raw-Profile-Id"] } : {}),
+const TAB_SCOPED = new Set([
+  "goto", "eval", "title", "url", "text", "html", "snapshot", "click", "fill",
+  "press", "scroll", "select", "screenshot", "cookies", "proxy", "history", "frames", "notify",
+]);
+
+/** close a WebSocket and wait for the close handshake, so process.exit()
+ * does not tear down a libuv handle that is still closing. */
+function closeWebSocket(socket) {
+  return new Promise((resolve) => {
+    if (!socket || socket.readyState === WebSocket.CLOSED) {
+      resolve();
+      return;
+    }
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
     };
-  },
-
-  async tabs() {
-    const targets = await http("/json/list");
-    return targets.map((target) => ({
-      id: target.id,
-      title: target.title,
-      url: target.url,
-      active: target.active === true,
-      ...(target.windowId !== undefined ? { windowId: target.windowId } : {}),
-      ...(target.groupId !== undefined ? { groupId: target.groupId } : {}),
-      ...(target.discarded !== undefined ? { discarded: target.discarded } : {}),
-      ...(target.status !== undefined ? { status: target.status } : {}),
-    }));
-  },
-
-  async new(rawUrl = "about:blank") {
-    const url = normalizeUrl(rawUrl);
-    // Open blank and navigate afterwards: creating the tab at the target URL
-    // races the first evaluate ("Execution context was destroyed").
-    const target = await http("/json/new?about%3Ablank", { method: "PUT", headers: tabActiveHeader });
-    const id = String(target.id);
-    if (url && url !== "about:blank") {
-      await withPage(id, async (channel) => {
-        await channel.send("Page.enable");
-        const loaded = waitForLoad(channel, 30_000);
-        const result = await channel.send("Page.navigate", { url }, 30_000);
-        if (result?.errorText) throw new Error(`navigation failed: ${result.errorText}`);
-        await loaded;
-      });
-    }
-    const targets = await http("/json/list");
-    const tab = Array.isArray(targets) ? targets.find((item) => item.id === id) : null;
-    return { id, url: tab?.url ?? url, title: tab?.title ?? "" };
-  },
-
-  async close(tabId) {
-    const id = await resolveTab(tabId);
-    // the extension host exposes tab lifecycle over HTTP, not as a Raw.* method
-    await http(`/json/close/${encodeURIComponent(id)}`, { method: "PUT" });
-    return { closed: id };
-  },
-
-  async goto(tabId, rawUrl) {
-    const url = normalizeUrl(rawUrl);
-    const id = await resolveTab(tabId);
-    return await withPage(id, async (channel) => {
-      await channel.send("Page.enable");
-      const loaded = waitForLoad(channel, 30_000);
-      const result = await channel.send("Page.navigate", { url }, 30_000);
-      if (result?.errorText) throw new Error(`navigation failed: ${result.errorText}`);
-      await loaded;
-      const href = await evaluateChannel(channel, "location.href");
-      return { tabId: id, url: href };
-    });
-  },
-
-  async eval(tabId, expression) {
-    return await evaluate(await resolveTab(tabId), expression);
-  },
-
-  async title(tabId) {
-    return await evaluate(await resolveTab(tabId), "document.title");
-  },
-
-  async url(tabId) {
-    return await evaluate(await resolveTab(tabId), "location.href");
-  },
-
-  async text(tabId, selector) {
-    const id = await resolveTab(tabId);
-    return await withPage(id, async (channel) => {
-      await ensureHelpers(channel);
-      const expression = selector
-        ? `(() => { const el = window.__mai.find(${JSON.stringify(selector)}); return el ? (el.innerText || el.textContent || '') : null; })()`
-        : "document.body ? document.body.innerText : ''";
-      return await evaluateChannel(channel, expression);
-    });
-  },
-
-  async html(tabId, selector) {
-    const id = await resolveTab(tabId);
-    return await withPage(id, async (channel) => {
-      await ensureHelpers(channel);
-      const expression = selector
-        ? `(() => { const el = window.__mai.find(${JSON.stringify(selector)}); return el ? el.outerHTML : null; })()`
-        : "document.documentElement.outerHTML";
-      const value = await evaluateChannel(channel, expression);
-      return typeof value === "string" ? value.slice(0, 50_000) : value;
-    });
-  },
-
-  /** a compact, numbered list of interactive elements plus page text */
-  async snapshot(tabId) {
-    const id = await resolveTab(tabId);
-    return await withPage(id, async (channel) => {
-      await ensureHelpers(channel);
-      const snapshot = await evaluateChannel(
-        channel,
-        "window.__mai.snapshot({ scope: 'full' })",
-      );
-      const title = await evaluateChannel(channel, "document.title");
-      const url = await evaluateChannel(channel, "location.href");
-      const elements = [...String(snapshot).matchAll(/^\[(\d+)\] (\w+)(?::(\w+))? "(.*)"$/gm)].map((match) => ({
-        index: Number(match[1]),
-        tag: match[2],
-        type: match[3] ?? "",
-        label: match[4],
-      }));
-      return { title, url, elements, snapshot };
-    });
-  },
-
-  async click(tabId, selector) {
-    const id = await resolveTab(tabId);
-    return await withPage(id, async (channel) => {
-      await ensureHelpers(channel);
-      const point = await evaluateChannel(
-        channel,
-        `(() => { const el = window.__mai.find(${JSON.stringify(selector)}); if (!el) return null;
-          const r = window.__mai.rect(el);
-          return { x: Math.round(r.x), y: Math.round(r.y) }; })()`,
-      );
-      if (!point) throw new Error(`element not found: ${selector}`);
-      for (const type of ["mousePressed", "mouseReleased"]) {
-        await channel.send("Input.dispatchMouseEvent", {
-          type,
-          x: point.x,
-          y: point.y,
-          button: "left",
-          buttons: type === "mousePressed" ? 1 : 0,
-          clickCount: 1,
-        });
-      }
-      return { clicked: selector, at: point };
-    });
-  },
-
-  async fill(tabId, selector, value) {
-    const id = await resolveTab(tabId);
-    return await withPage(id, async (channel) => {
-      await ensureHelpers(channel);
-      const written = await evaluateChannel(
-        channel,
-        `window.__mai.setValue(${JSON.stringify(selector)}, ${JSON.stringify(value ?? "")}, { notifyChange: true })`,
-      );
-      if (!written || !written.ok) {
-        throw new Error(written?.detail ?? `element not found: ${selector}`);
-      }
-      return { filled: selector, length: written.length, strategy: written.strategy };
-    });
-  },
-
-  async press(tabId, key) {
-    const id = await resolveTab(tabId);
-    const spec = keySpec(key);
-    return await withPage(id, async (channel) => {
-      await channel.send("Input.dispatchKeyEvent", {
-        type: spec.text ? "keyDown" : "rawKeyDown",
-        key: spec.key,
-        code: spec.code,
-        windowsVirtualKeyCode: spec.vk,
-        nativeVirtualKeyCode: spec.vk,
-        modifiers: spec.modifiers,
-        ...(spec.text ? { text: spec.text, unmodifiedText: spec.text } : {}),
-      });
-      await channel.send("Input.dispatchKeyEvent", {
-        type: "keyUp",
-        key: spec.key,
-        code: spec.code,
-        windowsVirtualKeyCode: spec.vk,
-        nativeVirtualKeyCode: spec.vk,
-        modifiers: spec.modifiers,
-      });
-      return { pressed: key, tabId: id };
-    });
-  },
-
-  async scroll(tabId, dy) {
-    const id = await resolveTab(tabId);
-    const delta = Number(dy) || 0;
-    return await withPage(id, async (channel) => {
-      const scrollY = await channel.send("Runtime.evaluate", {
-        expression: `(window.scrollBy(0, ${delta}), window.scrollY)`,
-        returnByValue: true,
-      });
-      return { tabId: id, scrollY: scrollY?.result?.value ?? null };
-    });
-  },
-
-  async select(tabId, selector, value) {
-    const id = await resolveTab(tabId);
-    return await withPage(id, async (channel) => {
-      await ensureHelpers(channel);
-      const result = await channel.send("Runtime.evaluate", {
-        expression: `(() => {
-          const el = window.__mai.find(${JSON.stringify(selector)});
-          if (!el || el.tagName !== 'SELECT') return { error: 'element not found or not a select' };
-          const wanted = ${JSON.stringify(String(value ?? ""))};
-          const option = [...el.options].find((item) => item.value === wanted || item.label === wanted || item.text === wanted);
-          if (!option) return { error: 'no matching option: ' + wanted };
-          const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')?.set;
-          if (setter) setter.call(el, option.value); else el.value = option.value;
-          el.dispatchEvent(new Event('input', { bubbles: true }));
-          el.dispatchEvent(new Event('change', { bubbles: true }));
-          return { value: el.value, label: option.label };
-        })()`,
-        returnByValue: true,
-      });
-      const valueOut = result?.result?.value;
-      if (!valueOut || valueOut.error) throw new Error(valueOut?.error ?? "could not select option");
-      return { tabId: id, ...valueOut };
-    });
-  },
-
-  /** open a throwaway tab, navigate, read, and close it in one attach */
-  async visit(rawUrl, expression, waitArg) {
-    const url = normalizeUrl(rawUrl);
-    const created = await http("/json/new?about%3Ablank", { method: "PUT", headers: tabActiveHeader });
-    const id = String(created.id);
+    const timer = setTimeout(done, 500);
+    socket.addEventListener("close", done, { once: true });
     try {
-      const page = await withPage(id, async (channel) => {
-        await channel.send("Page.enable");
-        const loaded = waitForLoad(channel, Number(waitArg) || 15_000);
-        const result = await channel.send("Page.navigate", { url }, 30_000);
-        if (result?.errorText) throw new Error(`navigation failed: ${result.errorText}`);
-        await loaded;
-        await ensureHelpers(channel);
-        return await evaluateChannel(channel, expression || "({ title: document.title, url: location.href })");
+      socket.close();
+    } catch {
+      done();
+    }
+  });
+}
+
+function makeClosedError(message = "bridge websocket closed") {
+  const err = new Error(message);
+  err.code = "WS_CLOSED";
+  return err;
+}
+
+/**
+ * Create a reusable in-process bridge client with HTTP keep-alive and a
+ * persistent WebSocket pool keyed by (port, kind, tabId).
+ */
+export function createBridgeClient({
+  browser: initialBrowser = isChromeTarget ? "chrome" : "edge",
+  env = process.env,
+  timeoutMs: defaultTimeoutMs = DEFAULT_TIMEOUT_MS,
+  background: defaultBackground = process.env.RAW_TAB_BACKGROUND === "1",
+  idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
+  pooling = true,
+} = {}) {
+  let currentBrowser = stringEq(initialBrowser, "chrome") ? "chrome" : "edge";
+  const agent = new nodeHttp.Agent({ keepAlive: true, maxSockets: 32, keepAliveMsecs: 30_000 });
+  const wsPool = new Map();
+
+  let reaper = null;
+  if (pooling && idleTimeoutMs > 0) {
+    reaper = setInterval(() => {
+      const now = Date.now();
+      for (const [key, entry] of wsPool) {
+        if (entry.inFlight === 0 && now - entry.lastUsedAt >= idleTimeoutMs) {
+          wsPool.delete(key);
+          void entry.close();
+        }
+      }
+    }, Math.min(30_000, Math.max(2_000, Math.floor(idleTimeoutMs / 2))));
+    reaper.unref?.();
+  }
+
+  function getConfig(browserOverride) {
+    const b = browserOverride ? (stringEq(browserOverride, "chrome") ? "chrome" : "edge") : currentBrowser;
+    return resolveBridgeConfig({ browser: b, env });
+  }
+
+  function bridgeMeta(cfg) {
+    const isChrome = cfg.browser === "chrome";
+    return {
+      bridgeName: isChrome ? "Chrome" : "Edge",
+      installHint: `node scripts/install-edge-bridge.mjs --browser ${cfg.browser}`,
+    };
+  }
+
+  function httpRequest(pathname, init = {}, ctx = {}) {
+    const cfg = getConfig(ctx.browser);
+    const { bridgeName, installHint } = bridgeMeta(cfg);
+    const reqTimeout = ctx.timeoutMs ?? defaultTimeoutMs;
+    const signal = ctx.signal;
+
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new Error("raw command cancelled"));
+        return;
+      }
+      let settled = false;
+      const finish = (err, val) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+        if (err) reject(err);
+        else resolve(val);
+      };
+
+      const req = nodeHttp.request(
+        {
+          hostname: "127.0.0.1",
+          port: cfg.port,
+          path: pathname,
+          method: init.method ?? "GET",
+          agent,
+          headers: {
+            "X-Raw-Bridge-Token": cfg.token,
+            ...(init.headers ?? {}),
+          },
+        },
+        (res) => {
+          const chunks = [];
+          res.on("data", (chunk) => chunks.push(chunk));
+          res.on("end", () => {
+            const text = Buffer.concat(chunks).toString("utf8");
+            const status = res.statusCode ?? 0;
+            if (status < 200 || status >= 300) {
+              finish(new Error(`${pathname} returned ${status}: ${text.slice(0, 200)}`));
+              return;
+            }
+            if (!text) {
+              finish(null, null);
+              return;
+            }
+            try {
+              finish(null, JSON.parse(text));
+            } catch {
+              finish(null, text);
+            }
+          });
+          res.on("error", (error) => {
+            const cause = error?.code ? ` (${error.code})` : "";
+            finish(
+              new Error(
+                `cannot reach the ${bridgeName} bridge on 127.0.0.1:${cfg.port}${cause}. ` +
+                  `Check that the Raw Browser Bridge extension is loaded in ${bridgeName} and its native host is installed — ` +
+                  `install with: ${installHint}`,
+              ),
+            );
+          });
+        },
+      );
+
+      const onAbort = () => {
+        try { req.destroy(); } catch { /* ignore */ }
+        finish(new Error("raw command cancelled"));
+      };
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
+
+      const timer = setTimeout(() => {
+        try { req.destroy(); } catch { /* ignore */ }
+        finish(new Error(`raw command timed out after ${reqTimeout}ms`));
+      }, reqTimeout);
+
+      req.on("error", (error) => {
+        const cause = error?.code ? ` (${error.code})` : "";
+        finish(
+          new Error(
+            `cannot reach the ${bridgeName} bridge on 127.0.0.1:${cfg.port}${cause}. ` +
+              `Check that the Raw Browser Bridge extension is loaded in ${bridgeName} and its native host is installed — ` +
+              `install with: ${installHint}`,
+          ),
+        );
       });
-      const targets = await http("/json/list");
-      const mine = Array.isArray(targets) ? targets.find((tab) => tab.id === id) : null;
-      return { page, browser: { title: mine?.title ?? "", url: mine?.url ?? "" } };
-    } finally {
+      req.end();
+    });
+  }
+
+  function openSocket(cfg, kind, tabId, poolKey) {
+    const { bridgeName, installHint } = bridgeMeta(cfg);
+    const route = kind === "browser"
+      ? (cfg.browser === "chrome" ? "/devtools/browser/raw-chrome" : "/devtools/browser/raw-edge")
+      : `/devtools/page/${encodeURIComponent(tabId)}`;
+    const url = `ws://127.0.0.1:${cfg.port}${route}?token=${encodeURIComponent(cfg.token)}`;
+    const socket = new WebSocket(url);
+    let counter = 0;
+    let closed = false;
+    let opened = false;
+    const pending = new Map();
+    const listeners = new Map();
+
+    const failAllPending = (err) => {
+      for (const [id, entry] of pending) {
+        pending.delete(id);
+        clearTimeout(entry.timer);
+        if (entry.cleanupAbort) entry.cleanupAbort();
+        entry.reject(err);
+      }
+    };
+
+    const evictSelf = () => {
+      if (poolKey && wsPool.get(poolKey) === channel) {
+        wsPool.delete(poolKey);
+      }
+    };
+
+    let resolveReady;
+    let rejectReady;
+    const ready = new Promise((resolve, reject) => {
+      resolveReady = resolve;
+      rejectReady = reject;
+    });
+    // Avoid unhandled rejection if a pooled socket errors while idle.
+    ready.catch(() => {});
+
+    socket.addEventListener("open", () => {
+      opened = true;
+      resolveReady();
+    });
+
+    socket.addEventListener("message", (event) => {
+      let message;
       try {
-        await http(`/json/close/${id}`, { method: "PUT" });
+        message = JSON.parse(String(event.data));
       } catch {
-        /* a leaked tab is worth less than the answer */
+        return;
+      }
+      if (message.method) {
+        if (message.method === "Runtime.executionContextsCleared") {
+          channel.helpersInstalled = false;
+        } else if (message.method === "Page.frameNavigated" && !message.params?.frame?.parentId) {
+          channel.helpersInstalled = false;
+        }
+        for (const listener of listeners.get(message.method) ?? []) {
+          try {
+            listener(message.params);
+          } catch {
+            /* one listener must not break the socket */
+          }
+        }
+        return;
+      }
+      const entry = pending.get(message.id);
+      if (!entry) return;
+      pending.delete(message.id);
+      clearTimeout(entry.timer);
+      if (entry.cleanupAbort) entry.cleanupAbort();
+      if (message.error) entry.reject(new Error(message.error.message ?? JSON.stringify(message.error)));
+      else entry.resolve(message.result);
+    });
+
+    const handleCloseOrError = (isError) => {
+      if (closed) return;
+      closed = true;
+      channel.closed = true;
+      channel.helpersInstalled = false;
+      evictSelf();
+      const err = !opened && isError
+        ? new Error(
+            `the ${bridgeName} bridge on 127.0.0.1:${cfg.port} refused the debugger socket; ` +
+              `reload the extension or reinstall the host: ${installHint}`,
+          )
+        : makeClosedError();
+      if (!opened) rejectReady(err);
+      failAllPending(err);
+    };
+
+    socket.addEventListener("close", () => handleCloseOrError(false));
+    socket.addEventListener("error", () => handleCloseOrError(true));
+
+    const send = async (method, params = {}, sendTimeoutMs = defaultTimeoutMs, signal = null) => {
+      if (signal?.aborted) throw new Error("raw command cancelled");
+      if (closed) throw makeClosedError();
+      await ready;
+      if (signal?.aborted) throw new Error("raw command cancelled");
+      if (closed || socket.readyState !== WebSocket.OPEN) throw makeClosedError();
+      channel.lastUsedAt = Date.now();
+      const id = ++counter;
+      const effectiveTimeout = Number.isFinite(sendTimeoutMs) && sendTimeoutMs > 0 ? sendTimeoutMs : defaultTimeoutMs;
+      return await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          if (pending.delete(id)) {
+            if (cleanupAbort) cleanupAbort();
+            reject(new Error(`${method} timed out after ${effectiveTimeout}ms`));
+          }
+        }, effectiveTimeout);
+
+        let cleanupAbort = null;
+        if (signal) {
+          const onAbort = () => {
+            if (pending.delete(id)) {
+              clearTimeout(timer);
+              reject(new Error("raw command cancelled"));
+            }
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+          cleanupAbort = () => signal.removeEventListener("abort", onAbort);
+        }
+
+        pending.set(id, { resolve, reject, timer, cleanupAbort });
+        try {
+          socket.send(JSON.stringify({ id, method, params }));
+        } catch (error) {
+          if (pending.delete(id)) {
+            clearTimeout(timer);
+            if (cleanupAbort) cleanupAbort();
+            reject(makeClosedError(error instanceof Error ? error.message : String(error)));
+          }
+        }
+      });
+    };
+
+    const on = (method, listener) => {
+      let set = listeners.get(method);
+      if (!set) listeners.set(method, (set = new Set()));
+      set.add(listener);
+      return () => set.delete(listener);
+    };
+
+    const channel = {
+      socket,
+      ready,
+      send,
+      on,
+      closed: false,
+      helpersInstalled: false,
+      inFlight: 0,
+      lastUsedAt: Date.now(),
+      close: () => {
+        closed = true;
+        channel.closed = true;
+        evictSelf();
+        failAllPending(makeClosedError());
+        return closeWebSocket(socket);
+      },
+    };
+
+    return channel;
+  }
+
+  function acquireChannel(kind, tabId, ctx = {}, fresh = false) {
+    const cfg = getConfig(ctx.browser);
+    const key = `${cfg.port}|${kind}|${kind === "browser" ? "" : String(tabId)}`;
+    if (pooling && !fresh) {
+      const existing = wsPool.get(key);
+      if (
+        existing &&
+        !existing.closed &&
+        (existing.socket.readyState === WebSocket.OPEN || existing.socket.readyState === WebSocket.CONNECTING)
+      ) {
+        existing.lastUsedAt = Date.now();
+        return { channel: existing, reused: true, key };
+      }
+      if (existing) {
+        wsPool.delete(key);
+        void existing.close();
       }
     }
-  },
+    const channel = openSocket(cfg, kind, tabId, pooling ? key : null);
+    if (pooling) wsPool.set(key, channel);
+    return { channel, reused: false, key };
+  }
 
-  async screenshot(tabId, target) {
-    const id = await resolveTab(tabId);
-    const result = await callPage(id, "Page.captureScreenshot", { format: "png", fromSurface: true });
-    const file = path.resolve(target ?? `raw-shot-${Date.now()}.png`);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, Buffer.from(result.data, "base64"));
-    return { saved: file, bytes: fs.statSync(file).size };
-  },
+  function evictTab(tabId, ctx = {}) {
+    try {
+      const cfg = getConfig(ctx.browser);
+      const key = `${cfg.port}|page|${String(tabId)}`;
+      const entry = wsPool.get(key);
+      if (entry) {
+        wsPool.delete(key);
+        void entry.close();
+      }
+    } catch {
+      /* ignore */
+    }
+  }
 
-  async cookies(_tabId, domain) {
-    const details = domain ? { domain } : {};
-    const list = await callBrowser("Raw.cookiesAll", { details });
-    return list.map((cookie) => ({ name: cookie.name, value: cookie.value, domain: cookie.domain, path: cookie.path, secure: cookie.secure, httpOnly: cookie.httpOnly, expires: cookie.expirationDate }));
-  },
+  /** Run an expression, allowing top-level await and returning its value. */
+  async function evaluateChannel(channel, expression, ctx = {}) {
+    const wrapped = `(async () => { return (${expression}); })()`;
+    const run = async (source) => channel.send(
+      "Runtime.evaluate",
+      {
+        expression: source,
+        returnByValue: true,
+        awaitPromise: true,
+        userGesture: true,
+      },
+      ctx.timeoutMs,
+      ctx.signal,
+    );
+    let result = await run(wrapped);
+    // A statement (rather than an expression) only compiles in the raw form.
+    if (result?.exceptionDetails && /SyntaxError/.test(result.exceptionDetails.text ?? "")) {
+      result = await run(expression);
+    }
+    if (result?.exceptionDetails) {
+      throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text ?? "evaluation failed");
+    }
+    if (result?.result && "unserializableValue" in result.result && result.result.unserializableValue !== undefined) {
+      return result.result.unserializableValue;
+    }
+    return result?.result?.value;
+  }
 
-  async proxy(_tabId, action, mode) {
-    if (action === "set") return await callBrowser("Raw.proxySet", { value: { mode } });
-    if (action === "clear") return await callBrowser("Raw.proxyClear", {});
-    return await callBrowser("Raw.proxyGet", {});
-  },
+  /** Wait for a load, or for a same-document navigation, instead of sleeping. */
+  function waitForLoad(channel, timeoutMs = 15_000, signal = null) {
+    return new Promise((resolve) => {
+      let done = false;
+      const offLoad = channel.on("Page.loadEventFired", finish);
+      const offWithin = channel.on("Page.navigatedWithinDocument", finish);
+      const timer = setTimeout(finish, timeoutMs);
+      const onAbort = () => finish();
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
+      function finish() {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        offLoad();
+        offWithin();
+        if (signal) signal.removeEventListener("abort", onAbort);
+        resolve();
+      }
+    });
+  }
 
-  async history(_tabId, text) {
-    const items = await callBrowser("Raw.historySearch", { query: { text: text ?? "", maxResults: 50 } });
-    return items.map((item) => ({ url: item.url, title: item.title, lastVisit: item.lastVisitTime, visits: item.visitCount }));
-  },
+  /**
+   * Install the same locator/rich-editor engine the runtime uses, stamped with
+   * PAGE_HELPERS_VERSION so repeat calls skip re-transmission & recompilation.
+   */
+  async function ensureHelpers(channel, ctx = {}) {
+    const present = await channel.send(
+      "Runtime.evaluate",
+      {
+        expression: `typeof window.__mai !== 'undefined' && (globalThis.__rawHelpersVer === undefined || globalThis.__rawHelpersVer === ${JSON.stringify(PAGE_HELPERS_VERSION)})`,
+        returnByValue: true,
+      },
+      ctx.timeoutMs,
+      ctx.signal,
+    );
+    if (present?.result?.value === true) {
+      channel.helpersInstalled = true;
+      return;
+    }
+    await channel.send(
+      "Runtime.evaluate",
+      { expression: getHelpersSource(), returnByValue: true, awaitPromise: true },
+      ctx.timeoutMs,
+      ctx.signal,
+    );
+    channel.helpersInstalled = true;
+  }
 
-  async bookmarks() {
-    return await callBrowser("Raw.bookmarksList", {});
-  },
+  /**
+   * Execute an expression that depends on `window.__mai`.
+   * On a warm channel where helpers were already verified/installed, folds the
+   * sentinel check and expression into a single CDP round-trip; if the document
+   * navigated or changed context, transparently re-injects and retries once.
+   */
+  async function evalWithHelpers(channel, bodyExpr, ctx = {}) {
+    if (!channel.helpersInstalled) {
+      await ensureHelpers(channel, ctx);
+      return await evaluateChannel(channel, bodyExpr, ctx);
+    }
+    const verLiteral = JSON.stringify(PAGE_HELPERS_VERSION);
+    const fused = `(() => { if (typeof window.__mai === 'undefined' || (globalThis.__rawHelpersVer !== undefined && globalThis.__rawHelpersVer !== ${verLiteral})) return { __rawNeedHelpers: true }; return { __rawOk: true, value: (${bodyExpr}) }; })()`;
+    const r = await channel.send(
+      "Runtime.evaluate",
+      {
+        expression: fused,
+        returnByValue: true,
+        awaitPromise: true,
+        userGesture: true,
+      },
+      ctx.timeoutMs,
+      ctx.signal,
+    );
+    if (r?.exceptionDetails) {
+      throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? "evaluation failed");
+    }
+    const out = r?.result?.value;
+    if (out && typeof out === "object" && out.__rawOk === true) {
+      return out.value;
+    }
+    // Context changed / navigated or mock responded directly without sentinel wrapper.
+    if (out && typeof out === "object" && out.__rawNeedHelpers === true) {
+      channel.helpersInstalled = false;
+      await ensureHelpers(channel, ctx);
+      return await evaluateChannel(channel, bodyExpr, ctx);
+    }
+    return out;
+  }
 
-  async extensions() {
-    return await callBrowser("Raw.managementList", {});
-  },
+  async function resolveTab(explicit, ctx = {}) {
+    if (explicit !== undefined && explicit !== "") return String(explicit);
+    const targets = await httpRequest("/json/list", {}, ctx);
+    const active = targets.find((target) => target.active) ?? targets[0];
+    if (!active) throw new Error("no open tab to work with");
+    return String(active.id);
+  }
 
-  async frames(tabId) {
-    const id = await resolveTab(tabId);
-    return await callBrowser("Raw.frames", { tabId: Number(id) });
-  },
+  async function withPage(tabId, fn, ctx = {}) {
+    const resolvedId = await resolveTab(tabId, ctx);
+    const attempt = async (fresh) => {
+      const { channel, reused } = acquireChannel("page", resolvedId, ctx, fresh);
+      channel.inFlight += 1;
+      try {
+        return await fn(channel, resolvedId);
+      } catch (error) {
+        if (reused && !fresh && error?.code === "WS_CLOSED") {
+          evictTab(resolvedId, ctx);
+          return await attempt(true);
+        }
+        throw error;
+      } finally {
+        channel.inFlight = Math.max(0, channel.inFlight - 1);
+        channel.lastUsedAt = Date.now();
+        if (!pooling) await channel.close();
+      }
+    };
+    return await attempt(false);
+  }
 
-  async notify(_tabId, title, message) {
-    return await callBrowser("Raw.notify", { title: title ?? "raw", message: message ?? "" });
-  },
+  async function callBrowser(method, params = {}, ctx = {}) {
+    const attempt = async (fresh) => {
+      const { channel, reused, key } = acquireChannel("browser", null, ctx, fresh);
+      channel.inFlight += 1;
+      try {
+        return await channel.send(method, params, ctx.timeoutMs, ctx.signal);
+      } catch (error) {
+        if (reused && !fresh && error?.code === "WS_CLOSED") {
+          wsPool.delete(key);
+          void channel.close();
+          return await attempt(true);
+        }
+        throw error;
+      } finally {
+        channel.inFlight = Math.max(0, channel.inFlight - 1);
+        channel.lastUsedAt = Date.now();
+        if (!pooling) await channel.close();
+      }
+    };
+    return await attempt(false);
+  }
 
-  /** escape hatch: any Raw.* or CDP method, with a JSON params argument */
-  async call(method, rawParams) {
-    if (!method) throw new Error("call needs a method name");
-    const params = rawParams ? JSON.parse(rawParams) : {};
-    return await callBrowser(method, params);
-  },
-};
+  async function callPage(tabId, method, params = {}, ctx = {}) {
+    return await withPage(tabId, (channel) => channel.send(method, params, ctx.timeoutMs, ctx.signal), ctx);
+  }
+
+  async function evaluate(tabId, expression, ctx = {}) {
+    return await withPage(tabId, (channel) => evaluateChannel(channel, expression, ctx), ctx);
+  }
+
+  const commands = {
+    async status(ctx) {
+      const cfg = getConfig(ctx.browser);
+      const version = await httpRequest("/json/version", {}, ctx);
+      return {
+        bridge: version.Browser,
+        protocol: version["Protocol-Version"],
+        extension: version["Raw-Extension-Version"],
+        port: cfg.port,
+        ...(version["Raw-Account"] ? { account: version["Raw-Account"] } : {}),
+        ...(version["Raw-Profile-Id"] ? { profileId: version["Raw-Profile-Id"] } : {}),
+      };
+    },
+
+    async tabs(ctx) {
+      const targets = await httpRequest("/json/list", {}, ctx);
+      return targets.map((target) => ({
+        id: target.id,
+        title: target.title,
+        url: target.url,
+        active: target.active === true,
+        ...(target.windowId !== undefined ? { windowId: target.windowId } : {}),
+        ...(target.groupId !== undefined ? { groupId: target.groupId } : {}),
+        ...(target.discarded !== undefined ? { discarded: target.discarded } : {}),
+        ...(target.status !== undefined ? { status: target.status } : {}),
+      }));
+    },
+
+    async new(ctx, rawUrl = "about:blank") {
+      const url = normalizeUrl(rawUrl);
+      const bg = ctx.background ?? defaultBackground;
+      const headers = { "X-Raw-Tab-Active": bg ? "0" : "1" };
+      // Open blank and navigate afterwards: creating the tab at the target URL
+      // races the first evaluate ("Execution context was destroyed").
+      const target = await httpRequest("/json/new?about%3Ablank", { method: "PUT", headers }, ctx);
+      const id = String(target.id);
+      if (url && url !== "about:blank") {
+        let info = null;
+        await withPage(id, async (channel) => {
+          channel.helpersInstalled = false;
+          await channel.send("Page.enable", {}, ctx.timeoutMs, ctx.signal);
+          const loaded = waitForLoad(channel, 30_000, ctx.signal);
+          const result = await channel.send("Page.navigate", { url }, 30_000, ctx.signal);
+          if (result?.errorText) throw new Error(`navigation failed: ${result.errorText}`);
+          await loaded;
+          try {
+            info = await evaluateChannel(channel, "({ url: location.href, title: document.title })", ctx);
+          } catch {
+            info = null;
+          }
+        }, ctx);
+        return { id, url: info?.url ?? url, title: info?.title ?? "" };
+      }
+      return { id, url: target?.url ?? url, title: target?.title ?? "" };
+    },
+
+    async close(ctx, tabId) {
+      const id = await resolveTab(tabId, ctx);
+      evictTab(id, ctx);
+      // the extension host exposes tab lifecycle over HTTP, not as a Raw.* method
+      await httpRequest(`/json/close/${encodeURIComponent(id)}`, { method: "PUT" }, ctx);
+      return { closed: id };
+    },
+
+    async goto(ctx, tabId, rawUrl) {
+      const url = normalizeUrl(rawUrl);
+      const id = await resolveTab(tabId, ctx);
+      return await withPage(id, async (channel) => {
+        channel.helpersInstalled = false;
+        await channel.send("Page.enable", {}, ctx.timeoutMs, ctx.signal);
+        const loaded = waitForLoad(channel, 30_000, ctx.signal);
+        const result = await channel.send("Page.navigate", { url }, 30_000, ctx.signal);
+        if (result?.errorText) throw new Error(`navigation failed: ${result.errorText}`);
+        await loaded;
+        const href = await evaluateChannel(channel, "location.href", ctx);
+        return { tabId: id, url: href };
+      }, ctx);
+    },
+
+    async eval(ctx, tabId, expression) {
+      return await evaluate(await resolveTab(tabId, ctx), expression, ctx);
+    },
+
+    async title(ctx, tabId) {
+      return await evaluate(await resolveTab(tabId, ctx), "document.title", ctx);
+    },
+
+    async url(ctx, tabId) {
+      return await evaluate(await resolveTab(tabId, ctx), "location.href", ctx);
+    },
+
+    async text(ctx, tabId, selector) {
+      const id = await resolveTab(tabId, ctx);
+      return await withPage(id, async (channel) => {
+        if (!selector) {
+          return await evaluateChannel(channel, "document.body ? document.body.innerText : ''", ctx);
+        }
+        const expression = `(() => { const el = window.__mai.find(${JSON.stringify(selector)}); return el ? (el.innerText || el.textContent || '') : null; })()`;
+        return await evalWithHelpers(channel, expression, ctx);
+      }, ctx);
+    },
+
+    async html(ctx, tabId, selector) {
+      const id = await resolveTab(tabId, ctx);
+      return await withPage(id, async (channel) => {
+        let value;
+        if (!selector) {
+          value = await evaluateChannel(channel, "document.documentElement.outerHTML", ctx);
+        } else {
+          const expression = `(() => { const el = window.__mai.find(${JSON.stringify(selector)}); return el ? el.outerHTML : null; })()`;
+          value = await evalWithHelpers(channel, expression, ctx);
+        }
+        return typeof value === "string" ? value.slice(0, 50_000) : value;
+      }, ctx);
+    },
+
+    /** a compact, numbered list of interactive elements plus page text */
+    async snapshot(ctx, tabId) {
+      const id = await resolveTab(tabId, ctx);
+      return await withPage(id, async (channel) => {
+        const data = await evalWithHelpers(
+          channel,
+          "({ snapshot: window.__mai.snapshot({ scope: 'full' }), title: document.title, url: location.href })",
+          ctx,
+        );
+        const snapshot = data?.snapshot ?? "";
+        const title = data?.title ?? "";
+        const url = data?.url ?? "";
+        const elements = [...String(snapshot).matchAll(/^\[(\d+)\] (\w+)(?::(\w+))? "(.*)"$/gm)].map((match) => ({
+          index: Number(match[1]),
+          tag: match[2],
+          type: match[3] ?? "",
+          label: match[4],
+        }));
+        return { title, url, elements, snapshot };
+      }, ctx);
+    },
+
+    async click(ctx, tabId, selector) {
+      const id = await resolveTab(tabId, ctx);
+      return await withPage(id, async (channel) => {
+        const point = await evalWithHelpers(
+          channel,
+          `(() => { const el = window.__mai.find(${JSON.stringify(selector)}); if (!el) return null;
+            const r = window.__mai.rect(el);
+            return { x: Math.round(r.x), y: Math.round(r.y) }; })()`,
+          ctx,
+        );
+        if (!point) throw new Error(`element not found: ${selector}`);
+        for (const type of ["mousePressed", "mouseReleased"]) {
+          await channel.send(
+            "Input.dispatchMouseEvent",
+            {
+              type,
+              x: point.x,
+              y: point.y,
+              button: "left",
+              buttons: type === "mousePressed" ? 1 : 0,
+              clickCount: 1,
+            },
+            ctx.timeoutMs,
+            ctx.signal,
+          );
+        }
+        return { clicked: selector, at: point };
+      }, ctx);
+    },
+
+    async fill(ctx, tabId, selector, value) {
+      const id = await resolveTab(tabId, ctx);
+      return await withPage(id, async (channel) => {
+        const written = await evalWithHelpers(
+          channel,
+          `window.__mai.setValue(${JSON.stringify(selector)}, ${JSON.stringify(value ?? "")}, { notifyChange: true })`,
+          ctx,
+        );
+        if (!written || !written.ok) {
+          throw new Error(written?.detail ?? `element not found: ${selector}`);
+        }
+        return { filled: selector, length: written.length, strategy: written.strategy };
+      }, ctx);
+    },
+
+    async press(ctx, tabId, key) {
+      const id = await resolveTab(tabId, ctx);
+      const spec = keySpec(key);
+      return await withPage(id, async (channel) => {
+        await channel.send(
+          "Input.dispatchKeyEvent",
+          {
+            type: spec.text ? "keyDown" : "rawKeyDown",
+            key: spec.key,
+            code: spec.code,
+            windowsVirtualKeyCode: spec.vk,
+            nativeVirtualKeyCode: spec.vk,
+            modifiers: spec.modifiers,
+            ...(spec.text ? { text: spec.text, unmodifiedText: spec.text } : {}),
+          },
+          ctx.timeoutMs,
+          ctx.signal,
+        );
+        await channel.send(
+          "Input.dispatchKeyEvent",
+          {
+            type: "keyUp",
+            key: spec.key,
+            code: spec.code,
+            windowsVirtualKeyCode: spec.vk,
+            nativeVirtualKeyCode: spec.vk,
+            modifiers: spec.modifiers,
+          },
+          ctx.timeoutMs,
+          ctx.signal,
+        );
+        return { pressed: key, tabId: id };
+      }, ctx);
+    },
+
+    async scroll(ctx, tabId, dy) {
+      const id = await resolveTab(tabId, ctx);
+      const delta = Number(dy) || 0;
+      return await withPage(id, async (channel) => {
+        const scrollY = await channel.send(
+          "Runtime.evaluate",
+          {
+            expression: `(window.scrollBy(0, ${delta}), window.scrollY)`,
+            returnByValue: true,
+          },
+          ctx.timeoutMs,
+          ctx.signal,
+        );
+        return { tabId: id, scrollY: scrollY?.result?.value ?? null };
+      }, ctx);
+    },
+
+    async select(ctx, tabId, selector, value) {
+      const id = await resolveTab(tabId, ctx);
+      return await withPage(id, async (channel) => {
+        const valueOut = await evalWithHelpers(
+          channel,
+          `(() => {
+            const el = window.__mai.find(${JSON.stringify(selector)});
+            if (!el || el.tagName !== 'SELECT') return { error: 'element not found or not a select' };
+            const wanted = ${JSON.stringify(String(value ?? ""))};
+            const option = [...el.options].find((item) => item.value === wanted || item.label === wanted || item.text === wanted);
+            if (!option) return { error: 'no matching option: ' + wanted };
+            const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')?.set;
+            if (setter) setter.call(el, option.value); else el.value = option.value;
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+            return { value: el.value, label: option.label };
+          })()`,
+          ctx,
+        );
+        if (!valueOut || valueOut.error) throw new Error(valueOut?.error ?? "could not select option");
+        return { tabId: id, ...valueOut };
+      }, ctx);
+    },
+
+    /** open a throwaway tab, navigate, read, and close it in one attach */
+    async visit(ctx, rawUrl, expression, waitArg) {
+      const url = normalizeUrl(rawUrl);
+      const bg = ctx.background ?? defaultBackground;
+      const headers = { "X-Raw-Tab-Active": bg ? "0" : "1" };
+      const created = await httpRequest("/json/new?about%3Ablank", { method: "PUT", headers }, ctx);
+      const id = String(created.id);
+      try {
+        let meta = { title: "", url };
+        const page = await withPage(id, async (channel) => {
+          channel.helpersInstalled = false;
+          await channel.send("Page.enable", {}, ctx.timeoutMs, ctx.signal);
+          const loaded = waitForLoad(channel, Number(waitArg) || 15_000, ctx.signal);
+          const result = await channel.send("Page.navigate", { url }, 30_000, ctx.signal);
+          if (result?.errorText) throw new Error(`navigation failed: ${result.errorText}`);
+          await loaded;
+          await ensureHelpers(channel, ctx);
+          const out = await evaluateChannel(channel, expression || "({ title: document.title, url: location.href })", ctx);
+          try {
+            meta = await evaluateChannel(channel, "({ title: document.title, url: location.href })", ctx);
+          } catch {
+            /* keep default meta */
+          }
+          return out;
+        }, ctx);
+        return { page, browser: { title: meta?.title ?? "", url: meta?.url ?? "" } };
+      } finally {
+        evictTab(id, ctx);
+        try {
+          await httpRequest(`/json/close/${encodeURIComponent(id)}`, { method: "PUT" }, ctx);
+        } catch {
+          /* a leaked tab is worth less than the answer */
+        }
+      }
+    },
+
+    async screenshot(ctx, tabId, target) {
+      const id = await resolveTab(tabId, ctx);
+      const result = await callPage(id, "Page.captureScreenshot", { format: "png", fromSurface: true }, ctx);
+      const file = path.resolve(target ?? `raw-shot-${Date.now()}.png`);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, Buffer.from(result.data, "base64"));
+      return { saved: file, bytes: fs.statSync(file).size };
+    },
+
+    async cookies(ctx, _tabId, domain) {
+      const details = domain ? { domain } : {};
+      const list = await callBrowser("Raw.cookiesAll", { details }, ctx);
+      return list.map((cookie) => ({ name: cookie.name, value: cookie.value, domain: cookie.domain, path: cookie.path, secure: cookie.secure, httpOnly: cookie.httpOnly, expires: cookie.expirationDate }));
+    },
+
+    async proxy(ctx, _tabId, action, mode) {
+      if (action === "set") return await callBrowser("Raw.proxySet", { value: { mode } }, ctx);
+      if (action === "clear") return await callBrowser("Raw.proxyClear", {}, ctx);
+      return await callBrowser("Raw.proxyGet", {}, ctx);
+    },
+
+    async history(ctx, _tabId, text) {
+      const items = await callBrowser("Raw.historySearch", { query: { text: text ?? "", maxResults: 50 } }, ctx);
+      return items.map((item) => ({ url: item.url, title: item.title, lastVisit: item.lastVisitTime, visits: item.visitCount }));
+    },
+
+    async bookmarks(ctx) {
+      return await callBrowser("Raw.bookmarksList", {}, ctx);
+    },
+
+    async extensions(ctx) {
+      return await callBrowser("Raw.managementList", {}, ctx);
+    },
+
+    async frames(ctx, tabId) {
+      const id = await resolveTab(tabId, ctx);
+      return await callBrowser("Raw.frames", { tabId: Number(id) }, ctx);
+    },
+
+    async notify(ctx, _tabId, title, message) {
+      return await callBrowser("Raw.notify", { title: title ?? "raw", message: message ?? "" }, ctx);
+    },
+
+    /** escape hatch: any Raw.* or CDP method, with a JSON params argument */
+    async call(ctx, method, rawParams) {
+      if (!method) throw new Error("call needs a method name");
+      const params = rawParams ? (typeof rawParams === "string" ? JSON.parse(rawParams) : rawParams) : {};
+      return await callBrowser(method, params, ctx);
+    },
+  };
+
+  async function execute(argv, opts = {}) {
+    let browserOverride = opts.browser;
+    const filtered = [];
+    for (const arg of argv) {
+      if (arg === "--chrome") {
+        browserOverride = "chrome";
+        continue;
+      }
+      filtered.push(arg);
+    }
+    const [command, ...rest] = filtered;
+    const handler = commands[command];
+    if (!handler) throw new Error(`unknown command: ${command}`);
+    const args = [...rest];
+    let tabId;
+    if (TAB_SCOPED.has(command) && args.length && /^\d+$/.test(args[0])) {
+      tabId = args.shift();
+    }
+    const ctx = {
+      browser: browserOverride ?? currentBrowser,
+      timeoutMs: opts.timeoutMs ?? defaultTimeoutMs,
+      signal: opts.signal ?? null,
+      background: opts.background ?? defaultBackground,
+    };
+    return TAB_SCOPED.has(command)
+      ? await handler(ctx, tabId, ...args)
+      : await handler(ctx, ...args);
+  }
+
+  async function run(argv, opts = {}) {
+    try {
+      const value = await execute(argv, opts);
+      let cachedText;
+      return {
+        ok: true,
+        value,
+        get text() {
+          if (cachedText === undefined) cachedText = JSON.stringify(value, null, 2);
+          return cachedText;
+        },
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const value = { error: message };
+      let cachedText;
+      return {
+        ok: false,
+        value,
+        get text() {
+          if (cachedText === undefined) cachedText = JSON.stringify(value, null, 2);
+          return cachedText;
+        },
+      };
+    }
+  }
+
+  async function closeAllSockets() {
+    const entries = [...wsPool.values()];
+    wsPool.clear();
+    await Promise.all(entries.map((entry) => entry.close().catch(() => {})));
+  }
+
+  function setBrowser(next) {
+    const normalized = stringEq(next, "chrome") ? "chrome" : "edge";
+    if (normalized !== currentBrowser) {
+      currentBrowser = normalized;
+      void closeAllSockets();
+    }
+  }
+
+  async function close() {
+    if (reaper) {
+      clearInterval(reaper);
+      reaper = null;
+    }
+    await closeAllSockets();
+    agent.destroy();
+  }
+
+  return {
+    run,
+    execute,
+    setBrowser,
+    evictTab,
+    close,
+    poolSize: () => wsPool.size,
+  };
+}
 
 function usage() {
   console.log(`raw-bridge <command> [args]
@@ -798,35 +1296,32 @@ async function runCli() {
   const rawCliArgs = process.argv.slice(2).filter((arg) => arg !== "--chrome");
   const [command, ...args] = rawCliArgs;
 
-  // a leading numeric tabId is optional for the tab-scoped commands
-  const TAB_SCOPED = new Set(["goto", "eval", "title", "url", "text", "html", "snapshot", "click", "fill", "press", "scroll", "select", "screenshot", "cookies", "proxy", "history", "frames", "notify"]);
-
   if (!command || command === "help" || command === "--help" || command === "-h") {
     usage();
     process.exit(command ? 0 : 1);
   }
 
-  const handler = commands[command];
-  if (!handler) {
-    console.error(`unknown command: ${command}\n`);
-    usage();
-    process.exit(1);
-  }
-
-  let argv = [...args];
-  let tabId;
-  if (TAB_SCOPED.has(command) && argv.length && /^\d+$/.test(argv[0])) {
-    tabId = argv.shift();
-  }
+  const client = createBridgeClient({
+    browser: isChromeTarget ? "chrome" : "edge",
+    env: process.env,
+    pooling: false,
+  });
 
   try {
-    const result = TAB_SCOPED.has(command)
-      ? await handler(tabId, ...argv)
-      : await handler(...argv);
+    const result = await client.execute([command, ...args]);
     console.log(JSON.stringify(result, null, 2));
+    await client.close();
     process.exit(0);
   } catch (error) {
-    console.log(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }, null, 2));
+    const message = error instanceof Error ? error.message : String(error);
+    if (message.startsWith("unknown command:")) {
+      console.error(`${message}\n`);
+      usage();
+      await client.close();
+      process.exit(1);
+    }
+    console.log(JSON.stringify({ error: message }, null, 2));
+    await client.close();
     process.exit(1);
   }
 }

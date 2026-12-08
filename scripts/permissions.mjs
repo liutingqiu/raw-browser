@@ -14,6 +14,29 @@ import path from "node:path";
 
 const VERSION = 1;
 const DECISIONS = new Set(["allow", "ask", "deny"]);
+/** stat-driven in-memory cache keyed by resolved path. */
+const permissionsCache = new Map();
+
+function statKey(file) {
+  try {
+    const st = fs.statSync(file, { bigint: true });
+    return { ino: st.ino, size: st.size, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs };
+  } catch {
+    return null;
+  }
+}
+
+function sameStat(a, b) {
+  return a && b && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+}
+
+function clonePermissions(state) {
+  const origins = {};
+  for (const [origin, entry] of Object.entries(state.origins)) {
+    origins[origin] = { access: entry.access, approvedAt: entry.approvedAt };
+  }
+  return { version: state.version, defaultAccess: state.defaultAccess, origins };
+}
 
 export function defaultPermissionsPath() {
   const home = process.env.RAW_HOME || path.join(os.homedir(), ".raw");
@@ -42,19 +65,34 @@ function normalize(raw) {
 }
 
 export function readPermissions(file = defaultPermissionsPath()) {
+  const resolved = path.resolve(file);
+  const st = statKey(resolved);
+  if (!st) {
+    permissionsCache.delete(resolved);
+    return emptyPermissions();
+  }
+  const cached = permissionsCache.get(resolved);
+  if (cached && sameStat(cached.stat, st)) return cached.state;
   try {
-    const text = fs.readFileSync(file, "utf8").replace(/^\ufeff/, "");
-    return normalize(JSON.parse(text));
+    const text = fs.readFileSync(resolved, "utf8").replace(/^\ufeff/, "");
+    const state = normalize(JSON.parse(text));
+    permissionsCache.set(resolved, { stat: st, state });
+    return state;
   } catch {
+    permissionsCache.delete(resolved);
     return emptyPermissions();
   }
 }
 
 function writePermissions(state, file) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  const resolved = path.resolve(file);
+  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  const tmp = `${resolved}.${process.pid}.${Date.now()}.tmp`;
   fs.writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
-  fs.renameSync(tmp, file);
+  fs.renameSync(tmp, resolved);
+  const st = statKey(resolved);
+  if (st) permissionsCache.set(resolved, { stat: st, state: clonePermissions(state) });
+  else permissionsCache.delete(resolved);
 }
 
 /** Normalize a bare host or full URL into an http(s) origin, else null. */
@@ -94,7 +132,7 @@ export function accessFor(url, { file = defaultPermissionsPath(), permissions } 
 export function approveOrigin(url, { file = defaultPermissionsPath() } = {}) {
   const origin = originFor(url);
   if (!origin) throw new Error(`not an http(s) URL: ${url}`);
-  const state = readPermissions(file);
+  const state = clonePermissions(readPermissions(file));
   state.origins[origin] = { access: "allow", approvedAt: Date.now() };
   writePermissions(state, file);
   return origin;

@@ -17,7 +17,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
-import { resolveBridgeConfig } from "../scripts/raw-bridge.mjs";
+import { createBridgeClient, resolveBridgeConfig } from "../scripts/raw-bridge.mjs";
 import {
   claimTab,
   defaultRegistryPath,
@@ -57,11 +57,23 @@ function findCli() {
 }
 
 const RAW_CLI = findCli();
+const BUILTIN_CLI = path.join(HERE, "..", "scripts", "raw-bridge.mjs");
+function isBuiltinCli(cliPath) {
+  try {
+    return fs.realpathSync(cliPath) === fs.realpathSync(BUILTIN_CLI);
+  } catch {
+    return path.resolve(cliPath) === path.resolve(BUILTIN_CLI);
+  }
+}
+const USE_IN_PROCESS_BRIDGE = process.env.RAW_MCP_SUBPROCESS !== "1" && isBuiltinCli(RAW_CLI);
 const NODE = process.env.RAW_NODE || process.execPath;
 const detectedBrowser = (process.env.RAW_BRIDGE_BROWSER || process.env.RAW_BROWSER_BRIDGE || "").toLowerCase();
 let browser = detectedBrowser === "chrome" ? "chrome" : "edge";
 let currentTabId = null;
 const inFlight = new Map();
+const bridgeClient = USE_IN_PROCESS_BRIDGE
+  ? createBridgeClient({ browser, env: process.env, timeoutMs: DEFAULT_TIMEOUT, background: true })
+  : null;
 
 const MAX_IMAGE_BYTES = Number(process.env.RAW_MCP_MAX_IMAGE_BYTES || 8_000_000);
 
@@ -402,35 +414,83 @@ function bridgeArgs() {
   return browser === "chrome" ? ["--chrome"] : [];
 }
 
-function runRaw(argv, timeoutMs = DEFAULT_TIMEOUT, requestId) {
+function registerCancel(requestId, cancelFn) {
+  if (requestId === undefined) return () => {};
+  let set = inFlight.get(requestId);
+  if (!set) inFlight.set(requestId, (set = new Set()));
+  set.add(cancelFn);
+  return () => {
+    set.delete(cancelFn);
+    if (set.size === 0) inFlight.delete(requestId);
+  };
+}
+
+function runRawSubprocess(argv, timeoutMs = DEFAULT_TIMEOUT, requestId, externalSignal) {
   return new Promise((resolve) => {
+    if (externalSignal?.aborted) {
+      resolve({ ok: false, text: "raw command cancelled" });
+      return;
+    }
     const child = spawn(NODE, [RAW_CLI, ...bridgeArgs(), ...argv], {
       windowsHide: true,
       env: { ...process.env, RAW_BRIDGE_BROWSER: browser, RAW_OWNER_LABEL: ownerLabel, RAW_TAB_BACKGROUND: "1" },
     });
-    if (requestId !== undefined) inFlight.set(requestId, child);
+    const killChild = () => {
+      try { child.kill(); } catch { /* already gone */ }
+    };
+    const unregister = registerCancel(requestId, killChild);
+    const onAbort = () => killChild();
+    if (externalSignal) externalSignal.addEventListener("abort", onAbort, { once: true });
     let stdout = "";
     let stderr = "";
     const timer = setTimeout(() => {
-      try { child.kill(); } catch { /* already gone */ }
+      killChild();
       resolve({ ok: false, text: `raw command timed out after ${timeoutMs}ms` });
     }, timeoutMs);
     child.stdout.on("data", (chunk) => { stdout += chunk; });
     child.stderr.on("data", (chunk) => { stderr += chunk; });
     child.on("error", (error) => {
       clearTimeout(timer);
-      if (requestId !== undefined) inFlight.delete(requestId);
+      unregister();
+      if (externalSignal) externalSignal.removeEventListener("abort", onAbort);
       resolve({ ok: false, text: String(error) });
     });
     child.on("close", (code) => {
       clearTimeout(timer);
-      if (requestId !== undefined) inFlight.delete(requestId);
+      unregister();
+      if (externalSignal) externalSignal.removeEventListener("abort", onAbort);
       const raw = (stdout || stderr || `raw exited with code ${code}`).trim();
       let value;
       try { value = JSON.parse(raw); } catch { value = raw; }
       resolve({ ok: code === 0, value, text: raw });
     });
   });
+}
+
+async function runRaw(argv, timeoutMs = DEFAULT_TIMEOUT, requestId, externalSignal) {
+  if (!USE_IN_PROCESS_BRIDGE || !bridgeClient) {
+    return await runRawSubprocess(argv, timeoutMs, requestId, externalSignal);
+  }
+  if (externalSignal?.aborted) {
+    return { ok: false, text: "raw command cancelled" };
+  }
+  const controller = new AbortController();
+  const abort = () => {
+    if (!controller.signal.aborted) controller.abort();
+  };
+  const unregister = registerCancel(requestId, abort);
+  if (externalSignal) externalSignal.addEventListener("abort", abort, { once: true });
+  try {
+    return await bridgeClient.run(argv, {
+      browser,
+      timeoutMs,
+      signal: controller.signal,
+      background: true,
+    });
+  } finally {
+    unregister();
+    if (externalSignal) externalSignal.removeEventListener("abort", abort);
+  }
 }
 
 function asText(value, max = 20_000) {
@@ -545,7 +605,7 @@ function groupColor(label) {
   return GROUP_COLORS[hash % GROUP_COLORS.length];
 }
 
-async function waitForSelector(tabId, selector, { state = "visible", timeoutMs = 15_000 } = {}) {
+async function waitForSelector(tabId, selector, { state = "visible", timeoutMs = 15_000, requestId, signal } = {}) {
   const deadline = Date.now() + Math.max(100, Math.min(Number(timeoutMs) || 15_000, 120_000));
   const expression =
     `(() => { const sel = ${JSON.stringify(String(selector))}; const state = ${JSON.stringify(String(state))};` +
@@ -555,23 +615,39 @@ async function waitForSelector(tabId, selector, { state = "visible", timeoutMs =
     ` return s.visibility !== "hidden" && s.display !== "none" && Number(s.opacity) !== 0; };` +
     ` if (state === "attached") return !!el; if (state === "detached") return !el;` +
     ` if (state === "hidden") return !el || !visible(el); return !!el && visible(el); })()`;
+  let delay = 25;
   for (;;) {
-    const result = await runRaw(["eval", String(tabId), expression], 15_000);
+    if (signal?.aborted) throw new Error("raw command cancelled");
+    const remaining = Math.max(50, deadline - Date.now());
+    const result = await runRaw(["eval", String(tabId), expression], Math.min(15_000, remaining), requestId, signal);
     if (result.ok && result.value === true) return `selector ${selector} is ${state}`;
     if (Date.now() >= deadline) throw new Error(`timed out waiting for ${selector} to be ${state}`);
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await new Promise((resolve) => setTimeout(resolve, Math.min(delay, Math.max(1, deadline - Date.now()))));
+    delay = Math.min(150, delay * 2);
   }
 }
 
 /** Code-as-action: one snippet, many bridge steps, still bound to our own tab. */
-async function runPageScript(code, tabId, timeoutMs = 120_000) {
-  const deadline = Date.now() + Math.max(100, Math.min(Number(timeoutMs) || 120_000, 600_000));
+async function runPageScript(code, tabId, timeoutMs = 120_000, requestId) {
+  const boundedTimeout = Math.max(100, Math.min(Number(timeoutMs) || 120_000, 600_000));
+  const deadline = Date.now() + boundedTimeout;
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, boundedTimeout);
+  const unregister = registerCancel(requestId, () => controller.abort());
+
   const guard = () => {
-    if (Date.now() > deadline) throw new Error(`raw_run exceeded ${timeoutMs}ms`);
+    if (timedOut || Date.now() > deadline) throw new Error(`raw_run exceeded ${boundedTimeout}ms`);
+    if (controller.signal.aborted) throw new Error("raw_run cancelled");
   };
   const bridge = async (argv, ms = DEFAULT_TIMEOUT) => {
     guard();
-    const result = await runRaw(argv, ms);
+    const remaining = Math.max(50, deadline - Date.now());
+    const result = await runRaw(argv, Math.min(ms, remaining), requestId, controller.signal);
+    if (timedOut) throw new Error(`raw_run exceeded ${boundedTimeout}ms`);
     if (!result.ok) throw new Error(asText(result.value ?? result.text));
     return result.value;
   };
@@ -593,7 +669,7 @@ async function runPageScript(code, tabId, timeoutMs = 120_000) {
     scroll: (dy = 800) => bridge(["scroll", tabId, String(dy)]),
     select: (selector, value) => bridge(["select", tabId, String(selector), String(value)]),
     screenshot: (out) => bridge(out ? ["screenshot", tabId, String(out)] : ["screenshot", tabId]),
-    waitFor: (selector, opts) => waitForSelector(tabId, selector, opts),
+    waitFor: (selector, opts) => waitForSelector(tabId, selector, { ...(opts ?? {}), requestId, signal: controller.signal }),
   };
   const logs = [];
   const format = (value) => (typeof value === "string" ? value : JSON.stringify(value));
@@ -605,8 +681,39 @@ async function runPageScript(code, tabId, timeoutMs = 120_000) {
   };
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
   const fn = new AsyncFunction("page", "sleep", "console", code);
-  const value = await fn(page, (ms) => new Promise((resolve) => setTimeout(resolve, Math.max(0, Number(ms) || 0))), consoleProxy);
-  return { logs, value };
+  const sleep = (ms) =>
+    new Promise((resolve, reject) => {
+      const waitMs = Math.max(0, Number(ms) || 0);
+      if (controller.signal.aborted) {
+        reject(new Error(timedOut ? `raw_run exceeded ${boundedTimeout}ms` : "raw_run cancelled"));
+        return;
+      }
+      const onAbort = () => {
+        clearTimeout(t);
+        reject(new Error(timedOut ? `raw_run exceeded ${boundedTimeout}ms` : "raw_run cancelled"));
+      };
+      const t = setTimeout(() => {
+        controller.signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, waitMs);
+      controller.signal.addEventListener("abort", onAbort, { once: true });
+    });
+  try {
+    const value = await Promise.race([
+      fn(page, sleep, consoleProxy),
+      new Promise((_, reject) => {
+        controller.signal.addEventListener(
+          "abort",
+          () => reject(new Error(timedOut ? `raw_run exceeded ${boundedTimeout}ms` : "raw_run cancelled")),
+          { once: true },
+        );
+      }),
+    ]);
+    return { logs, value };
+  } finally {
+    clearTimeout(timer);
+    unregister();
+  }
 }
 
 const PERMISSIONS_FILE = process.env.RAW_PERMISSIONS_FILE || defaultPermissionsPath();
@@ -638,22 +745,115 @@ async function stampOwner(tabId, label, requestId) {
 }
 
 /**
+ * In-memory tab group cache: avoids redundant `tabs` + `Raw.findGroup` round
+ * trips when a tab is already verified in its group or the group id is known.
+ * Invalidated on close, release, regroup/ungroup, browser switch, or tab drift.
+ */
+const tabGroupCache = new Map(); // tabId -> { groupName, groupId, windowId }
+const groupIdByName = new Map(); // groupName -> { groupId, windowId }
+
+function recordTabGroup(tabId, groupName, groupId, windowId = null) {
+  const id = String(tabId);
+  const gid = Number(groupId);
+  if (!Number.isInteger(gid) || gid <= 0) return;
+  tabGroupCache.set(id, { groupName, groupId: gid, windowId: windowId ?? null });
+  if (groupName) groupIdByName.set(groupName, { groupId: gid, windowId: windowId ?? null });
+}
+
+function invalidateTabGroup(tabId) {
+  const id = String(tabId);
+  const prev = tabGroupCache.get(id);
+  tabGroupCache.delete(id);
+  if (prev?.groupName) {
+    let stillUsed = false;
+    for (const entry of tabGroupCache.values()) {
+      if (entry.groupName === prev.groupName && entry.groupId === prev.groupId) {
+        stillUsed = true;
+        break;
+      }
+    }
+    if (!stillUsed) groupIdByName.delete(prev.groupName);
+  }
+}
+
+function clearGroupCaches() {
+  tabGroupCache.clear();
+  groupIdByName.clear();
+}
+
+function syncGroupCacheFromTabs(tabs) {
+  const validIds = new Set();
+  const activeGroupIds = new Set();
+  for (const tab of tabs) {
+    const id = String(tab.id);
+    validIds.add(id);
+    const gid = Number(tab.groupId);
+    if (Number.isInteger(gid) && gid > 0) activeGroupIds.add(gid);
+    const cached = tabGroupCache.get(id);
+    if (!cached) continue;
+    if (!Number.isInteger(gid) || gid <= 0) {
+      tabGroupCache.delete(id);
+    } else if (cached.groupId !== gid) {
+      cached.groupId = gid;
+      cached.windowId = tab.windowId ?? cached.windowId;
+    }
+  }
+  for (const id of [...tabGroupCache.keys()]) {
+    if (!validIds.has(id)) tabGroupCache.delete(id);
+  }
+  for (const [name, entry] of [...groupIdByName.entries()]) {
+    if (!activeGroupIds.has(entry.groupId)) groupIdByName.delete(name);
+  }
+}
+
+/**
  * Every agent tab lives in a Chrome tab group, so the human can tell agent tabs
  * from their own at a glance. The group name is chosen by the model (default:
  * the agent label); tabs of one group share one group id.
  */
 async function ensureGrouped(tabId, groupName, requestId) {
+  const id = String(tabId);
   const name = sanitizeLabel(groupName || ownerLabel || DEFAULT_OWNER);
+
+  const cached = tabGroupCache.get(id);
+  if (cached && cached.groupName === name && cached.groupId > 0) {
+    setTabGroup(id, name, { file: registryFile() });
+    return { grouped: true, group: name, groupId: cached.groupId };
+  }
+
+  // Fast path: if this task group already has a verified Chrome groupId, join it
+  // in one Raw.groupTabs round-trip instead of querying tabs + Raw.findGroup.
+  const knownGroup = groupIdByName.get(name);
+  if (knownGroup && knownGroup.groupId > 0) {
+    const joined = await runRaw(
+      ["call", "Raw.groupTabs", JSON.stringify({ tabIds: [Number(id)], groupId: knownGroup.groupId })],
+      DEFAULT_TIMEOUT,
+      requestId,
+    );
+    if (joined.ok) {
+      const gid = Number(joined.value?.groupId) > 0 ? Number(joined.value.groupId) : knownGroup.groupId;
+      recordTabGroup(id, name, gid, knownGroup.windowId);
+      setTabGroup(id, name, { file: registryFile() });
+      return { grouped: true, group: name, groupId: gid };
+    }
+    groupIdByName.delete(name);
+  }
+
   const list = await runRaw(["tabs"], DEFAULT_TIMEOUT, requestId);
   if (!list.ok || !Array.isArray(list.value)) {
     return { grouped: false, group: name, reason: "tabs unavailable" };
   }
   const tabs = list.value;
-  const tab = tabs.find((item) => String(item.id) === String(tabId));
-  if (!tab) return { grouped: false, group: name, reason: "tab not found" };
+  syncGroupCacheFromTabs(tabs);
+  const tab = tabs.find((item) => String(item.id) === id);
+  if (!tab) {
+    invalidateTabGroup(id);
+    return { grouped: false, group: name, reason: "tab not found" };
+  }
   const existing = Number(tab.groupId);
   if (Number.isInteger(existing) && existing > 0) {
-    setTabGroup(tabId, name, { file: registryFile() });
+    recordTabGroup(id, name, existing, tab.windowId ?? null);
+    setTabGroup(id, name, { file: registryFile() });
     return { grouped: true, group: name, groupId: existing };
   }
   // Ask the extension for a group with this task name in the same window, so a
@@ -668,14 +868,16 @@ async function ensureGrouped(tabId, groupName, requestId) {
     if (found.ok && Number(found.value?.groupId) > 0) groupId = Number(found.value.groupId);
   }
   const payload = groupId
-    ? { tabIds: [Number(tabId)], groupId }
-    : { tabIds: [Number(tabId)], title: name, color: groupColor(name) };
+    ? { tabIds: [Number(id)], groupId }
+    : { tabIds: [Number(id)], title: name, color: groupColor(name) };
   const grouped = await runRaw(["call", "Raw.groupTabs", JSON.stringify(payload)], DEFAULT_TIMEOUT, requestId);
   if (!grouped.ok) {
     return { grouped: false, group: name, reason: asText(grouped.value ?? grouped.text).slice(0, 200) };
   }
-  setTabGroup(tabId, name, { file: registryFile() });
-  return { grouped: true, group: name, groupId: grouped.value?.groupId ?? null };
+  const finalGroupId = grouped.value?.groupId ?? groupId ?? null;
+  if (finalGroupId) recordTabGroup(id, name, finalGroupId, tab.windowId ?? null);
+  setTabGroup(id, name, { file: registryFile() });
+  return { grouped: true, group: name, groupId: finalGroupId };
 }
 
 /** Open a fresh tab, claim it and put it in the agent's task group. */
@@ -704,6 +906,8 @@ async function callTool(name, args = {}, requestId) {
       browser = wanted;
       currentTabId = null;
       sessionTabs.clear();
+      clearGroupCaches();
+      bridgeClient?.setBrowser(browser);
       const status = await runRaw(["status"], DEFAULT_TIMEOUT, requestId);
       return { text: status.text, isError: !status.ok };
     }
@@ -723,13 +927,13 @@ async function callTool(name, args = {}, requestId) {
       if (!result.ok || !Array.isArray(result.value)) {
         return { text: asText(result.value ?? result.text), isError: !result.ok };
       }
+      syncGroupCacheFromTabs(result.value);
       const ids = result.value.map((tab) => String(tab.id));
       const validIds = new Set(ids);
       for (const id of [...sessionTabs]) {
         if (!validIds.has(id)) sessionTabs.delete(id);
       }
-      pruneRegistry(ids, { file: registryFile() });
-      const state = readRegistry(registryFile());
+      const state = pruneRegistry(ids, { file: registryFile() });
       const label = ownerLabel;
       const annotated = result.value.map((tab) => {
         const id = String(tab.id);
@@ -865,6 +1069,7 @@ async function callTool(name, args = {}, requestId) {
       }
       releaseTab(ownerLabel, tabId, { file: registryFile() });
       sessionTabs.delete(tabId);
+      invalidateTabGroup(tabId);
       if (currentTabId === tabId) currentTabId = ownedTabs()[0] ?? null;
       return {
         text: JSON.stringify({ released: tabId, ownedTabs: ownedTabs() }, null, 2),
@@ -882,6 +1087,7 @@ async function callTool(name, args = {}, requestId) {
       // A forced close of another agent's tab forgets it for that agent too.
       forgetTab(tabId, { file: registryFile() });
       sessionTabs.delete(tabId);
+      invalidateTabGroup(tabId);
       if (currentTabId === tabId) currentTabId = ownedTabs()[0] ?? null;
       if (!result.ok) {
         return {
@@ -1008,6 +1214,7 @@ async function callTool(name, args = {}, requestId) {
         const text = await waitForSelector(tabId, String(args.selector), {
           state,
           timeoutMs: Number(args.timeoutMs ?? 15_000),
+          requestId,
         });
         return { text: withNote(text, tabId), isError: false };
       } catch (error) {
@@ -1073,8 +1280,10 @@ async function callTool(name, args = {}, requestId) {
           await runRaw(["close", id], DEFAULT_TIMEOUT, requestId);
           forgetTab(id, { file: registryFile() });
           sessionTabs.delete(id);
+          invalidateTabGroup(id);
           closed.push(id);
         }
+        groupIdByName.delete(groupName);
         if (closed.includes(currentTabId)) currentTabId = ownedTabs()[0] ?? null;
         return {
           text: JSON.stringify({ closed, group: groupName, ownedTabs: ownedTabs() }, null, 2),
@@ -1092,11 +1301,68 @@ async function callTool(name, args = {}, requestId) {
           requestId,
         );
         if (!result.ok) return { text: asText(result.value ?? result.text), isError: true };
-        for (const id of targets) setTabGroup(id, "", { file: registryFile() });
+        for (const id of targets) {
+          setTabGroup(id, "", { file: registryFile() });
+          invalidateTabGroup(id);
+        }
+        groupIdByName.delete(groupName);
         return { text: JSON.stringify({ ungrouped: targets, group: groupName }, null, 2), isError: false };
       }
 
+      // Fast path: if all targets are already verified in this groupId and no color update was requested.
+      if (!args.color) {
+        let sharedGroupId = null;
+        let allCached = true;
+        for (const id of targets) {
+          const entry = tabGroupCache.get(String(id));
+          if (!entry || entry.groupName !== groupName || !(entry.groupId > 0)) {
+            allCached = false;
+            break;
+          }
+          if (sharedGroupId === null) sharedGroupId = entry.groupId;
+          else if (sharedGroupId !== entry.groupId) {
+            allCached = false;
+            break;
+          }
+        }
+        if (allCached && sharedGroupId) {
+          currentGroup = groupName;
+          return {
+            text: JSON.stringify(
+              { grouped: true, group: groupName, tabs: targets, groupId: sharedGroupId },
+              null,
+              2,
+            ),
+            isError: false,
+          };
+        }
+      }
+
+      let existingGroupId;
+      const cachedGroup = !args.color ? groupIdByName.get(groupName) : null;
+      if (cachedGroup && cachedGroup.groupId > 0) {
+        const quick = await runRaw(
+          ["call", "Raw.groupTabs", JSON.stringify({ tabIds: targets.map((id) => Number(id)), groupId: cachedGroup.groupId })],
+          DEFAULT_TIMEOUT,
+          requestId,
+        );
+        if (quick.ok) {
+          const gid = quick.value?.groupId ?? cachedGroup.groupId;
+          for (const id of targets) {
+            recordTabGroup(id, groupName, gid, cachedGroup.windowId);
+            setTabGroup(id, groupName, { file: registryFile() });
+          }
+          currentGroup = groupName;
+          return {
+            text: JSON.stringify({ grouped: true, group: groupName, tabs: targets, groupId: gid }, null, 2),
+            isError: false,
+          };
+        }
+        groupIdByName.delete(groupName);
+      }
+
       const list = await runRaw(["tabs"], DEFAULT_TIMEOUT, requestId);
+      if (Array.isArray(list.value)) syncGroupCacheFromTabs(list.value);
       const firstTab = Array.isArray(list.value)
         ? list.value.find((tab) => String(tab.id) === String(targets[0]))
         : undefined;
@@ -1105,7 +1371,7 @@ async function callTool(name, args = {}, requestId) {
         DEFAULT_TIMEOUT,
         requestId,
       );
-      const existingGroupId =
+      existingGroupId =
         found.ok && Number(found.value?.groupId) > 0 ? Number(found.value.groupId) : undefined;
       const payload = existingGroupId
         ? { tabIds: targets.map((id) => Number(id)), groupId: existingGroupId }
@@ -1121,7 +1387,11 @@ async function callTool(name, args = {}, requestId) {
           isError: true,
         };
       }
-      for (const id of targets) setTabGroup(id, groupName, { file: registryFile() });
+      const finalGroupId = result.value?.groupId ?? existingGroupId ?? null;
+      for (const id of targets) {
+        if (finalGroupId) recordTabGroup(id, groupName, finalGroupId, firstTab?.windowId ?? null);
+        setTabGroup(id, groupName, { file: registryFile() });
+      }
       currentGroup = groupName;
       return {
         text: JSON.stringify(
@@ -1129,7 +1399,7 @@ async function callTool(name, args = {}, requestId) {
             grouped: true,
             group: groupName,
             tabs: targets,
-            groupId: result.value?.groupId ?? existingGroupId ?? null,
+            groupId: finalGroupId,
           },
           null,
           2,
@@ -1146,7 +1416,7 @@ async function callTool(name, args = {}, requestId) {
       }
       if (!args.code) return { text: "raw_run needs code", isError: true };
       try {
-        const { logs, value } = await runPageScript(String(args.code), tabId, args.timeoutMs);
+        const { logs, value } = await runPageScript(String(args.code), tabId, args.timeoutMs, requestId);
         const parts = [];
         if (logs.length) parts.push(logs.join("\n"));
         if (value !== undefined) parts.push(`returned: ${typeof value === "string" ? value : JSON.stringify(value)}`);
@@ -1232,7 +1502,95 @@ function replyError(id, code, message) {
   send({ jsonrpc: "2.0", id, error: { code, message } });
 }
 
-let queue = Promise.resolve();
+/**
+ * Keyed concurrent scheduler: operations on the same tab run strictly in FIFO
+ * order, while independent tabs execute concurrently. Global state transitions
+ * (browser switch, claim/rename, close) take an exclusive barrier so state
+ * remains deterministic.
+ */
+const keyQueues = new Map();
+let globalBarrier = Promise.resolve();
+let barrierDepth = 0;
+
+async function enqueueKey(key, fn) {
+  while (barrierDepth > 0) {
+    await globalBarrier;
+  }
+  const prev = keyQueues.get(key) ?? Promise.resolve();
+  const next = prev.then(fn, fn);
+  keyQueues.set(key, next);
+  try {
+    return await next;
+  } finally {
+    if (keyQueues.get(key) === next) keyQueues.delete(key);
+  }
+}
+
+async function enqueueExclusive(fn) {
+  const prevBarrier = globalBarrier;
+  let releaseBarrier;
+  const myBarrier = new Promise((resolve) => { releaseBarrier = resolve; });
+  globalBarrier = prevBarrier.then(() => myBarrier);
+  barrierDepth += 1;
+  await prevBarrier;
+  // Drain every currently active per-key queue before running the exclusive op.
+  if (keyQueues.size > 0) {
+    await Promise.allSettled([...keyQueues.values()]);
+  }
+  try {
+    return await fn();
+  } finally {
+    barrierDepth -= 1;
+    releaseBarrier();
+  }
+}
+
+const PER_TAB_TOOLS = new Set([
+  "raw_text",
+  "raw_html",
+  "raw_eval",
+  "raw_snapshot",
+  "raw_click",
+  "raw_fill",
+  "raw_press",
+  "raw_scroll",
+  "raw_select",
+  "raw_wait",
+  "raw_run",
+  "raw_screenshot",
+  "raw_cookies",
+  "raw_frames",
+]);
+
+function scheduleTool(name, args, run) {
+  if (name === "raw_use" || name === "raw_claim" || name === "raw_close" || (name === "raw_group" && args?.close === true)) {
+    return enqueueExclusive(run);
+  }
+  if (name === "raw_visit") {
+    return globalBarrier.then(run);
+  }
+  if (name === "raw_call") {
+    return enqueueKey("__call__", run);
+  }
+  if (name === "raw_goto") {
+    const explicit = args?.tabId !== undefined && args?.tabId !== null && args?.tabId !== "" ? String(args.tabId) : "";
+    if (explicit) return enqueueKey(`tab:${explicit}`, run);
+    return (async () => {
+      await globalBarrier;
+      if (currentTabId) return await enqueueKey(`tab:${currentTabId}`, run);
+      return await enqueueExclusive(run);
+    })();
+  }
+  if (PER_TAB_TOOLS.has(name)) {
+    const explicit = args?.tabId !== undefined && args?.tabId !== null && args?.tabId !== "" ? String(args.tabId) : "";
+    if (explicit) return enqueueKey(`tab:${explicit}`, run);
+    return (async () => {
+      await globalBarrier;
+      return await enqueueKey(`tab:${currentTabId || "__default__"}`, run);
+    })();
+  }
+  return enqueueKey("__lifecycle__", run);
+}
 
 const SERVER_INSTRUCTIONS = [
   "Tab hygiene guidelines for shared browser sessions:",
@@ -1264,9 +1622,11 @@ async function handle(message) {
   if (method === "notifications/initialized" || method === "notifications/cancelled") {
     if (method === "notifications/cancelled") {
       const target = params?.requestId;
-      const child = inFlight.get(target);
-      if (child) {
-        try { child.kill(); } catch { /* already gone */ }
+      const set = inFlight.get(target);
+      if (set) {
+        for (const cancel of [...set]) {
+          try { cancel(); } catch { /* already gone */ }
+        }
         inFlight.delete(target);
       }
     }
@@ -1300,10 +1660,7 @@ async function handle(message) {
       }
     };
 
-    // Serialize browser tools: one browser, one queue. This also keeps the
-    // remembered current tab deterministic.
-    queue = queue.then(run);
-    await queue;
+    await scheduleTool(name, args, run);
     return;
   }
   if (id !== undefined && id !== null) replyError(id, -32601, `method not found: ${method}`);
@@ -1312,6 +1669,14 @@ async function handle(message) {
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 let pending = 0;
 let closing = false;
+function exitGracefully() {
+  if (!bridgeClient) {
+    process.exit(0);
+    return;
+  }
+  bridgeClient.close().catch(() => {}).finally(() => process.exit(0));
+}
+
 rl.on("line", (line) => {
   const trimmed = line.trim();
   if (!trimmed) return;
@@ -1332,10 +1697,10 @@ rl.on("line", (line) => {
     })
     .finally(() => {
       pending -= 1;
-      if (closing && pending === 0) process.exit(0);
+      if (closing && pending === 0) exitGracefully();
     });
 });
 rl.on("close", () => {
   closing = true;
-  if (pending === 0) process.exit(0);
+  if (pending === 0) exitGracefully();
 });

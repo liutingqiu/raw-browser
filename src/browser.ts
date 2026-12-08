@@ -216,7 +216,13 @@ class Cdp {
           reject(e);
         },
       });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }));
+      } catch (error) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
     });
   }
 
@@ -593,6 +599,10 @@ async function ensureBrowserCdp(): Promise<Cdp> {
   const cdp = await Cdp.connect(info.webSocketDebuggerUrl);
   connections.add(cdp);
   browserCdp = cdp;
+  cdp.onClosed(() => {
+    connections.delete(cdp);
+    if (browserCdp === cdp) browserCdp = null;
+  });
 
   cdp.on("Browser.downloadWillBegin", (p) => {
     downloads.set(p.guid, {
@@ -736,6 +746,7 @@ export async function getSpace(name: string): Promise<Space> {
  * page-side helpers (installed once per page)
  * ------------------------------------------------------------------ */
 
+const PAGE_HELPERS_VERSION = "0.9.1";
 const INSTALL = fs.readFileSync(new URL("./page-helpers.js", import.meta.url), "utf8");
 
 /* ------------------------------------------------------------------ *
@@ -1075,7 +1086,9 @@ class PageHandle {
   private async ensureHelpers() {
     if (this.installed) {
       // cheap guard: the context may have been replaced by a same-document nav
-      const alive = await this.evaluate("typeof window.__mai !== 'undefined'");
+      const alive = await this.evaluate(
+        `typeof window.__mai !== 'undefined' && (globalThis.__rawHelpersVer === undefined || globalThis.__rawHelpersVer === ${JSON.stringify(PAGE_HELPERS_VERSION)})`,
+      );
       if (alive) return;
       this.installed = false;
     }
@@ -1083,9 +1096,27 @@ class PageHandle {
     this.installed = true;
   }
 
+  private async evaluateWithHelpers(expression: string, timeoutMs = 30_000): Promise<any> {
+    if (!this.installed) {
+      await this.ensureHelpers();
+      return await this.evaluate(expression, timeoutMs);
+    }
+    const verLiteral = JSON.stringify(PAGE_HELPERS_VERSION);
+    const fused = `(() => { if (typeof window.__mai === 'undefined' || (globalThis.__rawHelpersVer !== undefined && globalThis.__rawHelpersVer !== ${verLiteral})) return { __rawNeedHelpers: true }; return { __rawOk: true, value: (${expression}) }; })()`;
+    const out = await this.evaluate(fused, timeoutMs);
+    if (out && typeof out === "object" && out.__rawOk === true) {
+      return out.value;
+    }
+    if (out && typeof out === "object" && out.__rawNeedHelpers === true) {
+      this.installed = false;
+      await this.ensureHelpers();
+      return await this.evaluate(expression, timeoutMs);
+    }
+    return out;
+  }
+
   private async elementBox(selector: number | string) {
-    await this.ensureHelpers();
-    const box = await this.evaluate(
+    const box = await this.evaluateWithHelpers(
       `(() => { const el = window.__mai.find(${JSON.stringify(selector)}); return el ? window.__mai.rect(el) : null; })()`,
     );
     if (!box) throw new Error(`element not found: ${String(selector)}`);
@@ -1102,10 +1133,12 @@ class PageHandle {
     if (url !== "about:blank") {
       // /json/new returns before the navigation starts; wait for it to leave about:blank
       const deadline = Date.now() + 10_000;
+      let delay = 25;
       while (Date.now() < deadline) {
         const href = await page.url().catch(() => "");
         if (href && href !== "about:blank") break;
-        await new Promise((r) => setTimeout(r, 150));
+        await new Promise((r) => setTimeout(r, Math.min(delay, Math.max(1, deadline - Date.now()))));
+        delay = Math.min(150, delay * 2);
       }
     }
     return page;
@@ -1300,26 +1333,25 @@ class PageHandle {
   /* ---------------------------- reading ---------------------------- */
 
   async snapshot(opts: { scope?: "full" | "viewport"; root?: string; max?: number } = {}): Promise<string> {
-    await this.ensureHelpers();
-    return this.evaluate(`window.__mai.snapshot(${JSON.stringify(opts ?? {})})`);
+    return this.evaluateWithHelpers(`window.__mai.snapshot(${JSON.stringify(opts ?? {})})`);
   }
 
   text(selector?: string): Promise<string> {
-    return this.ensureHelpers().then(() =>
-      this.evaluate(
-        selector
-          ? `(() => { const el = window.__mai.find(${JSON.stringify(selector)}); return el ? (el.innerText || el.textContent || '') : ''; })()`
-          : "document.body ? document.body.innerText : ''",
-      ),
+    if (!selector) {
+      return this.evaluate("document.body ? document.body.innerText : ''");
+    }
+    return this.evaluateWithHelpers(
+      `(() => { const el = window.__mai.find(${JSON.stringify(selector)}); return el ? (el.innerText || el.textContent || '') : ''; })()`,
     );
   }
 
   html(selector?: string): Promise<string> {
-    return this.ensureHelpers().then(() => this.evaluate(
-      selector
-        ? `(() => { const el = window.__mai.find(${JSON.stringify(selector)}); return el ? el.outerHTML : ''; })()`
-        : "document.documentElement.outerHTML",
-    ));
+    if (!selector) {
+      return this.evaluate("document.documentElement.outerHTML");
+    }
+    return this.evaluateWithHelpers(
+      `(() => { const el = window.__mai.find(${JSON.stringify(selector)}); return el ? el.outerHTML : ''; })()`,
+    );
   }
 
   eval(js: string): Promise<any> {
@@ -1337,22 +1369,19 @@ class PageHandle {
 
   /** element description for one locator, or null */
   async find(selector: string | number) {
-    await this.ensureHelpers();
-    return this.evaluate(
+    return this.evaluateWithHelpers(
       `(() => { const el = window.__mai.find(${JSON.stringify(selector)}); return el ? window.__mai.describe(el) : null; })()`,
     );
   }
 
   /** element descriptions for every match of a locator */
   async findAll(selector: string | number) {
-    await this.ensureHelpers();
-    return this.evaluate(`window.__mai.findAll(${JSON.stringify(selector)}).slice(0, 50).map(window.__mai.describe)`);
+    return this.evaluateWithHelpers(`window.__mai.findAll(${JSON.stringify(selector)}).slice(0, 50).map(window.__mai.describe)`);
   }
 
   /** how many elements a locator matches (any locator syntax) */
   async count(selector: string | number): Promise<number> {
-    await this.ensureHelpers();
-    return (await this.evaluate(`window.__mai.findAll(${JSON.stringify(selector)}).length`)) as number;
+    return (await this.evaluateWithHelpers(`window.__mai.findAll(${JSON.stringify(selector)}).length`)) as number;
   }
 
   /* ---------------------------- input ---------------------------- */
@@ -1517,9 +1546,8 @@ class PageHandle {
     value: string,
     opts: { append?: boolean; notifyChange?: boolean } = {},
   ) {
-    await this.ensureHelpers();
     const options = { append: opts.append === true, notifyChange: opts.notifyChange !== false };
-    const res = (await this.evaluate(
+    const res = (await this.evaluateWithHelpers(
       `window.__mai.setValue(${JSON.stringify(selector)}, ${JSON.stringify(value)}, ${JSON.stringify(options)})`,
     )) as { ok: boolean; strategy: string; detail?: string; length?: number } | null;
     if (!res || !res.ok) {
@@ -1580,9 +1608,8 @@ class PageHandle {
     selector: number | string,
     value: string | { value?: string; label?: string; index?: number },
   ) {
-    await this.ensureHelpers();
     const wanted = typeof value === "object" && value !== null ? value : { value: String(value) };
-    const res = await this.evaluate(`(() => {
+    const res = await this.evaluateWithHelpers(`(() => {
       const el = window.__mai.find(${JSON.stringify(selector)});
       if (!el || el.tagName !== 'SELECT') return { error: 'element not found or not a select' };
       const wanted = ${JSON.stringify(wanted)};
@@ -1638,9 +1665,9 @@ class PageHandle {
   async waitForSelector(selector: string, opts: { timeout?: number; state?: "attached" | "visible" | "hidden" | "detached" } = {}) {
     const state = opts.state ?? "visible";
     const deadline = Date.now() + (opts.timeout ?? 15_000);
-    await this.ensureHelpers();
+    let delay = 25;
     while (Date.now() < deadline) {
-      const ok = await this.evaluate(`(() => {
+      const ok = await this.evaluateWithHelpers(`(() => {
         const el = window.__mai.find(${JSON.stringify(selector)});
         const state = ${JSON.stringify(state)};
         if (state === 'attached') return !!el;
@@ -1649,7 +1676,8 @@ class PageHandle {
         return !!el && window.__mai.visible(el);
       })()`);
       if (ok) return `selector ${selector} is ${state}`;
-      await new Promise((r) => setTimeout(r, 200));
+      await new Promise((r) => setTimeout(r, Math.min(delay, Math.max(1, deadline - Date.now()))));
+      delay = Math.min(150, delay * 2);
     }
     throw new Error(`timed out waiting for ${selector} to be ${state}`);
   }
@@ -1762,6 +1790,7 @@ class PageHandle {
 
   async waitForFunction(fnOrExpr: string, opts: { timeout?: number; polling?: number } = {}) {
     const deadline = Date.now() + (opts.timeout ?? 15_000);
+    let delay = opts.polling ?? 25;
     while (Date.now() < deadline) {
       const value = await this.evaluate(`(async () => {
         let value = (${fnOrExpr});
@@ -1769,7 +1798,8 @@ class PageHandle {
         return await value;
       })()`);
       if (value) return "condition met";
-      await new Promise((r) => setTimeout(r, opts.polling ?? 200));
+      await new Promise((r) => setTimeout(r, Math.min(delay, Math.max(1, deadline - Date.now()))));
+      if (opts.polling === undefined) delay = Math.min(150, delay * 2);
     }
     throw new Error("timed out waiting for function");
   }
@@ -1782,10 +1812,26 @@ class PageHandle {
     } catch {
       matcher = null;
     }
-    while (Date.now() < deadline) {
-      const href = await this.url();
-      if (href.includes(pattern) || (matcher && matcher.test(href))) return href;
-      await new Promise((r) => setTimeout(r, 200));
+    const matches = (href: string) => href.includes(pattern) || (matcher !== null && matcher.test(href));
+    let wake: (() => void) | null = null;
+    const onNav = () => { wake?.(); };
+    const offFrame = this.cdp.on("Page.frameNavigated", onNav);
+    const offWithin = this.cdp.on("Page.navigatedWithinDocument", onNav);
+    let delay = 25;
+    try {
+      while (Date.now() < deadline) {
+        const href = await this.url();
+        if (matches(href)) return href;
+        const waitMs = Math.min(delay, Math.max(1, deadline - Date.now()));
+        await new Promise<void>((resolve) => {
+          const t = setTimeout(() => { wake = null; resolve(); }, waitMs);
+          wake = () => { clearTimeout(t); wake = null; resolve(); };
+        });
+        delay = Math.min(150, delay * 2);
+      }
+    } finally {
+      offFrame();
+      offWithin();
     }
     throw new Error(`timed out waiting for URL matching ${pattern}`);
   }
@@ -1800,18 +1846,34 @@ class PageHandle {
       // mean a real page rarely reaches zero in-flight requests.
       const idle = opts.idleMs ?? 600;
       while (Date.now() < deadline) {
-        if (Date.now() - this.lastNetworkAt >= idle) return "networkidle";
-        await new Promise((r) => setTimeout(r, 100));
+        const elapsed = Date.now() - this.lastNetworkAt;
+        if (elapsed >= idle) return "networkidle";
+        await new Promise((r) => setTimeout(r, Math.min(50, Math.max(10, idle - elapsed))));
       }
       return `networkidle not reached within ${timeout}ms (${this.netInFlight} request(s) still in flight) — continuing`;
     }
     const ready = await this.evaluate("document.readyState");
     if (state === "domcontentloaded" && (ready === "interactive" || ready === "complete")) return ready;
     if (state === "load" && ready === "complete") return ready;
-    while (Date.now() < deadline) {
-      const r = await this.evaluate("document.readyState");
-      if (r === "complete" || (state === "domcontentloaded" && r === "interactive")) return r;
-      await new Promise((r2) => setTimeout(r2, 150));
+    let wake: (() => void) | null = null;
+    const onReady = () => { wake?.(); };
+    const offLoad = this.cdp.on("Page.loadEventFired", onReady);
+    const offDom = this.cdp.on("Page.domContentEventFired", onReady);
+    let delay = 25;
+    try {
+      while (Date.now() < deadline) {
+        const r = await this.evaluate("document.readyState");
+        if (r === "complete" || (state === "domcontentloaded" && r === "interactive")) return r;
+        const waitMs = Math.min(delay, Math.max(1, deadline - Date.now()));
+        await new Promise<void>((resolve) => {
+          const t = setTimeout(() => { wake = null; resolve(); }, waitMs);
+          wake = () => { clearTimeout(t); wake = null; resolve(); };
+        });
+        delay = Math.min(120, delay * 2);
+      }
+    } finally {
+      offLoad();
+      offDom();
     }
     throw new Error(`timed out waiting for ${state}`);
   }
