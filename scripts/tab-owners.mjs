@@ -43,7 +43,9 @@ function statKey(file) {
 }
 
 function sameStat(a, b) {
-  return a && b && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+  // On filesystems with ino === 0n (e.g. FAT32/SMB), bypass cache to avoid
+  // false hits on same-size in-place overwrites within one coarse mtime tick.
+  return a && b && a.ino !== 0n && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 }
 
 export function defaultRegistryPath() {
@@ -98,12 +100,15 @@ function readRegistryCached(file = defaultRegistryPath()) {
     registryCache.delete(resolved);
     return emptyState();
   }
-  const cached = registryCache.get(resolved);
-  if (cached && sameStat(cached.stat, st)) return cached.state;
+  if (st.ino !== 0n) {
+    const cached = registryCache.get(resolved);
+    if (cached && sameStat(cached.stat, st)) return cached.state;
+  }
   try {
     const text = fs.readFileSync(resolved, "utf8").replace(/^\ufeff/, "");
     const state = normalizeState(JSON.parse(text));
-    registryCache.set(resolved, { stat: st, state });
+    if (st.ino !== 0n) registryCache.set(resolved, { stat: st, state });
+    else registryCache.delete(resolved);
     return state;
   } catch {
     registryCache.delete(resolved);
@@ -112,7 +117,7 @@ function readRegistryCached(file = defaultRegistryPath()) {
 }
 
 export function readRegistry(file = defaultRegistryPath()) {
-  return readRegistryCached(file);
+  return cloneState(readRegistryCached(file));
 }
 
 function writeRegistry(state, file) {
@@ -122,7 +127,7 @@ function writeRegistry(state, file) {
   fs.writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
   fs.renameSync(tmp, resolved);
   const st = statKey(resolved);
-  if (st) registryCache.set(resolved, { stat: st, state: cloneState(state) });
+  if (st && st.ino !== 0n) registryCache.set(resolved, { stat: st, state: cloneState(state) });
   else registryCache.delete(resolved);
 }
 
@@ -290,7 +295,7 @@ export function pruneRegistry(validTabIds, { file = defaultRegistryPath() } = {}
       break;
     }
   }
-  if (!hasStale) return snapshot;
+  if (!hasStale) return cloneState(snapshot);
 
   return withLock(file, () => {
     const state = cloneState(readRegistryCached(file));
@@ -311,8 +316,8 @@ export function setTabGroup(tabId, group, { file = defaultRegistryPath() } = {})
   const id = String(tabId);
   const name = String(group ?? "").trim();
   const current = readRegistryCached(file);
-  if (!current.tabs[id]) return current;
-  if (name ? current.groups[id] === name : !(id in current.groups)) return current;
+  if (!current.tabs[id]) return cloneState(current);
+  if (name ? current.groups[id] === name : !(id in current.groups)) return cloneState(current);
   return withLock(file, () => {
     const state = cloneState(readRegistryCached(file));
     if (!state.tabs[id]) return state;

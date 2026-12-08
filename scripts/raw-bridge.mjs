@@ -32,17 +32,20 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const PAGE_HELPERS_VERSION = "0.9.1";
+const DEFAULT_TIMEOUT_MS = Number(process.env.RAW_BRIDGE_TIMEOUT_MS ?? 45_000);
+const DEFAULT_IDLE_TIMEOUT_MS = Number(process.env.RAW_BRIDGE_IDLE_MS ?? 120_000);
+const DEFAULT_CONNECT_TIMEOUT_MS = Number(process.env.RAW_BRIDGE_CONNECT_TIMEOUT_MS ?? 15_000);
 
 const isChromeTarget = process.argv.includes("--chrome") ||
   stringEq(process.env.RAW_BRIDGE_BROWSER, "chrome");
 function stringEq(a, b) { return typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase(); }
 
-const DEFAULT_TIMEOUT_MS = Number(process.env.RAW_BRIDGE_TIMEOUT_MS ?? 45_000);
-const DEFAULT_IDLE_TIMEOUT_MS = Number(process.env.RAW_BRIDGE_IDLE_MS ?? 120_000);
-
 /* ------------------------------------------------------------------ *
  * stat-driven JSON & PID caches for config / session resolution
+ *
+ * Tradeoff note: internal writers use temp-file + atomic rename (new inode).
+ * On filesystems where ino === 0n (FAT32/SMB) we bypass the cache to avoid
+ * false hits on same-length in-place overwrites within one coarse mtime tick.
  * ------------------------------------------------------------------ */
 
 const jsonFileCache = new Map();
@@ -59,7 +62,7 @@ function statFileKey(file) {
 }
 
 function sameStatKey(a, b) {
-  return a && b && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+  return a && b && a.ino !== 0n && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 }
 
 function readJsonCached(file) {
@@ -69,11 +72,14 @@ function readJsonCached(file) {
     jsonFileCache.delete(resolved);
     return { ok: false, data: null };
   }
-  const cached = jsonFileCache.get(resolved);
-  if (cached && sameStatKey(cached.stat, st)) return { ok: true, data: cached.data };
+  if (st.ino !== 0n) {
+    const cached = jsonFileCache.get(resolved);
+    if (cached && sameStatKey(cached.stat, st)) return { ok: true, data: cached.data };
+  }
   try {
     const data = JSON.parse(fs.readFileSync(resolved, "utf8").replace(/^\ufeff/, ""));
-    jsonFileCache.set(resolved, { stat: st, data });
+    if (st.ino !== 0n) jsonFileCache.set(resolved, { stat: st, data });
+    else jsonFileCache.delete(resolved);
     return { ok: true, data };
   } catch {
     jsonFileCache.delete(resolved);
@@ -222,6 +228,12 @@ function getHelpersSource() {
   }
   return cachedHelpersSource;
 }
+function extractHelpersVersion(source) {
+  const match = /\bHELPERS_VER\s*=\s*(['"])([^'"]+)\1/.exec(source);
+  if (!match) throw new Error("page-helpers.js is missing HELPERS_VER sentinel");
+  return match[2];
+}
+export const PAGE_HELPERS_VERSION = extractHelpersVersion(getHelpersSource());
 
 /* Minimal key table: enough for form submission and navigation, not a full IME. */
 const KEY_NAMES = {
@@ -309,9 +321,10 @@ function closeWebSocket(socket) {
   });
 }
 
-function makeClosedError(message = "bridge websocket closed") {
+function makeClosedError(message = "bridge websocket closed", { beforeSend = false } = {}) {
   const err = new Error(message);
   err.code = "WS_CLOSED";
+  err.beforeSend = beforeSend;
   return err;
 }
 
@@ -323,12 +336,16 @@ export function createBridgeClient({
   browser: initialBrowser = isChromeTarget ? "chrome" : "edge",
   env = process.env,
   timeoutMs: defaultTimeoutMs = DEFAULT_TIMEOUT_MS,
+  connectTimeoutMs: configuredConnectTimeoutMs,
   background: defaultBackground = process.env.RAW_TAB_BACKGROUND === "1",
   idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
   pooling = true,
 } = {}) {
   let currentBrowser = stringEq(initialBrowser, "chrome") ? "chrome" : "edge";
-  const agent = new nodeHttp.Agent({ keepAlive: true, maxSockets: 32, keepAliveMsecs: 30_000 });
+  const connectTimeoutMs = Number.isFinite(configuredConnectTimeoutMs) && configuredConnectTimeoutMs > 0
+    ? configuredConnectTimeoutMs
+    : Math.min(defaultTimeoutMs, DEFAULT_CONNECT_TIMEOUT_MS);
+  const agent = new nodeHttp.Agent({ keepAlive: Boolean(pooling), maxSockets: 32, keepAliveMsecs: 30_000 });
   const wsPool = new Map();
 
   let reaper = null;
@@ -486,8 +503,23 @@ export function createBridgeClient({
     // Avoid unhandled rejection if a pooled socket errors while idle.
     ready.catch(() => {});
 
+    let connectTimer = setTimeout(() => {
+      if (!opened && !closed) {
+        const timeoutErr = new Error(
+          `the ${bridgeName} bridge on 127.0.0.1:${cfg.port} timed out opening the debugger socket after ${connectTimeoutMs}ms`,
+        );
+        handleCloseOrError(true, timeoutErr);
+        try { socket.close(); } catch { /* ignore */ }
+      }
+    }, connectTimeoutMs);
+
     socket.addEventListener("open", () => {
+      if (connectTimer) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
       opened = true;
+      channel.opened = true;
       resolveReady();
     });
 
@@ -522,18 +554,22 @@ export function createBridgeClient({
       else entry.resolve(message.result);
     });
 
-    const handleCloseOrError = (isError) => {
+    const handleCloseOrError = (isError, customErr = null) => {
       if (closed) return;
       closed = true;
       channel.closed = true;
       channel.helpersInstalled = false;
+      if (connectTimer) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
       evictSelf();
-      const err = !opened && isError
+      const err = customErr ?? (!opened && isError
         ? new Error(
             `the ${bridgeName} bridge on 127.0.0.1:${cfg.port} refused the debugger socket; ` +
               `reload the extension or reinstall the host: ${installHint}`,
           )
-        : makeClosedError();
+        : makeClosedError());
       if (!opened) rejectReady(err);
       failAllPending(err);
     };
@@ -541,22 +577,49 @@ export function createBridgeClient({
     socket.addEventListener("close", () => handleCloseOrError(false));
     socket.addEventListener("error", () => handleCloseOrError(true));
 
+    const waitReady = (waitTimeoutMs, signal) => {
+      if (opened) return Promise.resolve();
+      if (signal?.aborted) return Promise.reject(new Error("raw command cancelled"));
+      if (closed) return Promise.reject(makeClosedError("bridge websocket closed", { beforeSend: true }));
+      return new Promise((resolve, reject) => {
+        let settled = false;
+        const finish = (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+          if (err) reject(err);
+          else resolve();
+        };
+        const timer = setTimeout(() => {
+          finish(new Error(`debugger socket connect timed out after ${waitTimeoutMs}ms`));
+        }, waitTimeoutMs);
+        const onAbort = () => finish(new Error("raw command cancelled"));
+        if (signal) signal.addEventListener("abort", onAbort, { once: true });
+        ready.then(() => finish(null), (err) => finish(err));
+      });
+    };
+
     const send = async (method, params = {}, sendTimeoutMs = defaultTimeoutMs, signal = null) => {
       if (signal?.aborted) throw new Error("raw command cancelled");
-      if (closed) throw makeClosedError();
-      await ready;
+      if (closed) throw makeClosedError("bridge websocket closed", { beforeSend: true });
+      const effectiveTimeout = Number.isFinite(sendTimeoutMs) && sendTimeoutMs > 0 ? sendTimeoutMs : defaultTimeoutMs;
+      const deadline = Date.now() + effectiveTimeout;
+      await waitReady(effectiveTimeout, signal);
       if (signal?.aborted) throw new Error("raw command cancelled");
-      if (closed || socket.readyState !== WebSocket.OPEN) throw makeClosedError();
+      if (closed || socket.readyState !== WebSocket.OPEN) {
+        throw makeClosedError("bridge websocket closed", { beforeSend: true });
+      }
       channel.lastUsedAt = Date.now();
       const id = ++counter;
-      const effectiveTimeout = Number.isFinite(sendTimeoutMs) && sendTimeoutMs > 0 ? sendTimeoutMs : defaultTimeoutMs;
+      const remaining = Math.max(1, deadline - Date.now());
       return await new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
           if (pending.delete(id)) {
             if (cleanupAbort) cleanupAbort();
             reject(new Error(`${method} timed out after ${effectiveTimeout}ms`));
           }
-        }, effectiveTimeout);
+        }, remaining);
 
         let cleanupAbort = null;
         if (signal) {
@@ -577,7 +640,7 @@ export function createBridgeClient({
           if (pending.delete(id)) {
             clearTimeout(timer);
             if (cleanupAbort) cleanupAbort();
-            reject(makeClosedError(error instanceof Error ? error.message : String(error)));
+            reject(makeClosedError(error instanceof Error ? error.message : String(error), { beforeSend: true }));
           }
         }
       });
@@ -595,6 +658,7 @@ export function createBridgeClient({
       ready,
       send,
       on,
+      opened: false,
       closed: false,
       helpersInstalled: false,
       inFlight: 0,
@@ -602,6 +666,10 @@ export function createBridgeClient({
       close: () => {
         closed = true;
         channel.closed = true;
+        if (connectTimer) {
+          clearTimeout(connectTimer);
+          connectTimer = null;
+        }
         evictSelf();
         failAllPending(makeClosedError());
         return closeWebSocket(socket);
@@ -609,6 +677,13 @@ export function createBridgeClient({
     };
 
     return channel;
+  }
+
+  function evictChannel(key, channel) {
+    if (key && wsPool.get(key) === channel) {
+      wsPool.delete(key);
+    }
+    void channel.close();
   }
 
   function acquireChannel(kind, tabId, ctx = {}, fresh = false) {
@@ -678,23 +753,33 @@ export function createBridgeClient({
 
   /** Wait for a load, or for a same-document navigation, instead of sleeping. */
   function waitForLoad(channel, timeoutMs = 15_000, signal = null) {
-    return new Promise((resolve) => {
-      let done = false;
-      const offLoad = channel.on("Page.loadEventFired", finish);
-      const offWithin = channel.on("Page.navigatedWithinDocument", finish);
-      const timer = setTimeout(finish, timeoutMs);
-      const onAbort = () => finish();
-      if (signal) signal.addEventListener("abort", onAbort, { once: true });
-      function finish() {
-        if (done) return;
+    let done = false;
+    let resolveFn;
+    let timer = null;
+    let offLoad = () => {};
+    let offWithin = () => {};
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      offLoad();
+      offWithin();
+      if (signal) signal.removeEventListener("abort", finish);
+      resolveFn?.();
+    };
+    const promise = new Promise((resolve) => {
+      resolveFn = resolve;
+      if (signal?.aborted) {
         done = true;
-        clearTimeout(timer);
-        offLoad();
-        offWithin();
-        if (signal) signal.removeEventListener("abort", onAbort);
         resolve();
+        return;
       }
+      offLoad = channel.on("Page.loadEventFired", finish);
+      offWithin = channel.on("Page.navigatedWithinDocument", finish);
+      timer = setTimeout(finish, timeoutMs);
+      if (signal) signal.addEventListener("abort", finish, { once: true });
     });
+    return { promise, cancel: finish };
   }
 
   /**
@@ -705,7 +790,7 @@ export function createBridgeClient({
     const present = await channel.send(
       "Runtime.evaluate",
       {
-        expression: `typeof window.__mai !== 'undefined' && (globalThis.__rawHelpersVer === undefined || globalThis.__rawHelpersVer === ${JSON.stringify(PAGE_HELPERS_VERSION)})`,
+        expression: `typeof window.__mai !== 'undefined' && globalThis.__rawHelpersVer === ${JSON.stringify(PAGE_HELPERS_VERSION)}`,
         returnByValue: true,
       },
       ctx.timeoutMs,
@@ -736,7 +821,7 @@ export function createBridgeClient({
       return await evaluateChannel(channel, bodyExpr, ctx);
     }
     const verLiteral = JSON.stringify(PAGE_HELPERS_VERSION);
-    const fused = `(() => { if (typeof window.__mai === 'undefined' || (globalThis.__rawHelpersVer !== undefined && globalThis.__rawHelpersVer !== ${verLiteral})) return { __rawNeedHelpers: true }; return { __rawOk: true, value: (${bodyExpr}) }; })()`;
+    const fused = `(() => { if (typeof window.__mai === 'undefined' || globalThis.__rawHelpersVer !== ${verLiteral}) return { __rawNeedHelpers: true }; return { __rawOk: true, value: (${bodyExpr}) }; })()`;
     const r = await channel.send(
       "Runtime.evaluate",
       {
@@ -772,16 +857,17 @@ export function createBridgeClient({
     return String(active.id);
   }
 
-  async function withPage(tabId, fn, ctx = {}) {
+  async function withPage(tabId, fn, ctx = {}, { idempotent = false } = {}) {
     const resolvedId = await resolveTab(tabId, ctx);
     const attempt = async (fresh) => {
-      const { channel, reused } = acquireChannel("page", resolvedId, ctx, fresh);
+      const { channel, reused, key } = acquireChannel("page", resolvedId, ctx, fresh);
       channel.inFlight += 1;
       try {
         return await fn(channel, resolvedId);
       } catch (error) {
-        if (reused && !fresh && error?.code === "WS_CLOSED") {
-          evictTab(resolvedId, ctx);
+        const canRetry = reused && !fresh && error?.code === "WS_CLOSED" && (error.beforeSend === true || idempotent);
+        if (canRetry) {
+          evictChannel(key, channel);
           return await attempt(true);
         }
         throw error;
@@ -794,16 +880,33 @@ export function createBridgeClient({
     return await attempt(false);
   }
 
+  const READONLY_BROWSER_METHODS = new Set([
+    "Target.getTargets",
+    "Target.getTargetInfo",
+    "Browser.getVersion",
+    "Browser.getWindowForTarget",
+    "Browser.getWindowBounds",
+    "Raw.cookiesAll",
+    "Raw.cookiesGet",
+    "Raw.proxyGet",
+    "Raw.historySearch",
+    "Raw.bookmarksList",
+    "Raw.managementList",
+    "Raw.frames",
+    "Raw.findGroup",
+  ]);
+
   async function callBrowser(method, params = {}, ctx = {}) {
+    const idempotent = READONLY_BROWSER_METHODS.has(method);
     const attempt = async (fresh) => {
       const { channel, reused, key } = acquireChannel("browser", null, ctx, fresh);
       channel.inFlight += 1;
       try {
         return await channel.send(method, params, ctx.timeoutMs, ctx.signal);
       } catch (error) {
-        if (reused && !fresh && error?.code === "WS_CLOSED") {
-          wsPool.delete(key);
-          void channel.close();
+        const canRetry = reused && !fresh && error?.code === "WS_CLOSED" && (error.beforeSend === true || idempotent);
+        if (canRetry) {
+          evictChannel(key, channel);
           return await attempt(true);
         }
         throw error;
@@ -816,12 +919,12 @@ export function createBridgeClient({
     return await attempt(false);
   }
 
-  async function callPage(tabId, method, params = {}, ctx = {}) {
-    return await withPage(tabId, (channel) => channel.send(method, params, ctx.timeoutMs, ctx.signal), ctx);
+  async function callPage(tabId, method, params = {}, ctx = {}, opts = {}) {
+    return await withPage(tabId, (channel) => channel.send(method, params, ctx.timeoutMs, ctx.signal), ctx, opts);
   }
 
-  async function evaluate(tabId, expression, ctx = {}) {
-    return await withPage(tabId, (channel) => evaluateChannel(channel, expression, ctx), ctx);
+  async function evaluate(tabId, expression, ctx = {}, opts = {}) {
+    return await withPage(tabId, (channel) => evaluateChannel(channel, expression, ctx), ctx, opts);
   }
 
   const commands = {
@@ -866,9 +969,13 @@ export function createBridgeClient({
           channel.helpersInstalled = false;
           await channel.send("Page.enable", {}, ctx.timeoutMs, ctx.signal);
           const loaded = waitForLoad(channel, 30_000, ctx.signal);
-          const result = await channel.send("Page.navigate", { url }, 30_000, ctx.signal);
-          if (result?.errorText) throw new Error(`navigation failed: ${result.errorText}`);
-          await loaded;
+          try {
+            const result = await channel.send("Page.navigate", { url }, 30_000, ctx.signal);
+            if (result?.errorText) throw new Error(`navigation failed: ${result.errorText}`);
+            await loaded.promise;
+          } finally {
+            loaded.cancel();
+          }
           try {
             info = await evaluateChannel(channel, "({ url: location.href, title: document.title })", ctx);
           } catch {
@@ -895,9 +1002,13 @@ export function createBridgeClient({
         channel.helpersInstalled = false;
         await channel.send("Page.enable", {}, ctx.timeoutMs, ctx.signal);
         const loaded = waitForLoad(channel, 30_000, ctx.signal);
-        const result = await channel.send("Page.navigate", { url }, 30_000, ctx.signal);
-        if (result?.errorText) throw new Error(`navigation failed: ${result.errorText}`);
-        await loaded;
+        try {
+          const result = await channel.send("Page.navigate", { url }, 30_000, ctx.signal);
+          if (result?.errorText) throw new Error(`navigation failed: ${result.errorText}`);
+          await loaded.promise;
+        } finally {
+          loaded.cancel();
+        }
         const href = await evaluateChannel(channel, "location.href", ctx);
         return { tabId: id, url: href };
       }, ctx);
@@ -908,11 +1019,11 @@ export function createBridgeClient({
     },
 
     async title(ctx, tabId) {
-      return await evaluate(await resolveTab(tabId, ctx), "document.title", ctx);
+      return await evaluate(await resolveTab(tabId, ctx), "document.title", ctx, { idempotent: true });
     },
 
     async url(ctx, tabId) {
-      return await evaluate(await resolveTab(tabId, ctx), "location.href", ctx);
+      return await evaluate(await resolveTab(tabId, ctx), "location.href", ctx, { idempotent: true });
     },
 
     async text(ctx, tabId, selector) {
@@ -923,7 +1034,7 @@ export function createBridgeClient({
         }
         const expression = `(() => { const el = window.__mai.find(${JSON.stringify(selector)}); return el ? (el.innerText || el.textContent || '') : null; })()`;
         return await evalWithHelpers(channel, expression, ctx);
-      }, ctx);
+      }, ctx, { idempotent: true });
     },
 
     async html(ctx, tabId, selector) {
@@ -937,7 +1048,7 @@ export function createBridgeClient({
           value = await evalWithHelpers(channel, expression, ctx);
         }
         return typeof value === "string" ? value.slice(0, 50_000) : value;
-      }, ctx);
+      }, ctx, { idempotent: true });
     },
 
     /** a compact, numbered list of interactive elements plus page text */
@@ -959,7 +1070,7 @@ export function createBridgeClient({
           label: match[4],
         }));
         return { title, url, elements, snapshot };
-      }, ctx);
+      }, ctx, { idempotent: true });
     },
 
     async click(ctx, tabId, selector) {
@@ -1096,9 +1207,13 @@ export function createBridgeClient({
           channel.helpersInstalled = false;
           await channel.send("Page.enable", {}, ctx.timeoutMs, ctx.signal);
           const loaded = waitForLoad(channel, Number(waitArg) || 15_000, ctx.signal);
-          const result = await channel.send("Page.navigate", { url }, 30_000, ctx.signal);
-          if (result?.errorText) throw new Error(`navigation failed: ${result.errorText}`);
-          await loaded;
+          try {
+            const result = await channel.send("Page.navigate", { url }, 30_000, ctx.signal);
+            if (result?.errorText) throw new Error(`navigation failed: ${result.errorText}`);
+            await loaded.promise;
+          } finally {
+            loaded.cancel();
+          }
           await ensureHelpers(channel, ctx);
           const out = await evaluateChannel(channel, expression || "({ title: document.title, url: location.href })", ctx);
           try {
@@ -1112,7 +1227,7 @@ export function createBridgeClient({
       } finally {
         evictTab(id, ctx);
         try {
-          await httpRequest(`/json/close/${encodeURIComponent(id)}`, { method: "PUT" }, ctx);
+          await httpRequest(`/json/close/${encodeURIComponent(id)}`, { method: "PUT" }, { ...ctx, signal: null, timeoutMs: 5_000 });
         } catch {
           /* a leaked tab is worth less than the answer */
         }
@@ -1121,7 +1236,7 @@ export function createBridgeClient({
 
     async screenshot(ctx, tabId, target) {
       const id = await resolveTab(tabId, ctx);
-      const result = await callPage(id, "Page.captureScreenshot", { format: "png", fromSurface: true }, ctx);
+      const result = await callPage(id, "Page.captureScreenshot", { format: "png", fromSurface: true }, ctx, { idempotent: true });
       const file = path.resolve(target ?? `raw-shot-${Date.now()}.png`);
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(file, Buffer.from(result.data, "base64"));

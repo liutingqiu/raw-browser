@@ -746,8 +746,8 @@ export async function getSpace(name: string): Promise<Space> {
  * page-side helpers (installed once per page)
  * ------------------------------------------------------------------ */
 
-const PAGE_HELPERS_VERSION = "0.9.1";
 const INSTALL = fs.readFileSync(new URL("./page-helpers.js", import.meta.url), "utf8");
+const PAGE_HELPERS_VERSION = /\bHELPERS_VER\s*=\s*(['"])([^'"]+)\1/.exec(INSTALL)?.[2] ?? "0.9.1";
 
 /* ------------------------------------------------------------------ *
  * key / mouse helpers
@@ -1087,7 +1087,7 @@ class PageHandle {
     if (this.installed) {
       // cheap guard: the context may have been replaced by a same-document nav
       const alive = await this.evaluate(
-        `typeof window.__mai !== 'undefined' && (globalThis.__rawHelpersVer === undefined || globalThis.__rawHelpersVer === ${JSON.stringify(PAGE_HELPERS_VERSION)})`,
+        `typeof window.__mai !== 'undefined' && globalThis.__rawHelpersVer === ${JSON.stringify(PAGE_HELPERS_VERSION)}`,
       );
       if (alive) return;
       this.installed = false;
@@ -1102,7 +1102,7 @@ class PageHandle {
       return await this.evaluate(expression, timeoutMs);
     }
     const verLiteral = JSON.stringify(PAGE_HELPERS_VERSION);
-    const fused = `(() => { if (typeof window.__mai === 'undefined' || (globalThis.__rawHelpersVer !== undefined && globalThis.__rawHelpersVer !== ${verLiteral})) return { __rawNeedHelpers: true }; return { __rawOk: true, value: (${expression}) }; })()`;
+    const fused = `(() => { if (typeof window.__mai === 'undefined' || globalThis.__rawHelpersVer !== ${verLiteral}) return { __rawNeedHelpers: true }; return { __rawOk: true, value: (${expression}) }; })()`;
     const out = await this.evaluate(fused, timeoutMs);
     if (out && typeof out === "object" && out.__rawOk === true) {
       return out.value;

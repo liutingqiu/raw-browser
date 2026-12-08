@@ -605,6 +605,24 @@ function groupColor(label) {
   return GROUP_COLORS[hash % GROUP_COLORS.length];
 }
 
+function sleepAbortable(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error("raw command cancelled"));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error("raw command cancelled"));
+    };
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, Math.max(0, ms));
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 async function waitForSelector(tabId, selector, { state = "visible", timeoutMs = 15_000, requestId, signal } = {}) {
   const deadline = Date.now() + Math.max(100, Math.min(Number(timeoutMs) || 15_000, 120_000));
   const expression =
@@ -620,9 +638,10 @@ async function waitForSelector(tabId, selector, { state = "visible", timeoutMs =
     if (signal?.aborted) throw new Error("raw command cancelled");
     const remaining = Math.max(50, deadline - Date.now());
     const result = await runRaw(["eval", String(tabId), expression], Math.min(15_000, remaining), requestId, signal);
+    if (signal?.aborted) throw new Error("raw command cancelled");
     if (result.ok && result.value === true) return `selector ${selector} is ${state}`;
     if (Date.now() >= deadline) throw new Error(`timed out waiting for ${selector} to be ${state}`);
-    await new Promise((resolve) => setTimeout(resolve, Math.min(delay, Math.max(1, deadline - Date.now()))));
+    await sleepAbortable(Math.min(delay, Math.max(1, deadline - Date.now())), signal);
     delay = Math.min(150, delay * 2);
   }
 }
@@ -745,34 +764,74 @@ async function stampOwner(tabId, label, requestId) {
 }
 
 /**
- * In-memory tab group cache: avoids redundant `tabs` + `Raw.findGroup` round
- * trips when a tab is already verified in its group or the group id is known.
- * Invalidated on close, release, regroup/ungroup, browser switch, or tab drift.
+ * Short-TTL, window-scoped in-memory tab group cache: avoids redundant
+ * `Raw.findGroup` round-trips for same-window grouping while staying truthful
+ * against external Chrome UI or cross-session changes.
  */
-const tabGroupCache = new Map(); // tabId -> { groupName, groupId, windowId }
-const groupIdByName = new Map(); // groupName -> { groupId, windowId }
+const GROUP_CACHE_TTL_MS = Number(process.env.RAW_MCP_GROUP_CACHE_TTL_MS ?? 5_000);
+const tabGroupCache = new Map(); // tabId -> { groupName, groupId, windowId, at }
+const groupIdByName = new Map(); // `${windowId}|${groupName}` -> { groupId, windowId, groupName, at }
+
+function groupWindowKey(windowId, groupName) {
+  return `${windowId}|${groupName}`;
+}
+
+function getCachedTabGroup(tabId) {
+  const id = String(tabId);
+  const entry = tabGroupCache.get(id);
+  if (!entry) return null;
+  if (Date.now() - entry.at >= GROUP_CACHE_TTL_MS) {
+    tabGroupCache.delete(id);
+    return null;
+  }
+  return entry;
+}
+
+function getCachedGroupId(windowId, groupName) {
+  if (!Number.isFinite(Number(windowId)) || !groupName) return null;
+  const key = groupWindowKey(Number(windowId), groupName);
+  const entry = groupIdByName.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.at >= GROUP_CACHE_TTL_MS) {
+    groupIdByName.delete(key);
+    return null;
+  }
+  return entry;
+}
+
+function deleteGroupNameEntries(groupName, windowId = null) {
+  for (const [key, entry] of [...groupIdByName.entries()]) {
+    if (entry.groupName === groupName && (windowId === null || entry.windowId === windowId)) {
+      groupIdByName.delete(key);
+    }
+  }
+}
 
 function recordTabGroup(tabId, groupName, groupId, windowId = null) {
   const id = String(tabId);
   const gid = Number(groupId);
   if (!Number.isInteger(gid) || gid <= 0) return;
-  tabGroupCache.set(id, { groupName, groupId: gid, windowId: windowId ?? null });
-  if (groupName) groupIdByName.set(groupName, { groupId: gid, windowId: windowId ?? null });
+  const winId = Number.isFinite(Number(windowId)) ? Number(windowId) : null;
+  const now = Date.now();
+  tabGroupCache.set(id, { groupName, groupId: gid, windowId: winId, at: now });
+  if (groupName && winId !== null) {
+    groupIdByName.set(groupWindowKey(winId, groupName), { groupId: gid, windowId: winId, groupName, at: now });
+  }
 }
 
 function invalidateTabGroup(tabId) {
   const id = String(tabId);
   const prev = tabGroupCache.get(id);
   tabGroupCache.delete(id);
-  if (prev?.groupName) {
+  if (prev?.groupName && prev.windowId !== null) {
     let stillUsed = false;
     for (const entry of tabGroupCache.values()) {
-      if (entry.groupName === prev.groupName && entry.groupId === prev.groupId) {
+      if (entry.groupName === prev.groupName && entry.groupId === prev.groupId && entry.windowId === prev.windowId) {
         stillUsed = true;
         break;
       }
     }
-    if (!stillUsed) groupIdByName.delete(prev.groupName);
+    if (!stillUsed) groupIdByName.delete(groupWindowKey(prev.windowId, prev.groupName));
   }
 }
 
@@ -782,27 +841,33 @@ function clearGroupCaches() {
 }
 
 function syncGroupCacheFromTabs(tabs) {
+  const now = Date.now();
   const validIds = new Set();
-  const activeGroupIds = new Set();
+  const activeGroupsByWindow = new Set();
   for (const tab of tabs) {
     const id = String(tab.id);
     validIds.add(id);
     const gid = Number(tab.groupId);
-    if (Number.isInteger(gid) && gid > 0) activeGroupIds.add(gid);
+    const winId = Number.isFinite(Number(tab.windowId)) ? Number(tab.windowId) : null;
+    if (Number.isInteger(gid) && gid > 0 && winId !== null) {
+      activeGroupsByWindow.add(`${winId}|${gid}`);
+    }
     const cached = tabGroupCache.get(id);
     if (!cached) continue;
-    if (!Number.isInteger(gid) || gid <= 0) {
+    if (!Number.isInteger(gid) || gid <= 0 || cached.groupId !== gid || (winId !== null && cached.windowId !== null && cached.windowId !== winId)) {
+      // Tab left the group or moved to a different group/window: evict stale cache entry.
       tabGroupCache.delete(id);
-    } else if (cached.groupId !== gid) {
-      cached.groupId = gid;
-      cached.windowId = tab.windowId ?? cached.windowId;
+    } else {
+      cached.at = now;
     }
   }
   for (const id of [...tabGroupCache.keys()]) {
     if (!validIds.has(id)) tabGroupCache.delete(id);
   }
-  for (const [name, entry] of [...groupIdByName.entries()]) {
-    if (!activeGroupIds.has(entry.groupId)) groupIdByName.delete(name);
+  for (const [key, entry] of [...groupIdByName.entries()]) {
+    if (!activeGroupsByWindow.has(`${entry.windowId}|${entry.groupId}`)) {
+      groupIdByName.delete(key);
+    }
   }
 }
 
@@ -815,28 +880,10 @@ async function ensureGrouped(tabId, groupName, requestId) {
   const id = String(tabId);
   const name = sanitizeLabel(groupName || ownerLabel || DEFAULT_OWNER);
 
-  const cached = tabGroupCache.get(id);
+  const cached = getCachedTabGroup(id);
   if (cached && cached.groupName === name && cached.groupId > 0) {
     setTabGroup(id, name, { file: registryFile() });
     return { grouped: true, group: name, groupId: cached.groupId };
-  }
-
-  // Fast path: if this task group already has a verified Chrome groupId, join it
-  // in one Raw.groupTabs round-trip instead of querying tabs + Raw.findGroup.
-  const knownGroup = groupIdByName.get(name);
-  if (knownGroup && knownGroup.groupId > 0) {
-    const joined = await runRaw(
-      ["call", "Raw.groupTabs", JSON.stringify({ tabIds: [Number(id)], groupId: knownGroup.groupId })],
-      DEFAULT_TIMEOUT,
-      requestId,
-    );
-    if (joined.ok) {
-      const gid = Number(joined.value?.groupId) > 0 ? Number(joined.value.groupId) : knownGroup.groupId;
-      recordTabGroup(id, name, gid, knownGroup.windowId);
-      setTabGroup(id, name, { file: registryFile() });
-      return { grouped: true, group: name, groupId: gid };
-    }
-    groupIdByName.delete(name);
   }
 
   const list = await runRaw(["tabs"], DEFAULT_TIMEOUT, requestId);
@@ -850,18 +897,38 @@ async function ensureGrouped(tabId, groupName, requestId) {
     invalidateTabGroup(id);
     return { grouped: false, group: name, reason: "tab not found" };
   }
+  const winId = Number.isFinite(Number(tab.windowId)) ? Number(tab.windowId) : null;
   const existing = Number(tab.groupId);
   if (Number.isInteger(existing) && existing > 0) {
-    recordTabGroup(id, name, existing, tab.windowId ?? null);
+    recordTabGroup(id, name, existing, winId);
     setTabGroup(id, name, { file: registryFile() });
     return { grouped: true, group: name, groupId: existing };
   }
+
+  // Fast path: if this task group already has a verified groupId in the SAME window,
+  // join it directly without a redundant Raw.findGroup round-trip.
+  const knownGroup = winId !== null ? getCachedGroupId(winId, name) : null;
+  if (knownGroup && knownGroup.groupId > 0) {
+    const joined = await runRaw(
+      ["call", "Raw.groupTabs", JSON.stringify({ tabIds: [Number(id)], groupId: knownGroup.groupId })],
+      DEFAULT_TIMEOUT,
+      requestId,
+    );
+    if (joined.ok) {
+      const gid = Number(joined.value?.groupId) > 0 ? Number(joined.value.groupId) : knownGroup.groupId;
+      recordTabGroup(id, name, gid, winId);
+      setTabGroup(id, name, { file: registryFile() });
+      return { grouped: true, group: name, groupId: gid };
+    }
+    groupIdByName.delete(groupWindowKey(winId, name));
+  }
+
   // Ask the extension for a group with this task name in the same window, so a
   // second tab joins it instead of starting a new group.
   let groupId = null;
-  if (Number.isFinite(Number(tab.windowId))) {
+  if (winId !== null) {
     const found = await runRaw(
-      ["call", "Raw.findGroup", JSON.stringify({ title: name, windowId: Number(tab.windowId) })],
+      ["call", "Raw.findGroup", JSON.stringify({ title: name, windowId: winId })],
       DEFAULT_TIMEOUT,
       requestId,
     );
@@ -875,7 +942,7 @@ async function ensureGrouped(tabId, groupName, requestId) {
     return { grouped: false, group: name, reason: asText(grouped.value ?? grouped.text).slice(0, 200) };
   }
   const finalGroupId = grouped.value?.groupId ?? groupId ?? null;
-  if (finalGroupId) recordTabGroup(id, name, finalGroupId, tab.windowId ?? null);
+  if (finalGroupId) recordTabGroup(id, name, finalGroupId, winId);
   setTabGroup(id, name, { file: registryFile() });
   return { grouped: true, group: name, groupId: finalGroupId };
 }
@@ -1210,15 +1277,20 @@ async function callTool(name, args = {}, requestId) {
       }
       if (!args.selector) return { text: "raw_wait needs selector", isError: true };
       const state = ["attached", "visible", "hidden", "detached"].includes(args.state) ? args.state : "visible";
+      const controller = new AbortController();
+      const unregister = registerCancel(requestId, () => controller.abort());
       try {
         const text = await waitForSelector(tabId, String(args.selector), {
           state,
           timeoutMs: Number(args.timeoutMs ?? 15_000),
           requestId,
+          signal: controller.signal,
         });
         return { text: withNote(text, tabId), isError: false };
       } catch (error) {
         return { text: error.message, isError: true };
+      } finally {
+        unregister();
       }
     }
     case "raw_clone": {
@@ -1283,7 +1355,7 @@ async function callTool(name, args = {}, requestId) {
           invalidateTabGroup(id);
           closed.push(id);
         }
-        groupIdByName.delete(groupName);
+        deleteGroupNameEntries(groupName);
         if (closed.includes(currentTabId)) currentTabId = ownedTabs()[0] ?? null;
         return {
           text: JSON.stringify({ closed, group: groupName, ownedTabs: ownedTabs() }, null, 2),
@@ -1305,51 +1377,58 @@ async function callTool(name, args = {}, requestId) {
           setTabGroup(id, "", { file: registryFile() });
           invalidateTabGroup(id);
         }
-        groupIdByName.delete(groupName);
+        deleteGroupNameEntries(groupName);
         return { text: JSON.stringify({ ungrouped: targets, group: groupName }, null, 2), isError: false };
       }
 
-      // Fast path: if all targets are already verified in this groupId and no color update was requested.
-      if (!args.color) {
-        let sharedGroupId = null;
-        let allCached = true;
-        for (const id of targets) {
-          const entry = tabGroupCache.get(String(id));
-          if (!entry || entry.groupName !== groupName || !(entry.groupId > 0)) {
-            allCached = false;
-            break;
+      // Always verify live browser tab state before returning grouped status so
+      // manual UI ungrouping or cross-session edits can never return a false positive.
+      const list = await runRaw(["tabs"], DEFAULT_TIMEOUT, requestId);
+      const liveTabs = Array.isArray(list.value) ? list.value : [];
+      if (Array.isArray(list.value)) syncGroupCacheFromTabs(liveTabs);
+      const tabById = new Map(liveTabs.map((tab) => [String(tab.id), tab]));
+      const firstTab = tabById.get(String(targets[0]));
+      const winId = Number.isFinite(Number(firstTab?.windowId)) ? Number(firstTab.windowId) : null;
+
+      // If no color update was requested and live browser state confirms every target
+      // is already in the verified same-window groupId, skip redundant Raw.groupTabs.
+      if (!args.color && winId !== null) {
+        const verifiedGroup = getCachedGroupId(winId, groupName);
+        if (verifiedGroup && verifiedGroup.groupId > 0) {
+          const allLiveInGroup = targets.every((id) => {
+            const live = tabById.get(String(id));
+            return live && Number(live.groupId) === verifiedGroup.groupId && Number(live.windowId) === winId;
+          });
+          if (allLiveInGroup) {
+            for (const id of targets) {
+              recordTabGroup(id, groupName, verifiedGroup.groupId, winId);
+              setTabGroup(id, groupName, { file: registryFile() });
+            }
+            currentGroup = groupName;
+            return {
+              text: JSON.stringify(
+                { grouped: true, group: groupName, tabs: targets, groupId: verifiedGroup.groupId },
+                null,
+                2,
+              ),
+              isError: false,
+            };
           }
-          if (sharedGroupId === null) sharedGroupId = entry.groupId;
-          else if (sharedGroupId !== entry.groupId) {
-            allCached = false;
-            break;
-          }
-        }
-        if (allCached && sharedGroupId) {
-          currentGroup = groupName;
-          return {
-            text: JSON.stringify(
-              { grouped: true, group: groupName, tabs: targets, groupId: sharedGroupId },
-              null,
-              2,
-            ),
-            isError: false,
-          };
         }
       }
 
       let existingGroupId;
-      const cachedGroup = !args.color ? groupIdByName.get(groupName) : null;
-      if (cachedGroup && cachedGroup.groupId > 0) {
+      const cachedSameWindow = !args.color && winId !== null ? getCachedGroupId(winId, groupName) : null;
+      if (cachedSameWindow && cachedSameWindow.groupId > 0) {
         const quick = await runRaw(
-          ["call", "Raw.groupTabs", JSON.stringify({ tabIds: targets.map((id) => Number(id)), groupId: cachedGroup.groupId })],
+          ["call", "Raw.groupTabs", JSON.stringify({ tabIds: targets.map((id) => Number(id)), groupId: cachedSameWindow.groupId })],
           DEFAULT_TIMEOUT,
           requestId,
         );
         if (quick.ok) {
-          const gid = quick.value?.groupId ?? cachedGroup.groupId;
+          const gid = quick.value?.groupId ?? cachedSameWindow.groupId;
           for (const id of targets) {
-            recordTabGroup(id, groupName, gid, cachedGroup.windowId);
+            recordTabGroup(id, groupName, gid, winId);
             setTabGroup(id, groupName, { file: registryFile() });
           }
           currentGroup = groupName;
@@ -1358,14 +1437,9 @@ async function callTool(name, args = {}, requestId) {
             isError: false,
           };
         }
-        groupIdByName.delete(groupName);
+        groupIdByName.delete(groupWindowKey(winId, groupName));
       }
 
-      const list = await runRaw(["tabs"], DEFAULT_TIMEOUT, requestId);
-      if (Array.isArray(list.value)) syncGroupCacheFromTabs(list.value);
-      const firstTab = Array.isArray(list.value)
-        ? list.value.find((tab) => String(tab.id) === String(targets[0]))
-        : undefined;
       const found = await runRaw(
         ["call", "Raw.findGroup", JSON.stringify({ title: groupName, windowId: firstTab?.windowId })],
         DEFAULT_TIMEOUT,
@@ -1389,7 +1463,7 @@ async function callTool(name, args = {}, requestId) {
       }
       const finalGroupId = result.value?.groupId ?? existingGroupId ?? null;
       for (const id of targets) {
-        if (finalGroupId) recordTabGroup(id, groupName, finalGroupId, firstTab?.windowId ?? null);
+        if (finalGroupId) recordTabGroup(id, groupName, finalGroupId, winId);
         setTabGroup(id, groupName, { file: registryFile() });
       }
       currentGroup = groupName;
@@ -1503,47 +1577,98 @@ function replyError(id, code, message) {
 }
 
 /**
- * Keyed concurrent scheduler: operations on the same tab run strictly in FIFO
- * order, while independent tabs execute concurrently. Global state transitions
- * (browser switch, claim/rename, close) take an exclusive barrier so state
- * remains deterministic.
+ * Keyed concurrent scheduler with strict arrival-order admission:
+ * - Same-tab calls (whether tabId is explicit or implicit) resolve to the exact
+ *   same key and execute strictly FIFO without microtask inversion.
+ * - Independent tabs and `raw_visit` execute truly concurrently.
+ * - Tools that mutate shared session/ownership/permission/browser state run
+ *   under an exclusive barrier that drains every active key queue (including
+ *   in-flight `raw_visit` and `raw_call`) in exact arrival order.
  */
 const keyQueues = new Map();
-let globalBarrier = Promise.resolve();
+let pendingAdmission = Promise.resolve();
 let barrierDepth = 0;
+let queuedAdmissions = 0;
+let visitSeq = 0;
 
-async function enqueueKey(key, fn) {
-  while (barrierDepth > 0) {
-    await globalBarrier;
-  }
+function resolveImplicitTabId() {
+  const owned = ownedTabs();
+  if (currentTabId && owned.includes(currentTabId)) return currentTabId;
+  if (owned.length > 0) return owned[0];
+  return null;
+}
+
+function attachToKeyQueue(key, fn) {
   const prev = keyQueues.get(key) ?? Promise.resolve();
   const next = prev.then(fn, fn);
   keyQueues.set(key, next);
-  try {
-    return await next;
-  } finally {
+  return next.finally(() => {
     if (keyQueues.get(key) === next) keyQueues.delete(key);
-  }
+  });
 }
 
-async function enqueueExclusive(fn) {
-  const prevBarrier = globalBarrier;
-  let releaseBarrier;
-  const myBarrier = new Promise((resolve) => { releaseBarrier = resolve; });
-  globalBarrier = prevBarrier.then(() => myBarrier);
-  barrierDepth += 1;
-  await prevBarrier;
-  // Drain every currently active per-key queue before running the exclusive op.
-  if (keyQueues.size > 0) {
-    await Promise.allSettled([...keyQueues.values()]);
+function enqueueKey(resolveKey, fn) {
+  if (barrierDepth === 0 && queuedAdmissions === 0) {
+    const key = typeof resolveKey === "function" ? resolveKey() : resolveKey;
+    if (key === null) return enqueueExclusive(fn);
+    return attachToKeyQueue(key, fn);
   }
-  try {
-    return await fn();
-  } finally {
-    barrierDepth -= 1;
-    releaseBarrier();
-  }
+
+  queuedAdmissions += 1;
+  let runPromise;
+  const admitted = pendingAdmission.then(async () => {
+    try {
+      const key = typeof resolveKey === "function" ? resolveKey() : resolveKey;
+      if (key === null) {
+        while (keyQueues.size > 0) {
+          await Promise.allSettled([...keyQueues.values()]);
+        }
+        runPromise = Promise.resolve().then(fn);
+        await runPromise.catch(() => {});
+        return;
+      }
+      // Register into keyQueues before completing admission so subsequent
+      // arrivals on DIFFERENT tabs start concurrently right away.
+      runPromise = attachToKeyQueue(key, fn);
+    } finally {
+      queuedAdmissions -= 1;
+    }
+  });
+  pendingAdmission = admitted.catch(() => {});
+  return admitted.then(() => runPromise);
 }
+
+function enqueueExclusive(fn) {
+  barrierDepth += 1;
+  queuedAdmissions += 1;
+  let runPromise;
+  const admitted = pendingAdmission.then(async () => {
+    try {
+      while (keyQueues.size > 0) {
+        await Promise.allSettled([...keyQueues.values()]);
+      }
+      runPromise = Promise.resolve().then(fn);
+      await runPromise.catch(() => {});
+    } finally {
+      barrierDepth -= 1;
+      queuedAdmissions -= 1;
+    }
+  });
+  pendingAdmission = admitted.catch(() => {});
+  return admitted.then(() => runPromise);
+}
+
+const EXCLUSIVE_TOOLS = new Set([
+  "raw_use",
+  "raw_claim",
+  "raw_new",
+  "raw_close",
+  "raw_release",
+  "raw_approve",
+  "raw_clone",
+  "raw_group",
+  "raw_tabs",
+]);
 
 const PER_TAB_TOOLS = new Set([
   "raw_text",
@@ -1563,33 +1688,24 @@ const PER_TAB_TOOLS = new Set([
 ]);
 
 function scheduleTool(name, args, run) {
-  if (name === "raw_use" || name === "raw_claim" || name === "raw_close" || (name === "raw_group" && args?.close === true)) {
+  if (EXCLUSIVE_TOOLS.has(name)) {
     return enqueueExclusive(run);
   }
   if (name === "raw_visit") {
-    return globalBarrier.then(run);
+    return enqueueKey(`visit:${++visitSeq}`, run);
   }
-  if (name === "raw_call") {
-    return enqueueKey("__call__", run);
+  if (name === "raw_call" || name === "raw_status") {
+    return enqueueKey("__browser__", run);
   }
-  if (name === "raw_goto") {
+  if (name === "raw_goto" || PER_TAB_TOOLS.has(name)) {
     const explicit = args?.tabId !== undefined && args?.tabId !== null && args?.tabId !== "" ? String(args.tabId) : "";
     if (explicit) return enqueueKey(`tab:${explicit}`, run);
-    return (async () => {
-      await globalBarrier;
-      if (currentTabId) return await enqueueKey(`tab:${currentTabId}`, run);
-      return await enqueueExclusive(run);
-    })();
+    return enqueueKey(() => {
+      const id = resolveImplicitTabId();
+      return id ? `tab:${id}` : null;
+    }, run);
   }
-  if (PER_TAB_TOOLS.has(name)) {
-    const explicit = args?.tabId !== undefined && args?.tabId !== null && args?.tabId !== "" ? String(args.tabId) : "";
-    if (explicit) return enqueueKey(`tab:${explicit}`, run);
-    return (async () => {
-      await globalBarrier;
-      return await enqueueKey(`tab:${currentTabId || "__default__"}`, run);
-    })();
-  }
-  return enqueueKey("__lifecycle__", run);
+  return enqueueExclusive(run);
 }
 
 const SERVER_INSTRUCTIONS = [

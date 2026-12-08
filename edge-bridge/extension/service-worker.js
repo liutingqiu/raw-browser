@@ -20,7 +20,10 @@ function profileIdentity() {
     }
     const email = await profileEmail();
     return { profileId, email };
-  })();
+  })().catch((error) => {
+    identityPromise = undefined;
+    throw error;
+  });
   return identityPromise;
 }
 

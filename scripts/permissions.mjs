@@ -27,7 +27,7 @@ function statKey(file) {
 }
 
 function sameStat(a, b) {
-  return a && b && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+  return a && b && a.ino !== 0n && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 }
 
 function clonePermissions(state) {
@@ -64,24 +64,31 @@ function normalize(raw) {
   return { version: VERSION, defaultAccess, origins };
 }
 
-export function readPermissions(file = defaultPermissionsPath()) {
+function readPermissionsCached(file = defaultPermissionsPath()) {
   const resolved = path.resolve(file);
   const st = statKey(resolved);
   if (!st) {
     permissionsCache.delete(resolved);
     return emptyPermissions();
   }
-  const cached = permissionsCache.get(resolved);
-  if (cached && sameStat(cached.stat, st)) return cached.state;
+  if (st.ino !== 0n) {
+    const cached = permissionsCache.get(resolved);
+    if (cached && sameStat(cached.stat, st)) return cached.state;
+  }
   try {
     const text = fs.readFileSync(resolved, "utf8").replace(/^\ufeff/, "");
     const state = normalize(JSON.parse(text));
-    permissionsCache.set(resolved, { stat: st, state });
+    if (st.ino !== 0n) permissionsCache.set(resolved, { stat: st, state });
+    else permissionsCache.delete(resolved);
     return state;
   } catch {
     permissionsCache.delete(resolved);
     return emptyPermissions();
   }
+}
+
+export function readPermissions(file = defaultPermissionsPath()) {
+  return clonePermissions(readPermissionsCached(file));
 }
 
 function writePermissions(state, file) {
@@ -91,7 +98,7 @@ function writePermissions(state, file) {
   fs.writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
   fs.renameSync(tmp, resolved);
   const st = statKey(resolved);
-  if (st) permissionsCache.set(resolved, { stat: st, state: clonePermissions(state) });
+  if (st && st.ino !== 0n) permissionsCache.set(resolved, { stat: st, state: clonePermissions(state) });
   else permissionsCache.delete(resolved);
 }
 
@@ -122,7 +129,7 @@ export function originFor(url) {
 export function accessFor(url, { file = defaultPermissionsPath(), permissions } = {}) {
   const origin = originFor(url);
   if (!origin) return { origin: null, decision: "allow", source: "non-http" };
-  const state = permissions ?? readPermissions(file);
+  const state = permissions ?? readPermissionsCached(file);
   const entry = state.origins[origin];
   if (entry) return { origin, decision: entry.access, source: "origin" };
   return { origin, decision: state.defaultAccess, source: "default" };
@@ -132,7 +139,7 @@ export function accessFor(url, { file = defaultPermissionsPath(), permissions } 
 export function approveOrigin(url, { file = defaultPermissionsPath() } = {}) {
   const origin = originFor(url);
   if (!origin) throw new Error(`not an http(s) URL: ${url}`);
-  const state = clonePermissions(readPermissions(file));
+  const state = clonePermissions(readPermissionsCached(file));
   state.origins[origin] = { access: "allow", approvedAt: Date.now() };
   writePermissions(state, file);
   return origin;

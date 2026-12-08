@@ -522,10 +522,26 @@
       "Storage.getCookies",
       "Page.getFrameTree",
     ]);
+    const tabOverlayEpoch = new Map();
+    const OVERLAY_CAPTURE_METHODS = new Set([
+      "Page.captureScreenshot",
+      "Page.printToPDF",
+    ]);
     let discoverTargets = false;
     let autoAttachTargets = false;
 
+    function bumpOverlayEpoch(tabId) {
+      const next = (tabOverlayEpoch.get(tabId) ?? 0) + 1;
+      tabOverlayEpoch.set(tabId, next);
+      return next;
+    }
+
+    function isOverlayEpochCurrent(tabId, epoch) {
+      return attachedTabs.has(tabId) && (tabOverlayEpoch.get(tabId) ?? 0) === epoch;
+    }
+
     function clearTabOverlayState(tabId) {
+      bumpOverlayEpoch(tabId);
       glowCssTabs.delete(tabId);
       lastOverlayRefresh.delete(tabId);
       overlayInFlight.delete(tabId);
@@ -577,8 +593,8 @@
       }
     }
 
-    async function showGlow(tabId) {
-      if (!attachedTabs.has(tabId)) return;
+    async function showGlow(tabId, epoch = tabOverlayEpoch.get(tabId) ?? 0) {
+      if (!isOverlayEpochCurrent(tabId, epoch)) return;
       if (!chromeApi.scripting?.insertCSS || !chromeApi.scripting?.executeScript) return;
       try {
         if (!glowCssTabs.has(tabId)) {
@@ -586,8 +602,10 @@
             target: { tabId, allFrames: false },
             css: AGENT_GLOW_CSS,
           });
+          if (!isOverlayEpochCurrent(tabId, epoch)) return;
           glowCssTabs.add(tabId);
         }
+        if (!isOverlayEpochCurrent(tabId, epoch)) return;
         await chromeApi.scripting.executeScript({
           target: { tabId },
           func: agentGlowShow,
@@ -652,6 +670,7 @@
 
     /** Paint the agent's pointer where it actually dispatched a mouse event. */
     async function paintAgentPointer(tabId, payload) {
+      if (!attachedTabs.has(tabId)) return;
       if (!chromeApi.scripting?.executeScript) return;
       if (String(payload?.method ?? "") !== "Input.dispatchMouseEvent") return;
       const params = payload?.params ?? {};
@@ -661,8 +680,10 @@
       const last = lastCursorPaint.get(tabId) ?? 0;
       // Moves are throttled: a drag can dispatch dozens per frame.
       if (!down && now - last < 45) return;
+      const epoch = tabOverlayEpoch.get(tabId) ?? 0;
       lastCursorPaint.set(tabId, now);
       try {
+        if (!isOverlayEpochCurrent(tabId, epoch)) return;
         await chromeApi.scripting.executeScript({
           target: { tabId },
           func: agentCursorShow,
@@ -675,7 +696,8 @@
 
     /** Pull the runtime's identity onto the DOM, then repaint the banner. */
     async function refreshOverlay(tabId) {
-      if (!attachedTabs.has(tabId)) return;
+      const epoch = tabOverlayEpoch.get(tabId) ?? 0;
+      if (!isOverlayEpochCurrent(tabId, epoch)) return;
       if (!chromeApi.scripting?.executeScript) return;
       if (overlayInFlight.has(tabId)) return;
       overlayInFlight.add(tabId);
@@ -691,7 +713,8 @@
           // Strict-CSP pages may reject MAIN-world injection; the banner then
           // falls back to the generic label.
         }
-        await showGlow(tabId);
+        if (!isOverlayEpochCurrent(tabId, epoch)) return;
+        await showGlow(tabId, epoch);
       } finally {
         overlayInFlight.delete(tabId);
       }
@@ -740,7 +763,15 @@
       }
 
       const method = String(payload.method ?? "");
-      if (!glowCssTabs.has(tabId)) {
+      if (OVERLAY_CAPTURE_METHODS.has(method)) {
+        // Keep screenshots / PDFs completely clean: never trigger initial overlay
+        // injection and cancel any trailing timer that could flash mid-capture.
+        const pendingTimer = overlayTimers.get(tabId);
+        if (pendingTimer) {
+          clearTimeout(pendingTimer);
+          overlayTimers.delete(tabId);
+        }
+      } else if (!glowCssTabs.has(tabId)) {
         // First command after attach or navigation: inject CSS + glow once.
         lastOverlayRefresh.set(tabId, Date.now());
         await refreshOverlay(tabId);
@@ -1096,6 +1127,7 @@
           overlayInFlight.clear();
           lastCursorPaint.clear();
           glowCssTabs.clear();
+          tabOverlayEpoch.clear();
           return { ok: true, windows: windows.length };
         }
         default:
@@ -1148,8 +1180,14 @@
       },
       noteNavigated(value) {
         const tabId = tabIdFrom(value);
+        bumpOverlayEpoch(tabId);
         glowCssTabs.delete(tabId);
         lastOverlayRefresh.delete(tabId);
+        const timer = overlayTimers.get(tabId);
+        if (timer) {
+          clearTimeout(timer);
+          overlayTimers.delete(tabId);
+        }
       },
       isAttached(value) {
         return attachedTabs.has(tabIdFrom(value));

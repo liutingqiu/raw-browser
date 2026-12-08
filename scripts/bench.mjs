@@ -336,7 +336,9 @@ function startMockBridge(token) {
 
           if (expr.length > 4000 && expr.includes("__mai")) {
             metrics.helpersInjections++;
-            const verMatch = /__rawHelpersVer\s*=\s*(['"])([^'"]+)\1/.exec(expr);
+            const verMatch =
+              /__rawHelpersVer\s*=\s*(['"])([^'"]+)\1/.exec(expr) ??
+              /\bHELPERS_VER\s*=\s*(['"])([^'"]+)\1/.exec(expr);
             tab._vm.installMockHelpers(verMatch ? verMatch[2] : undefined);
             return sendReply({ result: { type: "string", value: "ready" } });
           }

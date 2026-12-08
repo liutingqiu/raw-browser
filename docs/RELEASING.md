@@ -17,13 +17,14 @@ It packs the npm tarball and optionally publishes to npm.
 
 ## Checklist
 
-1. Update the version in all five places:
+1. Update the version in all six places:
 
    - `package.json`
    - `package-lock.json`
    - `edge-bridge/extension/manifest.json`
    - `edge-bridge/host/Program.cs`
    - `mcp/raw-browser-mcp.mjs` (`serverInfo.version`)
+   - `src/page-helpers.js` (`HELPERS_VER`)
 
    Then run:
 
