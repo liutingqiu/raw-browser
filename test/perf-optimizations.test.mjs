@@ -476,6 +476,14 @@ test("Perf/MCP: in-process fast path runs distinct tabs concurrently while keepi
     await mcp.tool("raw_claim", { label: "worker", tabId: "201" });
     await mcp.tool("raw_claim", { label: "worker", tabId: "202" });
 
+    // Confirm both page sockets are ready before timing concurrent dispatch.
+    for (const tabId of ["201", "202"]) {
+      const warm = await mcp.tool("raw_eval", { tabId, expression: JSON.stringify(tabId) });
+      assert.equal(warm.isError, false, warm.text);
+      assert.equal(warm.text, tabId);
+    }
+    const warmConnections = mock.stats.wsConnections;
+
     // Fire two 80ms evals concurrently on two different tabs.
     // Under a global serial queue this would take >= 160ms with maxConcurrentEvals === 1.
     // With per-tab concurrent scheduling + in-process pool, both run simultaneously (~85ms, maxConcurrentEvals === 2).
@@ -493,6 +501,7 @@ test("Perf/MCP: in-process fast path runs distinct tabs concurrently while keepi
     assert.equal(r2.text, "tab-202");
     assert.equal(mock.stats.maxConcurrentEvals, 2, "distinct tabs must execute truly concurrently");
     assert.ok(elapsed < 150, `expected concurrent execution < 150ms, took ${elapsed.toFixed(1)}ms`);
+    assert.equal(mock.stats.wsConnections, warmConnections, "concurrent evals must reuse both page sockets");
 
     // Verify per-tab FIFO serialization: two ops on the SAME tab must not overlap.
     mock.stats.maxConcurrentEvals = 0;
