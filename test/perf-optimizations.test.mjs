@@ -4,6 +4,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
+import { EventEmitter, once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -12,7 +13,7 @@ import path from "node:path";
 import readline from "node:readline";
 import vm from "node:vm";
 
-import { createBridgeClient, resolveBridgeConfig, PAGE_HELPERS_VERSION } from "../scripts/raw-bridge.mjs";
+import { createBridgeClient, resolveBridgeConfig, resolveHelpersPath, PAGE_HELPERS_VERSION } from "../scripts/raw-bridge.mjs";
 import { claimTab, ownerOf, ownedTabIds, pruneRegistry, readRegistry } from "../scripts/tab-owners.mjs";
 import { accessFor, readPermissions } from "../scripts/permissions.mjs";
 
@@ -20,6 +21,7 @@ const REPO = path.resolve(import.meta.dirname, "..");
 const MCP_SCRIPT = path.join(REPO, "mcp", "raw-browser-mcp.mjs");
 const STUB_CLI = path.join(REPO, "test-support", "stub-bridge.mjs");
 const BRIDGE_CORE = path.join(REPO, "edge-bridge", "extension", "bridge-core.js");
+const HELPERS_SOURCE = fs.readFileSync(resolveHelpersPath(), "utf8");
 const BUILT_HOST = path.join(
   REPO,
   "edge-bridge",
@@ -88,12 +90,20 @@ function attachWsDecoder(socket, onMessage) {
   });
 }
 
-function createTabVm(tab) {
+function createTabVm(tab, onSideEffect = () => {}) {
   const genericEl = {
     tagName: "DIV",
     innerText: `text-${tab.id}-nav${tab.navCount}`,
     textContent: `text-${tab.id}-nav${tab.navCount}`,
     outerHTML: `<div id="main">nav${tab.navCount}</div>`,
+  };
+  const selectEl = {
+    tagName: "SELECT",
+    options: [{ value: "b", label: "B", text: "B" }],
+    _value: "a",
+    get value() { return this._value; },
+    set value(v) { onSideEffect("select"); this._value = v; },
+    dispatchEvent() {},
   };
   const ctx = {
     location: { href: tab.url },
@@ -110,6 +120,7 @@ function createTabVm(tab) {
     scrollBy(_dx, dy) { ctx.scrollY += Number(dy) || 0; },
     setTimeout,
     clearTimeout,
+    Event: class { constructor(type, init) { this.type = type; this.bubbles = !!init?.bubbles; } },
   };
   ctx.window = ctx;
   ctx.globalThis = ctx;
@@ -118,10 +129,10 @@ function createTabVm(tab) {
     ctx,
     installHelpers(ver) {
       ctx.__mai = {
-        find() { return genericEl; },
+        find(sel) { return sel === "#select" ? selectEl : genericEl; },
         rect() { return { x: 42, y: 24, w: 80, h: 20 }; },
         snapshot() { return `[0] button "Go"\nnav${tab.navCount}`; },
-        setValue(_sel, val) { return { ok: true, strategy: "input", length: String(val).length }; },
+        setValue(_sel, val) { onSideEffect("fill"); return { ok: true, strategy: "input", length: String(val).length }; },
       };
       if (ver) ctx.__rawHelpersVer = ver;
     },
@@ -141,11 +152,14 @@ function startMockBridge(token) {
     inFlightEvals: 0,
     maxConcurrentEvals: 0,
     httpCalls: [],
+    evalErrors: [],
+    evalErrorsAfterExec: [],
+    sideEffects: [],
   };
 
   function makeTab(id, url = "https://mock.test/") {
     const tab = { id: String(id), title: `Tab ${id}`, url, active: id === "201", windowId: 1, groupId: -1, navCount: 0 };
-    tab._vm = createTabVm(tab);
+    tab._vm = createTabVm(tab, (kind) => stats.sideEffects.push(kind));
     tabs.set(tab.id, tab);
     return tab;
   }
@@ -161,7 +175,7 @@ function startMockBridge(token) {
     }
     if (req.url === "/json/version") {
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ Browser: "RawChromeBridge/0.9.1", "Protocol-Version": "1.3", "Raw-Extension-Version": "0.9.1" }));
+      res.end(JSON.stringify({ Browser: "RawChromeBridge/0.9.2", "Protocol-Version": "1.3", "Raw-Extension-Version": "0.9.2" }));
       return;
     }
     if (req.url === "/json/list") {
@@ -212,22 +226,27 @@ function startMockBridge(token) {
       };
       if (method === "Runtime.evaluate") {
         stats.evalCalls++;
+        if (stats.evalErrors.length) {
+          socket.write(wsFrame(JSON.stringify({ id, error: stats.evalErrors.shift() })));
+          return;
+        }
         stats.inFlightEvals++;
         if (stats.inFlightEvals > stats.maxConcurrentEvals) stats.maxConcurrentEvals = stats.inFlightEvals;
         try {
-          const expr = String(params.expression ?? "");
+          let expr = String(params.expression ?? "");
           const delayMatch = /\/\*delay:(\d+)\*\//.exec(expr);
           if (delayMatch) await new Promise((r) => setTimeout(r, Number(delayMatch[1])));
           const tab = tabs.get(pageTabId) ?? [...tabs.values()][0];
-          if (expr.length > 4000 && expr.includes("__mai")) {
+          if (expr.includes(HELPERS_SOURCE)) {
             stats.helpersInjections++;
-            const verMatch =
-              /__rawHelpersVer\s*=\s*(['"])([^'"]+)\1/.exec(expr) ??
-              /HELPERS_VER\s*=\s*(['"])([^'"]+)\1/.exec(expr);
-            tab._vm.installHelpers(verMatch ? verMatch[2] : undefined);
-            return reply({ result: { value: "ready" } });
+            tab._vm.installHelpers(PAGE_HELPERS_VERSION);
+            expr = expr.replace(HELPERS_SOURCE, "'ready'");
           }
           const val = await vm.runInContext(expr, tab._vm.ctx);
+          if (stats.evalErrorsAfterExec.length) {
+            socket.write(wsFrame(JSON.stringify({ id, error: stats.evalErrorsAfterExec.shift() })));
+            return;
+          }
           return reply({ result: { value: val } });
         } catch (error) {
           return reply({ exceptionDetails: { text: String(error?.message || error) } });
@@ -278,7 +297,7 @@ function startMockBridge(token) {
           if (!tab) return;
           tab.url = newUrl;
           tab.navCount += 1;
-          tab._vm = createTabVm(tab);
+          tab._vm = createTabVm(tab, (kind) => stats.sideEffects.push(kind));
         },
         dropAllSockets() {
           for (const s of [...openSockets]) {
@@ -359,6 +378,7 @@ test("Perf/Bridge: persistent WS pool reuses sockets, auto-reconnects after drop
     assert.equal(mock.stats.wsConnections, 1);
     assert.equal(mock.stats.helpersInjections, 1);
     const evalsAfterFirst = mock.stats.evalCalls;
+    assert.equal(evalsAfterFirst, 1, "cold helper install and operation share one Runtime.evaluate");
 
     // Repeated helper-using calls reuse the same WS socket AND hit the in-page sentinel (1 eval per op, 0 re-injections).
     const t2 = await client.run(["text", "201", "#main"]);
@@ -379,6 +399,7 @@ test("Perf/Bridge: persistent WS pool reuses sockets, auto-reconnects after drop
     assert.equal(t3.ok, true);
     assert.equal(t3.value, "text-201-nav1");
     assert.equal(mock.stats.helpersInjections, 2, "must automatically re-inject page-helpers after navigation");
+    assert.equal(mock.stats.evalCalls - evalsAfterFirst - 4, 2, "stale guard plus one fused reinstall");
 
     // Verify sentinel version constant matches.
     const ver = await client.run(["eval", "201", "globalThis.__rawHelpersVer"]);
@@ -403,6 +424,46 @@ test("Perf/Bridge: persistent WS pool reuses sockets, auto-reconnects after drop
  * 2. MCP in-process fast path, multi-tab concurrency, & RAW_CLI fallback
  * ------------------------------------------------------------------ */
 
+test("Bridge never replays mutating actions after -32000 missing-context errors and still refreshes on sentinel loss", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "raw-context-retry-"));
+  const mock = await startMockBridge("context-token");
+  fs.writeFileSync(path.join(home, "chrome-bridge.json"), JSON.stringify({ token: "context-token", port: mock.port }));
+  const client = createBridgeClient({ browser: "chrome", env: { ...process.env, RAW_HOME: home } });
+  try {
+    assert.equal((await client.run(["fill", "201", "#input", "warm"])).ok, true);
+    mock.stats.sideEffects.length = 0;
+    const missing = { code: -32000, message: "Cannot find context with specified id" };
+    // Simulate Chromium returning -32000 missing-context AFTER the script/microtasks already mutated the page.
+    mock.stats.evalErrorsAfterExec.push(missing);
+    let before = mock.stats.evalCalls;
+    assert.equal((await client.run(["fill", "201", "#input", "once-only"])).ok, false);
+    assert.equal(mock.stats.evalCalls - before, 1, "fill must not replay after missing-context error");
+    assert.deepEqual(mock.stats.sideEffects, ["fill"], "fill side effect must run strictly once");
+
+    mock.stats.sideEffects.length = 0;
+    mock.stats.evalErrorsAfterExec.push(missing);
+    before = mock.stats.evalCalls;
+    assert.equal((await client.run(["select", "201", "#select", "b"])).ok, false);
+    assert.equal(mock.stats.evalCalls - before, 1, "select must not replay after missing-context error");
+    assert.deepEqual(mock.stats.sideEffects, ["select"], "select side effect must run strictly once");
+
+    mock.stats.evalErrors.push({ code: -32000, message: "Execution context was destroyed." });
+    before = mock.stats.evalCalls;
+    assert.equal((await client.run(["fill", "201", "#input", "ambiguous"])).ok, false);
+    assert.equal(mock.stats.evalCalls - before, 1);
+
+    // Clean sentinel-based re-injection after navigation still succeeds in one retry.
+    mock.simulateNavigate("201", "https://mock.test/after-nav");
+    mock.stats.sideEffects.length = 0;
+    assert.equal((await client.run(["fill", "201", "#input", "after-nav"])).ok, true);
+    assert.deepEqual(mock.stats.sideEffects, ["fill"], "sentinel recovery runs side effect strictly once");
+  } finally {
+    await client.close();
+    await mock.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("Perf/MCP: in-process fast path runs distinct tabs concurrently while keeping RAW_CLI subprocess fallback intact", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "raw-perf-mcp-"));
   const token = "mcp-perf-token";
@@ -414,6 +475,14 @@ test("Perf/MCP: in-process fast path runs distinct tabs concurrently while keepi
     await mcp.call("initialize", { protocolVersion: "2024-11-05" });
     await mcp.tool("raw_claim", { label: "worker", tabId: "201" });
     await mcp.tool("raw_claim", { label: "worker", tabId: "202" });
+
+    // Confirm both page sockets are ready before timing concurrent dispatch.
+    for (const tabId of ["201", "202"]) {
+      const warm = await mcp.tool("raw_eval", { tabId, expression: JSON.stringify(tabId) });
+      assert.equal(warm.isError, false, warm.text);
+      assert.equal(warm.text, tabId);
+    }
+    const warmConnections = mock.stats.wsConnections;
 
     // Fire two 80ms evals concurrently on two different tabs.
     // Under a global serial queue this would take >= 160ms with maxConcurrentEvals === 1.
@@ -432,6 +501,7 @@ test("Perf/MCP: in-process fast path runs distinct tabs concurrently while keepi
     assert.equal(r2.text, "tab-202");
     assert.equal(mock.stats.maxConcurrentEvals, 2, "distinct tabs must execute truly concurrently");
     assert.ok(elapsed < 150, `expected concurrent execution < 150ms, took ${elapsed.toFixed(1)}ms`);
+    assert.equal(mock.stats.wsConnections, warmConnections, "concurrent evals must reuse both page sockets");
 
     // Verify per-tab FIFO serialization: two ops on the SAME tab must not overlap.
     mock.stats.maxConcurrentEvals = 0;
@@ -670,53 +740,148 @@ async function freePort() {
   });
 }
 
+async function waitForHostPort(child, root, token) {
+  const sessions = path.join(root, "chrome-sessions.json");
+  const deadline = Date.now() + 15_000;
+  let lastError;
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      throw new Error(`native host exited before it was ready (${child.exitCode ?? child.signalCode})`);
+    }
+    try {
+      // The configured port is a starting point. Use the port this host claimed.
+      const { sessions: entries } = JSON.parse(fs.readFileSync(sessions, "utf8"));
+      const port = entries.find((entry) => entry.pid === child.pid)?.port;
+      if (port) {
+        const response = await fetch(`http://127.0.0.1:${port}/json/version`, {
+          headers: { "X-Raw-Bridge-Token": token },
+          signal: AbortSignal.timeout(1000),
+        });
+        await response.text();
+        if (response.ok) return port;
+        lastError = new Error(`HTTP ${response.status} from native host on port ${port}`);
+      }
+    } catch (error) {
+      lastError = error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error("native host did not become ready within 15 seconds", { cause: lastError });
+}
+
+async function openHostWebSocket(port, token) {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/devtools/page/101?token=${encodeURIComponent(token)}`);
+  const listeners = new AbortController();
+  const { signal } = listeners;
+  let timer;
+  try {
+    await new Promise((resolve, reject) => {
+      ws.addEventListener("open", resolve, { signal });
+      ws.addEventListener("error", (event) => {
+        reject(new Error(`native host WebSocket handshake failed on port ${port}`, { cause: event.error ?? event.message }));
+      }, { signal });
+      ws.addEventListener("close", (event) => {
+        reject(new Error(`native host WebSocket closed during handshake on port ${port} (${event.code})`));
+      }, { signal });
+      timer = setTimeout(() => reject(new Error(`native host WebSocket handshake timed out on port ${port}`)), 5_000);
+    });
+    return ws;
+  } catch (error) {
+    ws.close();
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    listeners.abort();
+  }
+}
+
+function startHost(root, name, token, port) {
+  const exeName = `raw-chrome-bridge-${name}${process.platform === "win32" ? ".exe" : ""}`;
+  const exe = path.join(root, exeName);
+  const srcDir = path.dirname(BUILT_HOST);
+  const srcName = path.basename(BUILT_HOST);
+  const srcStem = srcName.replace(/\.exe$/i, "");
+  for (const file of fs.readdirSync(srcDir)) {
+    if (!file.startsWith(srcStem)) continue;
+    const source = path.join(srcDir, file);
+    if (!fs.statSync(source).isFile()) continue;
+    fs.copyFileSync(source, path.join(root, file === srcName ? exeName : file));
+  }
+  if (process.platform !== "win32") fs.chmodSync(exe, 0o755);
+  const config = path.join(root, "chrome-bridge.json");
+  fs.writeFileSync(config, JSON.stringify({ version: 1, token, port }));
+  const child = spawn(exe, [], {
+    cwd: root,
+    windowsHide: true,
+    stdio: ["pipe", "pipe", "pipe"],
+    env: { ...process.env, RAW_HOME: root, RAW_BRIDGE_CONFIG: config, RAW_BRIDGE_LOG: "0", RAW_BRIDGE_BROWSER: "chrome", DOTNET_ROLL_FORWARD: "Major" },
+  });
+  child.stderr.setEncoding("utf8");
+  let stderr = "";
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  const started = once(child, "spawn");
+  const exited = new Promise((resolve) => child.once("close", resolve));
+  const ready = async () => {
+    try {
+      await started;
+      return await waitForHostPort(child, root, token);
+    } catch (error) {
+      throw new Error(`native host ${name} failed to start${stderr.trim() ? `\n${stderr.trim()}` : ""}`, { cause: error });
+    }
+  };
+  return { child, ready, exited };
+}
+
+async function stopHost(host) {
+  if (!host) return;
+  host.child.kill("SIGKILL");
+  await host.exited;
+}
+
+async function waitForHostExit(host) {
+  let timer;
+  try {
+    return await Promise.race([
+      host.exited,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("native host did not exit within 3 seconds of stdin EOF")), 3_000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 test(
   "Perf/Host: single WebSocket dispatches concurrently without HoL blocking, tolerates malformed JSON, and fails fast on EOF",
-  { skip: !fs.existsSync(BUILT_HOST) ? "C# host not built" : false },
+  { skip: !fs.existsSync(BUILT_HOST) ? "C# host not built" : false, timeout: 30_000 },
   async () => {
-    const port = await freePort();
     const token = "host-perf-test-token";
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "raw-host-perf-"));
-    const exeName = `raw-chrome-bridge-test${process.platform === "win32" ? ".exe" : ""}`;
-    const exe = path.join(root, exeName);
-    const srcDir = path.dirname(BUILT_HOST);
-    const srcName = path.basename(BUILT_HOST);
-    const srcStem = srcName.replace(/\.exe$/i, "");
-    for (const file of fs.readdirSync(srcDir)) {
-      if (!file.startsWith(srcStem)) continue;
-      const s = path.join(srcDir, file);
-      if (!fs.statSync(s).isFile()) continue;
-      const t = path.join(root, file === srcName ? exeName : file);
-      fs.copyFileSync(s, t);
-      if (file === srcName) {
-        try { fs.chmodSync(t, 0o755); } catch { /* Windows */ }
-      }
-    }
-    fs.writeFileSync(path.join(root, "chrome-bridge.json"), JSON.stringify({ version: 1, token, port }));
-
-    const child = spawn(exe, [], {
-      cwd: root,
-      windowsHide: true,
-      stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, RAW_HOME: root, RAW_BRIDGE_LOG: "0", RAW_BRIDGE_BROWSER: "chrome", DOTNET_ROLL_FORWARD: "Major" },
+    const occupied = net.createServer();
+    const occupiedSockets = new Set();
+    occupied.on("connection", (socket) => {
+      occupiedSockets.add(socket);
+      socket.on("close", () => occupiedSockets.delete(socket));
     });
-
+    let host;
+    let ws;
     try {
-      // Wait for HTTP ready
-      const deadline = Date.now() + 15_000;
-      while (Date.now() < deadline) {
-        try {
-          const res = await fetch(`http://127.0.0.1:${port}/json/version`, {
-            headers: { "X-Raw-Bridge-Token": token },
-            signal: AbortSignal.timeout(1000),
-          });
-          if (res.ok) break;
-        } catch { /* retry */ }
-        await new Promise((r) => setTimeout(r, 50));
-      }
+      await new Promise((resolve, reject) => {
+        occupied.once("error", reject);
+        occupied.listen(0, "127.0.0.1", resolve);
+      });
+      const configuredPort = occupied.address().port;
+      host = startHost(root, "test", token, configuredPort);
+      const { child } = host;
+      const port = await host.ready();
+      assert.notEqual(port, configuredPort, "native host must fall back when the configured port is occupied");
 
-      child.stdin.write(nativeFrame({ kind: "hello", extensionId: "test", version: "0.9.1", protocolVersion: "1", userAgent: "Test/1" }));
+      child.stdin.write(nativeFrame({ kind: "hello", extensionId: "test", version: "0.9.2", protocolVersion: "1", userAgent: "Test/1" }));
+      child.stdin.write(nativeFrame([])); // wrong JSON root must not poison pooled buffers
+      child.stdin.write(nativeFrame(null));
 
+      const nativeRequests = new EventEmitter();
       let outBuf = Buffer.alloc(0);
       child.stdout.on("data", (chunk) => {
         outBuf = Buffer.concat([outBuf, chunk]);
@@ -727,7 +892,10 @@ test(
           outBuf = outBuf.subarray(4 + len);
           if (msg.kind !== "request") continue;
           const delayMs = Number(msg.payload?.params?.delayMs ?? 0);
-          if (delayMs < 0) continue; // intentionally drop for EOF test
+          if (delayMs < 0) {
+            nativeRequests.emit("unanswered");
+            continue;
+          }
           const respond = () => {
             if (!child.stdin.destroyed && child.stdin.writable) {
               child.stdin.write(nativeFrame({ kind: "response", requestId: msg.requestId, ok: true, result: { tag: msg.payload?.params?.tag ?? "" } }));
@@ -738,11 +906,7 @@ test(
         }
       });
 
-      const ws = new WebSocket(`ws://127.0.0.1:${port}/devtools/page/101?token=${encodeURIComponent(token)}`);
-      await new Promise((res, rej) => {
-        ws.addEventListener("open", res, { once: true });
-        ws.addEventListener("error", rej, { once: true });
-      });
+      ws = await openHostWebSocket(port, token);
 
       const pending = new Map();
       ws.addEventListener("message", (ev) => {
@@ -768,6 +932,12 @@ test(
       ws.send("{not-valid-json");
       ws.send(JSON.stringify({ id: 999, method: 12345 }));
 
+      // More than one 64 KB receive buffer: exercise fragmented WS assembly,
+      // UTF-8 boundaries, pooled native payloads, and a smaller following frame.
+      const largeTag = "fragment-中😀".repeat(12000);
+      assert.equal((await send(1000, "Runtime.evaluate", { tag: largeTag })).tag, largeTag);
+      assert.equal((await send(1001, "Runtime.evaluate", { tag: "small" })).tag, "small");
+
       // 2. HoL test: slow 250ms request followed immediately by 5 fast 0ms requests on the SAME WS.
       const slowStart = performance.now();
       const slowPromise = send(1, "Runtime.evaluate", { delayMs: 250, tag: "slow" });
@@ -778,31 +948,72 @@ test(
         })),
       );
 
-      const fastResults = await Promise.all(fastPromises);
+      const [slowRes, fastResults] = await Promise.all([slowPromise, Promise.all(fastPromises)]);
       for (const r of fastResults) {
         assert.ok(r.elapsed < 150, `fast request ${r.tag} was HoL-blocked (${r.elapsed.toFixed(1)}ms)`);
       }
-      const slowRes = await slowPromise;
       assert.equal(slowRes.tag, "slow");
 
       // 3. EOF fail-fast test: send an unanswered request, close host stdin, verify rapid failure (< 500ms).
+      const requested = once(nativeRequests, "unanswered", { signal: AbortSignal.timeout(5_000) });
       const hanging = send(7, "Runtime.evaluate", { delayMs: -1, tag: "hang" });
-      await new Promise((r) => setTimeout(r, 30));
+      await Promise.race([requested, hanging.then(() => assert.fail("native request answered before EOF"))]);
       const eofStart = performance.now();
       child.stdin.end();
       await assert.rejects(hanging, /closed/i);
       const eofMs = performance.now() - eofStart;
       assert.ok(eofMs < 500, `pending request should fail fast on native EOF, took ${eofMs.toFixed(1)}ms`);
-
-      ws.close();
     } finally {
-      try { child.stdin.end(); } catch { /* ignore */ }
-      try { child.kill(); } catch { /* ignore */ }
-      await new Promise((r) => {
-        if (child.exitCode !== null) return r();
-        const t = setTimeout(r, 2000);
-        child.once("exit", () => { clearTimeout(t); r(); });
+      ws?.close();
+      for (const socket of occupiedSockets) socket.destroy();
+      if (occupied.listening) await new Promise((resolve) => occupied.close(resolve));
+      await stopHost(host);
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "Perf/NativeHost: EOF mid-payload returns pooled buffer cleanly and fails pending requests fast",
+  { skip: !fs.existsSync(BUILT_HOST) ? "C# host not built" : false, timeout: 30_000 },
+  async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "raw-perf-native-half-eof-"));
+    const token = "native-half-eof-token";
+    let host;
+    let ws;
+    try {
+      host = startHost(root, "half-eof", token, await freePort());
+      const { child } = host;
+      const port = await host.ready();
+      child.stdin.write(nativeFrame({ kind: "hello", extensionId: "test", version: "0.9.2", protocolVersion: "1", userAgent: "Test/1" }));
+      ws = await openHostWebSocket(port, token);
+      const pending = new Promise((resolve, reject) => {
+        ws.addEventListener("message", (ev) => {
+          const msg = JSON.parse(String(ev.data));
+          if (msg.error) reject(new Error(msg.error.message));
+          else resolve(msg.result);
+        });
+        ws.addEventListener("close", () => reject(new Error("ws closed")));
       });
+      const requested = once(child.stdout, "data", { signal: AbortSignal.timeout(5_000) });
+      ws.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { expression: "1" } }));
+      await Promise.race([requested, pending.then(() => assert.fail("native request answered before EOF"))]);
+      // Write a 4-byte native frame header claiming 128 bytes, send only 12 bytes, then close stdin (mid-payload EOF).
+      const header = Buffer.alloc(4);
+      header.writeInt32LE(128, 0);
+      const partial = Buffer.from('{"kind":"res', "utf8");
+      const eofStart = performance.now();
+      child.stdin.write(Buffer.concat([header, partial]));
+      child.stdin.end();
+      await assert.rejects(pending, /closed/i);
+      const eofMs = performance.now() - eofStart;
+      assert.ok(eofMs < 500, `mid-payload native EOF should fail fast, took ${eofMs.toFixed(1)}ms`);
+      ws.close();
+      const exitCode = await waitForHostExit(host);
+      assert.equal(exitCode, 0, `native host must exit cleanly on mid-payload EOF, got ${exitCode}`);
+    } finally {
+      ws?.close();
+      await stopHost(host);
       fs.rmSync(root, { recursive: true, force: true });
     }
   },
@@ -1361,74 +1572,42 @@ test("Review/P1-6, P2-1 & P2-3: check-versions covers page-helpers.js, strict se
 
 test(
   "Review/P1-1 & P1-2: C# host cancels in-flight waits cleanly on abrupt WS disconnect and rejects post-EOF requests immediately",
-  { skip: !fs.existsSync(BUILT_HOST) ? "C# host not built" : false },
+  { skip: !fs.existsSync(BUILT_HOST) ? "C# host not built" : false, timeout: 30_000 },
   async () => {
-    const port = await freePort();
     const token = "host-p11-token";
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "raw-host-p11-"));
-    const exeName = `raw-chrome-bridge-p11${process.platform === "win32" ? ".exe" : ""}`;
-    const exe = path.join(root, exeName);
-    const srcDir = path.dirname(BUILT_HOST);
-    const srcName = path.basename(BUILT_HOST);
-    const srcStem = srcName.replace(/\.exe$/i, "");
-    for (const file of fs.readdirSync(srcDir)) {
-      if (!file.startsWith(srcStem)) continue;
-      const s = path.join(srcDir, file);
-      if (!fs.statSync(s).isFile()) continue;
-      const t = path.join(root, file === srcName ? exeName : file);
-      fs.copyFileSync(s, t);
-      if (file === srcName) { try { fs.chmodSync(t, 0o755); } catch { /* Windows */ } }
-    }
-    fs.writeFileSync(path.join(root, "chrome-bridge.json"), JSON.stringify({ version: 1, token, port }));
-    const child = spawn(exe, [], {
-      cwd: root,
-      windowsHide: true,
-      stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, RAW_HOME: root, RAW_BRIDGE_LOG: "0", RAW_BRIDGE_BROWSER: "chrome", DOTNET_ROLL_FORWARD: "Major" },
-    });
-
+    let host;
+    let ws;
     try {
-      const deadline = Date.now() + 15_000;
-      while (Date.now() < deadline) {
-        try {
-          const res = await fetch(`http://127.0.0.1:${port}/json/version`, {
-            headers: { "X-Raw-Bridge-Token": token },
-            signal: AbortSignal.timeout(1000),
-          });
-          if (res.ok) break;
-        } catch { /* retry */ }
-        await new Promise((r) => setTimeout(r, 50));
-      }
+      host = startHost(root, "p11", token, await freePort());
+      const { child } = host;
+      const port = await host.ready();
 
-      // Connect WS 1, send a 60s never-answered request, then abruptly close WS 1.
-      // Host must stay healthy, cancel the in-flight worker cleanly, and serve WS 2 immediately.
-      const ws1 = new WebSocket(`ws://127.0.0.1:${port}/devtools/page/101?token=${encodeURIComponent(token)}`);
-      await new Promise((res, rej) => { ws1.addEventListener("open", res, { once: true }); ws1.addEventListener("error", rej, { once: true }); });
-      ws1.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { expression: "1" }, timeoutMs: 60_000 }));
-      await new Promise((r) => setTimeout(r, 30));
-      ws1.close();
-      await new Promise((r) => setTimeout(r, 50));
+      // Close the socket with a 60s native request still in flight.
+      ws = await openHostWebSocket(port, token);
+      const requested = once(child.stdout, "data", { signal: AbortSignal.timeout(5_000) });
+      ws.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { expression: "1" }, timeoutMs: 60_000 }));
+      await requested;
+      const closed = once(ws, "close", { signal: AbortSignal.timeout(5_000) });
+      ws.close();
+      await closed;
 
       // Verify host responds cleanly on HTTP and exits quickly on stdin EOF (not stuck 60s on ws1's abandoned worker!).
-      const ver = await fetch(`http://127.0.0.1:${port}/json/version`, { headers: { "X-Raw-Bridge-Token": token } });
+      const ver = await fetch(`http://127.0.0.1:${port}/json/version`, {
+        headers: { "X-Raw-Bridge-Token": token },
+        signal: AbortSignal.timeout(5_000),
+      });
+      await ver.text();
       assert.equal(ver.status, 200);
 
       const exitStart = performance.now();
       child.stdin.end();
-      await new Promise((resolve, reject) => {
-        const t = setTimeout(() => reject(new Error("host hung after stdin EOF with abandoned WS request")), 3_000);
-        child.once("exit", () => { clearTimeout(t); resolve(); });
-      });
+      await waitForHostExit(host);
       const exitMs = performance.now() - exitStart;
       assert.ok(exitMs < 2_500, `host should exit promptly after EOF without waiting 60s, took ${exitMs.toFixed(1)}ms`);
     } finally {
-      try { child.stdin.end(); } catch { /* ignore */ }
-      try { child.kill(); } catch { /* ignore */ }
-      await new Promise((r) => {
-        if (child.exitCode !== null) return r();
-        const t = setTimeout(r, 1000);
-        child.once("exit", () => { clearTimeout(t); r(); });
-      });
+      ws?.close();
+      await stopHost(host);
       fs.rmSync(root, { recursive: true, force: true });
     }
   },

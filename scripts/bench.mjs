@@ -3,7 +3,7 @@
  * Reproducible zero-external-network benchmark suite for raw-browser (B1-B6).
  *
  * Usage:
- *   node scripts/bench.mjs [--json <out.json>]
+ *   node scripts/bench.mjs [--repo <built checkout>] [--json <out.json>]
  *
  * Isolated: uses only temp directories under os.tmpdir() and loopback sockets.
  * Never reads or modifies ~/.raw or any running user bridge/MCP process.
@@ -16,23 +16,21 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import vm from "node:vm";
 
-import {
-  claimTab,
-  ownedTabIds,
-  ownerOf,
-  pruneRegistry,
-  readRegistry,
-} from "./tab-owners.mjs";
-import { accessFor, readPermissions } from "./permissions.mjs";
-import * as rawBridgeMod from "./raw-bridge.mjs";
-
-const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const repoFlag = process.argv.indexOf("--repo");
+const REPO = path.resolve(repoFlag >= 0 ? process.argv[repoFlag + 1] : path.join(path.dirname(fileURLToPath(import.meta.url)), ".."));
+const [{ claimTab, ownedTabIds, ownerOf, pruneRegistry, readRegistry }, { accessFor, readPermissions }, rawBridgeMod] = await Promise.all([
+  import(pathToFileURL(path.join(REPO, "scripts/tab-owners.mjs"))),
+  import(pathToFileURL(path.join(REPO, "scripts/permissions.mjs"))),
+  import(pathToFileURL(path.join(REPO, "scripts/raw-bridge.mjs"))),
+]);
 const MCP_SCRIPT = path.join(REPO, "mcp", "raw-browser-mcp.mjs");
 const BRIDGE_SCRIPT = path.join(REPO, "scripts", "raw-bridge.mjs");
 const BRIDGE_CORE_PATH = path.join(REPO, "edge-bridge", "extension", "bridge-core.js");
+const HELPERS_SOURCE = fs.readFileSync(path.join(REPO, "dist/page-helpers.js"), "utf8");
+const HELPERS_VERSION = /\bHELPERS_VER\s*=\s*(['"])([^'"]+)\1/.exec(HELPERS_SOURCE)[2];
 const BUILT_HOST = path.join(
   REPO,
   "edge-bridge",
@@ -57,13 +55,14 @@ function summarize(samplesMs, totalWallMs = null, opsCount = null) {
   const n = sorted.length;
   const sum = sorted.reduce((acc, v) => acc + v, 0);
   const meanMs = n ? sum / n : 0;
-  const p50Ms = n ? sorted[Math.min(n - 1, Math.floor((n - 1) * 0.5))] : 0;
-  const p95Ms = n ? sorted[Math.min(n - 1, Math.floor((n - 1) * 0.95))] : 0;
+  const p50Ms = n ? sorted[Math.min(n - 1, Math.max(0, Math.ceil(n * 0.5) - 1))] : 0;
+  const p95Ms = n ? sorted[Math.min(n - 1, Math.max(0, Math.ceil(n * 0.95) - 1))] : 0;
   const wallMs = totalWallMs ?? sum;
   const count = opsCount ?? n;
   const opsPerSec = wallMs > 0 ? (count / wallMs) * 1000 : 0;
   return {
     count,
+    sampleCount: n,
     meanMs: Number(meanMs.toFixed(3)),
     p50Ms: Number(p50Ms.toFixed(3)),
     p95Ms: Number(p95Ms.toFixed(3)),
@@ -260,9 +259,9 @@ function startMockBridge(token) {
     if (urlPath === "/json/version") {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({
-        Browser: "RawChromeBridge/0.9.1",
+        Browser: "RawChromeBridge/0.9.2",
         "Protocol-Version": "1.3",
-        "Raw-Extension-Version": "0.9.1",
+        "Raw-Extension-Version": "0.9.2",
       }));
       return;
     }
@@ -324,8 +323,8 @@ function startMockBridge(token) {
       try {
         if (method === "Runtime.evaluate") {
           metrics.evalCalls++;
-          const expr = String(params.expression ?? "");
-          metrics.evalBytes += expr.length;
+          let expr = String(params.expression ?? "");
+          metrics.evalBytes += Buffer.byteLength(expr);
           const tab = tabs.get(pageTabId) ?? [...tabs.values()][0];
           if (!tab) return sendErr("tab not found");
 
@@ -334,13 +333,10 @@ function startMockBridge(token) {
             await new Promise((r) => setTimeout(r, Number(delayMatch[1])));
           }
 
-          if (expr.length > 4000 && expr.includes("__mai")) {
+          if (expr.includes(HELPERS_SOURCE)) {
             metrics.helpersInjections++;
-            const verMatch =
-              /__rawHelpersVer\s*=\s*(['"])([^'"]+)\1/.exec(expr) ??
-              /\bHELPERS_VER\s*=\s*(['"])([^'"]+)\1/.exec(expr);
-            tab._vm.installMockHelpers(verMatch ? verMatch[2] : undefined);
-            return sendReply({ result: { type: "string", value: "ready" } });
+            tab._vm.installMockHelpers(HELPERS_VERSION);
+            expr = expr.replace(HELPERS_SOURCE, "'ready'");
           }
 
           try {
@@ -568,7 +564,7 @@ async function benchB1B2() {
       tabIds.push(JSON.parse(r.content[0].text).tabId);
     }
 
-    const B2B_BATCHES = 3;
+    const B2B_BATCHES = 10;
     const b2bSamples = [];
     const b2bStart = performance.now();
     for (let b = 0; b < B2B_BATCHES; b++) {
@@ -588,8 +584,8 @@ async function benchB1B2() {
       callsPerBatch: 8,
     };
 
-    // B2c: Multi-tab concurrent zero-delay burst (4 tabs x 4 calls = 16 calls/batch, 5 batches)
-    const B2C_BATCHES = 5;
+    // B2c: Multi-tab concurrent zero-delay burst (4 tabs x 4 calls = 16 calls/batch, 20 batches)
+    const B2C_BATCHES = 20;
     const b2cSamples = [];
     const b2cStart = performance.now();
     for (let b = 0; b < B2C_BATCHES; b++) {
@@ -658,8 +654,9 @@ async function benchB3() {
     const client = hasClient ? rawBridgeMod.createBridgeClient({ browser: "chrome", env: { ...process.env, ...env } }) : null;
 
     const invoke = async (argv) => {
-      if (client) return await client.run(argv);
-      return await runBridgeCli(["--chrome", ...argv], env);
+      if (!client) return await runBridgeCli(["--chrome", ...argv], env);
+      const result = await client.run(argv);
+      if (!result.ok) throw new Error(`${argv[0]} failed: ${result.text}`);
     };
 
     const ops = [
@@ -672,7 +669,10 @@ async function benchB3() {
     ];
 
     // Warmup one full cycle
-    for (const argv of ops) await invoke(argv);
+    await invoke(ops[0]);
+    const coldEvalCalls = mock.metrics.evalCalls;
+    const coldEvalBytes = mock.metrics.evalBytes;
+    for (const argv of ops.slice(1)) await invoke(argv);
 
     mock.resetMetrics();
     const CYCLES = 10;
@@ -695,6 +695,8 @@ async function benchB3() {
         wsConnections: mock.metrics.wsConnections,
         evalCalls: mock.metrics.evalCalls,
         evalBytes: mock.metrics.evalBytes,
+        coldEvalCalls,
+        coldEvalBytes,
         helpersInjections: mock.metrics.helpersInjections,
       },
     };
@@ -870,7 +872,7 @@ async function spawnHostInstance(port, token) {
   child.stdin.write(nativeFrame({
     kind: "hello",
     extensionId: "bench",
-    version: "0.9.1",
+    version: "0.9.2",
     protocolVersion: "1",
     userAgent: "RawBench/1",
   }));
@@ -981,10 +983,11 @@ async function benchB5() {
     const holWall = performance.now() - holStart;
     b5a = summarize(fastLatencies, holWall, fastLatencies.length);
 
-    // B5b: Single WS concurrent burst (20 requests x 15ms each, 3 rounds)
+    // B5b: Single WS concurrent burst (20 requests x 15ms each, 10 rounds)
+    const B5B_ROUNDS = 10;
     const b5bSamples = [];
     const b5bStart = performance.now();
-    for (let r = 0; r < 3; r++) {
+    for (let r = 0; r < B5B_ROUNDS; r++) {
       const t0 = performance.now();
       await Promise.all(
         Array.from({ length: 20 }, (_, i) => conn.send("Runtime.evaluate", { delayMs: 15, seq: i })),
@@ -992,14 +995,15 @@ async function benchB5() {
       b5bSamples.push(performance.now() - t0);
     }
     const b5bWall = performance.now() - b5bStart;
-    b5b = summarize(b5bSamples, b5bWall, 3 * 20);
+    b5b = summarize(b5bSamples, b5bWall, B5B_ROUNDS * 20);
     conn.close();
 
-    // B5c: 4 WS connections x 10 concurrent 10ms requests (3 rounds)
+    // B5c: 4 WS connections x 10 concurrent 10ms requests (10 rounds)
+    const B5C_ROUNDS = 10;
     const conns = await Promise.all([1, 2, 3, 4].map((i) => openHostWs(port, token, String(100 + i))));
     const b5cSamples = [];
     const b5cStart = performance.now();
-    for (let r = 0; r < 3; r++) {
+    for (let r = 0; r < B5C_ROUNDS; r++) {
       const t0 = performance.now();
       await Promise.all(
         conns.flatMap((c) =>
@@ -1009,7 +1013,7 @@ async function benchB5() {
       b5cSamples.push(performance.now() - t0);
     }
     const b5cWall = performance.now() - b5cStart;
-    b5c = summarize(b5cSamples, b5cWall, 3 * 40);
+    b5c = summarize(b5cSamples, b5cWall, B5C_ROUNDS * 40);
     for (const c of conns) c.close();
   } finally {
     await host.cleanup();

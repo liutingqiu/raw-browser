@@ -5,6 +5,62 @@ follow Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-08
+
+### Changed
+
+- DOM snapshots and text locators reuse geometry and style reads within each
+  operation. Text locators extract each candidate's text once before sorting.
+  Visibility uses the element's computed visibility and checks display and
+  opacity along the composed tree, including assigned slots.
+- Direct CDP and the extension bridge combine helper installation and the first
+  operation into one evaluation. Direct CDP also combines mutation waits with
+  helper validation, shares accessibility enablement across concurrent calls
+  until CDP disables it, and decodes screenshots once.
+- The native host parses single-frame WebSocket requests from its receive
+  buffer, avoiding the outer `MemoryStream` and `ToArray` copy. Native-message
+  buffers return to the pool even if stdin closes partway through a payload.
+
+### Fixed
+
+- **Stale snapshot refs**: numeric element refs now expire when the original
+  element or its embedding iframe is removed or the frame navigates. Actions
+  return the existing element-not-found error instead of using stale geometry.
+- **Injected helper refresh**: synchronized the helper version so existing
+  pages load the updated reference validation on their next helper call.
+- **Same-origin iframe input** clips at nested viewports and applicable
+  overflow ancestors, maps the frame's content box, and checks the hit at
+  each frame boundary and the final element. `find` and `findAll` report
+  observable element boxes outside the viewport.
+- **Helper refresh** reinstalls and runs the operation when the in-page guard
+  reports a missing or stale version. CDP errors propagate after one attempt.
+
+### Paired benchmarks
+
+Four alternating pairs against `5b877e7` used the same runners and fixtures.
+Times are medians of the per-run means in milliseconds. The
+[full results](research/antigravity-browser-comparison.md#paired-benchmarks)
+include sample counts, nearest-rank p95s, and per-pair means.
+
+| Workload | `5b877e7` | `0.9.2` | Change |
+|---|---:|---:|---:|
+| Large DOM snapshot | 28.8505 | 12.2293 | −57.6% |
+| Viewport snapshot | 26.1048 | 7.6306 | −70.8% |
+| Text locator, selective query | 69.8328 | 14.5333 | −79.2% |
+| Text locator, broad query | 92.4503 | 13.7856 | −85.1% |
+| `waitForMutation`, already satisfied | 3.5635 | 2.3470 | −34.1% |
+| `waitForMutation`, observer then mutation | 10.7157 | 9.4880 | −11.5% |
+| Cold helper and snapshot | 8.1170 | 6.6574 | −18.0% |
+| Nested iframe click | 16.5660 | 16.5768 | +0.1% |
+| Screenshot | 49.8876 | 49.8116 | −0.2% |
+| B1 single-tool aggregate | 0.6260 | 1.0995 | +75.6% |
+| B3 warm pooled bridge helpers | 0.3145 | 0.4235 | +34.7% |
+| B5a single-WebSocket fast replies | 3.3530 | 3.9475 | +17.7% |
+
+The snapshot fixture produced the same 37,646-character output while top-level
+computed style reads fell from 34,834 to 2,439. The first bridge helper
+operation used 1 CDP evaluation, down from 3.
+
 ## [0.9.1] - 2026-12-08
 
 Stabilization and packaging release. For users upgrading from npm `0.7.0`, this
@@ -364,7 +420,8 @@ agent runtime that calls this server.
 - Strict TypeScript checking, a locked development toolchain, and full CLI protocol, setup, and permission smoke tests now gate publication.
 - Browser smoke testing uses a disposable profile and covers forms, iframes, downloads, screenshots, isolated spaces, cleanup, and CPU timeouts.
 
-[Unreleased]: https://github.com/liutingqiu/raw-browser/compare/v0.9.1...HEAD
+[Unreleased]: https://github.com/liutingqiu/raw-browser/compare/v0.9.2...HEAD
+[0.9.2]: https://github.com/liutingqiu/raw-browser/releases/tag/v0.9.2
 [0.9.1]: https://github.com/liutingqiu/raw-browser/releases/tag/v0.9.1
 [0.9.0]: https://github.com/liutingqiu/raw-browser/releases/tag/v0.9.0
 [0.7.0]: https://github.com/liutingqiu/raw-browser/releases/tag/v0.7.0

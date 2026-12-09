@@ -9,6 +9,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
+import vm from "node:vm";
 
 const repo = path.resolve(import.meta.dirname, "..");
 
@@ -84,6 +85,9 @@ function attachWsDecoder(socket, onMessage) {
 
 function startMockBridge(token) {
   let helpersInjected = false;
+  const helperSource = fs.readFileSync(path.join(repo, "dist", "page-helpers.js"), "utf8");
+  const window = {};
+  const context = vm.createContext({ window });
   const server = http.createServer((req, res) => {
     if (req.headers["x-raw-bridge-token"] !== token) {
       res.writeHead(401);
@@ -93,9 +97,9 @@ function startMockBridge(token) {
     if (req.url === "/json/version") {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({
-        Browser: "RawChromeBridge/0.9.1",
+        Browser: "RawChromeBridge/0.9.2",
         "Protocol-Version": "1.3",
-        "Raw-Extension-Version": "0.9.1",
+        "Raw-Extension-Version": "0.9.2",
       }));
       return;
     }
@@ -124,20 +128,13 @@ function startMockBridge(token) {
     );
     attachWsDecoder(socket, (raw) => {
       const msg = JSON.parse(raw);
-      const expr = String(msg.params?.expression ?? "");
-      let value = null;
-      if (expr.includes("typeof window.__mai")) {
-        value = helpersInjected;
-      } else if (expr.includes("__mai")) {
-        if (!helpersInjected && expr.length > 500) {
-          helpersInjected = true;
-          value = true;
-        } else {
-          value = "smoke text from packed dist helpers";
-        }
-      } else {
-        value = "ok";
+      let expr = String(msg.params?.expression ?? "");
+      if (expr.includes(helperSource)) {
+        helpersInjected = true;
+        window.__mai = { find: () => ({ innerText: "smoke text from packed dist helpers" }) };
+        expr = expr.replace(helperSource, "'ready'");
       }
+      const value = vm.runInContext(expr, context);
       socket.write(wsFrame(JSON.stringify({ id: msg.id, result: { result: { value } } })));
     });
   });
@@ -239,7 +236,7 @@ test("npm pack smoke: unpacked tarball runs raw-bridge (with dist/page-helpers.j
         });
 
       const init = await call("initialize", { protocolVersion: "2024-11-05" });
-      assert.equal(init.result.serverInfo.version, "0.9.1");
+      assert.equal(init.result.serverInfo.version, "0.9.2");
       assert.equal(typeof init.result.instructions, "string");
 
       const list = await call("tools/list");

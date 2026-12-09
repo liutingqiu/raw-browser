@@ -136,10 +136,10 @@ class Cdp {
       } catch {
         return;
       }
-      if (msg.id && this.pending.has(msg.id)) {
-        const p = this.pending.get(msg.id)!;
+      const p = msg.id ? this.pending.get(msg.id) : undefined;
+      if (p) {
         this.pending.delete(msg.id);
-        if (msg.error) p.reject(new Error(`${msg.error.message ?? "cdp error"} ${JSON.stringify(msg.error.data ?? "")}`.trim()));
+        if (msg.error) p.reject(Object.assign(new Error(`${msg.error.message ?? "cdp error"} ${JSON.stringify(msg.error.data ?? "")}`.trim()), { cdpCode: msg.error.code }));
         else p.resolve(msg.result);
         return;
       }
@@ -747,7 +747,7 @@ export async function getSpace(name: string): Promise<Space> {
  * ------------------------------------------------------------------ */
 
 const INSTALL = fs.readFileSync(new URL("./page-helpers.js", import.meta.url), "utf8");
-const PAGE_HELPERS_VERSION = /\bHELPERS_VER\s*=\s*(['"])([^'"]+)\1/.exec(INSTALL)?.[2] ?? "0.9.1";
+const PAGE_HELPERS_VERSION = /\bHELPERS_VER\s*=\s*(['"])([^'"]+)\1/.exec(INSTALL)?.[2] ?? "0.9.2";
 
 /* ------------------------------------------------------------------ *
  * key / mouse helpers
@@ -988,7 +988,7 @@ function describeDragTarget(target: DragTarget): string {
   return isDragPoint(target) ? `${Math.round(target.x)},${Math.round(target.y)}` : String(target);
 }
 
-class PageHandle {
+export class PageHandle {
   private cdp: Cdp;
   private wsUrl: string;
   private knownTargetIds: Set<string>;
@@ -998,6 +998,8 @@ class PageHandle {
   private netInFlight = 0;
   private lastNetworkAt = Date.now();
   private networkEnabled = false;
+  private accessibilityEnabled = false;
+  private accessibilityEnablePromise: Promise<void> | null = null;
   /** last known pointer position, so an interpolated move has an origin */
   private pointer: DragPoint | null = null;
 
@@ -1096,28 +1098,28 @@ class PageHandle {
     this.installed = true;
   }
 
-  private async evaluateWithHelpers(expression: string, timeoutMs = 30_000): Promise<any> {
+  private async evaluateWithHelpers(expression: string, timeoutMs = 30_000, awaitValue = false, retried = false): Promise<any> {
     if (!this.installed) {
-      await this.ensureHelpers();
-      return await this.evaluate(expression, timeoutMs);
+      const value = await this.evaluate(`(() => { ${INSTALL}; return (${expression}); })()`, timeoutMs);
+      this.installed = true;
+      return value;
     }
     const verLiteral = JSON.stringify(PAGE_HELPERS_VERSION);
-    const fused = `(() => { if (typeof window.__mai === 'undefined' || globalThis.__rawHelpersVer !== ${verLiteral}) return { __rawNeedHelpers: true }; return { __rawOk: true, value: (${expression}) }; })()`;
+    const fused = `(${awaitValue ? 'async ' : ''}() => { if (typeof window.__mai === 'undefined' || globalThis.__rawHelpersVer !== ${verLiteral}) return { __rawNeedHelpers: true }; return { __rawOk: true, value: ${awaitValue ? 'await ' : ''}(${expression}) }; })()`;
     const out = await this.evaluate(fused, timeoutMs);
     if (out && typeof out === "object" && out.__rawOk === true) {
       return out.value;
     }
-    if (out && typeof out === "object" && out.__rawNeedHelpers === true) {
+    if (!retried && out && typeof out === "object" && out.__rawNeedHelpers === true) {
       this.installed = false;
-      await this.ensureHelpers();
-      return await this.evaluate(expression, timeoutMs);
+      return await this.evaluateWithHelpers(expression, timeoutMs, awaitValue, true);
     }
     return out;
   }
 
-  private async elementBox(selector: number | string) {
+  private async elementBox(selector: number | string, forAction = true) {
     const box = await this.evaluateWithHelpers(
-      `(() => { const el = window.__mai.find(${JSON.stringify(selector)}); return el ? window.__mai.rect(el) : null; })()`,
+      `(() => { const el = window.__mai.find(${JSON.stringify(selector)}); return el ? window.__mai.rect(el${forAction ? "" : ", false"}) : null; })()`,
     );
     if (!box) throw new Error(`element not found: ${String(selector)}`);
     return box as { x: number; y: number; w: number; h: number };
@@ -1753,8 +1755,7 @@ class PageHandle {
   ) {
     const timeout = opts.timeout ?? 20_000;
     const state = opts.state ?? "visible";
-    await this.ensureHelpers();
-    const result = await this.evaluate(
+    const result = await this.evaluateWithHelpers(
       `(() => {
         const sel = ${JSON.stringify(selector)};
         const state = ${JSON.stringify(state)};
@@ -1774,13 +1775,15 @@ class PageHandle {
           const observer = new MutationObserver(() => {
             if (!check()) return;
             observer.disconnect();
+            clearTimeout(timer);
             resolve('matched');
           });
           observer.observe(root, { childList: true, subtree: true, attributes: true, characterData: true });
-          setTimeout(() => { observer.disconnect(); resolve(null); }, ${timeout});
+          const timer = setTimeout(() => { observer.disconnect(); resolve(null); }, ${timeout});
         });
       })()`,
       timeout + 5_000,
+      true,
     );
     if (result !== "matched") {
       throw new Error(`timed out after ${timeout}ms waiting for ${selector} to be ${state}`);
@@ -1896,7 +1899,7 @@ class PageHandle {
     const format = opts.format ?? "png";
     let clip = opts.clip;
     if (opts.element !== undefined) {
-      const box = await this.elementBox(opts.element);
+      const box = await this.elementBox(opts.element, false);
       clip = {
         x: box.x - box.w / 2,
         y: box.y - box.h / 2,
@@ -1912,12 +1915,13 @@ class PageHandle {
       captureBeyondViewport: opts.fullPage === true || clip !== undefined,
     });
     const data = r.data as string;
-    const bytes = Buffer.from(data, "base64").length;
+    const buffer = Buffer.from(data, "base64");
+    const bytes = buffer.length;
     const file = path.resolve(
       opts.path ?? path.join(DOWNLOAD_DIR, `screenshot-${new Date().toISOString().replace(/[:.]/g, "-")}.${format === "jpeg" ? "jpg" : "png"}`),
     );
     ensureDir(path.dirname(file));
-    fs.writeFileSync(file, Buffer.from(data, "base64"));
+    fs.writeFileSync(file, buffer);
 
     const mime = format === "jpeg" ? "image/jpeg" : "image/png";
     let attached = false;
@@ -2083,6 +2087,10 @@ class PageHandle {
 
   /** raw CDP escape hatch */
   cdpSend(method: string, params: Record<string, unknown> = {}): Promise<any> {
+    if (method === "Accessibility.disable") {
+      this.accessibilityEnabled = false;
+      this.accessibilityEnablePromise = null;
+    }
     return this.cdp.send(method, params);
   }
 
@@ -2255,21 +2263,39 @@ class PageHandle {
    * that are far more stable than CSS classes.
    */
   async axSnapshot(opts: { max?: number; interestingOnly?: boolean } = {}) {
-    await this.cdp.send("Accessibility.enable");
+    if (!this.accessibilityEnabled) {
+      if (!this.accessibilityEnablePromise) {
+        const pending = this.cdp.send("Accessibility.enable").then(() => {
+          if (this.accessibilityEnablePromise === pending) {
+            this.accessibilityEnabled = true;
+            this.accessibilityEnablePromise = null;
+          }
+        }).catch((error) => {
+          if (this.accessibilityEnablePromise === pending) {
+            this.accessibilityEnablePromise = null;
+          }
+          throw error;
+        });
+        this.accessibilityEnablePromise = pending;
+      }
+      await this.accessibilityEnablePromise;
+    }
     const { nodes } = (await this.cdp.send("Accessibility.getFullAXTree", {}, 30_000)) as { nodes?: any[] };
-    const max = Math.max(1, Math.min(Number(opts.max) || 500, 5000));
+    const max = Math.trunc(Math.max(1, Math.min(Number(opts.max) || 500, 5000)));
     const interest = opts.interestingOnly !== false;
-    return (nodes ?? [])
-      .filter((node) => !node.ignored)
-      .filter((node) => !interest || node.role?.value !== "generic")
-      .slice(0, max)
-      .map((node) => ({
+    const out = [];
+    for (const node of nodes ?? []) {
+      if (node.ignored || (interest && node.role?.value === "generic")) continue;
+      out.push({
         role: node.role?.value ?? "",
         name: node.name?.value ?? "",
         description: node.description?.value ?? "",
         value: node.value?.value,
         nodeId: node.nodeId,
-      }));
+      });
+      if (out.length >= max) break;
+    }
+    return out;
   }
 
   /** inject a stylesheet into a tab (this tab by default) */

@@ -550,7 +550,7 @@ export function createBridgeClient({
       pending.delete(message.id);
       clearTimeout(entry.timer);
       if (entry.cleanupAbort) entry.cleanupAbort();
-      if (message.error) entry.reject(new Error(message.error.message ?? JSON.stringify(message.error)));
+      if (message.error) entry.reject(Object.assign(new Error(message.error.message ?? JSON.stringify(message.error)), { cdpCode: message.error.code }));
       else entry.resolve(message.result);
     });
 
@@ -813,12 +813,20 @@ export function createBridgeClient({
    * Execute an expression that depends on `window.__mai`.
    * On a warm channel where helpers were already verified/installed, folds the
    * sentinel check and expression into a single CDP round-trip; if the document
-   * navigated or changed context, transparently re-injects and retries once.
+   * navigated and dropped the helper sentinel, transparently re-injects once.
    */
-  async function evalWithHelpers(channel, bodyExpr, ctx = {}) {
+  async function evalWithHelpers(channel, bodyExpr, ctx = {}, retried = false) {
     if (!channel.helpersInstalled) {
-      await ensureHelpers(channel, ctx);
-      return await evaluateChannel(channel, bodyExpr, ctx);
+      const combined = `(() => { ${getHelpersSource()}; return (${bodyExpr}); })()`;
+      const result = await channel.send(
+        "Runtime.evaluate",
+        { expression: combined, returnByValue: true, awaitPromise: true, userGesture: true },
+        ctx.timeoutMs,
+        ctx.signal,
+      );
+      if (result?.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text ?? "evaluation failed");
+      channel.helpersInstalled = true;
+      return result?.result?.value;
     }
     const verLiteral = JSON.stringify(PAGE_HELPERS_VERSION);
     const fused = `(() => { if (typeof window.__mai === 'undefined' || globalThis.__rawHelpersVer !== ${verLiteral}) return { __rawNeedHelpers: true }; return { __rawOk: true, value: (${bodyExpr}) }; })()`;
@@ -840,11 +848,10 @@ export function createBridgeClient({
     if (out && typeof out === "object" && out.__rawOk === true) {
       return out.value;
     }
-    // Context changed / navigated or mock responded directly without sentinel wrapper.
-    if (out && typeof out === "object" && out.__rawNeedHelpers === true) {
+    // Document navigated and dropped the helper sentinel (or mock responded directly).
+    if (!retried && out && typeof out === "object" && out.__rawNeedHelpers === true) {
       channel.helpersInstalled = false;
-      await ensureHelpers(channel, ctx);
-      return await evaluateChannel(channel, bodyExpr, ctx);
+      return await evalWithHelpers(channel, bodyExpr, ctx, true);
     }
     return out;
   }

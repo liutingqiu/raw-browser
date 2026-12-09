@@ -3,7 +3,7 @@
  * Kept in a real .js file so regex escapes are not mangled by template literals.
  */
 (() => {
-  const HELPERS_VER = '0.9.1';
+  const HELPERS_VER = '0.9.2';
   if (window.__mai && globalThis.__rawHelpersVer === HELPERS_VER) return 'ready';
 
   const textOf = (el) => {
@@ -19,30 +19,67 @@
     ].join(' ').replace(/\s+/g, ' ').trim();
   };
 
-  const visible = (el) => {
-    const r = el.getBoundingClientRect();
-    if (r.width < 1 || r.height < 1) return false;
-    const view = el.ownerDocument && el.ownerDocument.defaultView;
-    const s = (view || window).getComputedStyle(el);
-    if (s.visibility === 'hidden' || s.visibility === 'collapse' || s.display === 'none' || Number(s.opacity) === 0) return false;
-    // Ancestors can hide a child that still has a non-zero box. Walk up,
-    // crossing a shadow boundary through the host element.
-    let node = el.parentElement || (el.parentNode && el.parentNode.host) || null;
-    while (node && node.nodeType === 1) {
-      const parentStyle = (view || window).getComputedStyle(node);
-      if (parentStyle.display === 'none' || parentStyle.visibility === 'hidden' || parentStyle.visibility === 'collapse' || Number(parentStyle.opacity) === 0) {
-        return false;
-      }
-      node = node.parentElement || (node.parentNode && node.parentNode.host) || null;
-    }
-    let win = el.ownerDocument && el.ownerDocument.defaultView;
-    while (win && win !== window) {
-      const frame = win.frameElement;
-      if (!frame || !visible(frame)) return false;
-      win = frame.ownerDocument && frame.ownerDocument.defaultView;
-    }
-    return true;
+  const composedParentOf = (node) => {
+    if (node.assignedSlot) return node.assignedSlot;
+    if (node.parentElement) return node.parentElement;
+    return node.parentNode?.host || null;
   };
+
+  // A reader lives for one synchronous operation only: styles/boxes must never
+  // survive a user action or a page mutation. Shared ancestors are read once.
+  const visibilityReader = () => {
+    const ancestorHidden = new Map();
+    const boxes = new Map();
+    const frames = new Map();
+    const box = (el) => {
+      if (!boxes.has(el)) boxes.set(el, el.getBoundingClientRect());
+      return boxes.get(el);
+    };
+    const styleOf = (el) => {
+      const view = el.ownerDocument && el.ownerDocument.defaultView;
+      return (view || window).getComputedStyle(el);
+    };
+    const hiddenByAncestor = (start) => {
+      const path = [];
+      let node = start;
+      while (node && node.nodeType === 1 && !ancestorHidden.has(node)) {
+        path.push(node);
+        node = composedParentOf(node);
+      }
+      let hidden = !!(node && ancestorHidden.get(node) === true);
+      for (let i = path.length - 1; i >= 0; i--) {
+        const item = path[i];
+        if (!hidden) {
+          const s = styleOf(item);
+          hidden = s.display === 'none' || Number(s.opacity) === 0;
+        }
+        ancestorHidden.set(item, hidden);
+      }
+      return !!(start && ancestorHidden.get(start) === true);
+    };
+    const styled = (el) => {
+      const own = styleOf(el);
+      if (own.visibility === 'hidden' || own.visibility === 'collapse') return false;
+      if (own.display === 'none' || Number(own.opacity) === 0) return false;
+      return !hiddenByAncestor(composedParentOf(el));
+    };
+    const visible = (el) => {
+      const r = box(el);
+      if (r.width < 1 || r.height < 1) return false;
+      if (!styled(el)) return false;
+      let win = el.ownerDocument && el.ownerDocument.defaultView;
+      while (win && win !== window) {
+        const frame = win.frameElement;
+        if (!frame) return false;
+        if (!frames.has(frame)) frames.set(frame, visible(frame));
+        if (!frames.get(frame)) return false;
+        win = frame.ownerDocument && frame.ownerDocument.defaultView;
+      }
+      return true;
+    };
+    return { visible, box };
+  };
+  const visible = (el) => visibilityReader().visible(el);
 
   const INTERACTIVE =
     'a,button,input,textarea,select,[role=button],[role=link],[role=checkbox],[role=tab],[role=textbox],[onclick],[contenteditable=true]';
@@ -77,8 +114,10 @@
   /** top document plus every reachable same-origin frame document */
   const documents = () => {
     const out = [];
+    const seen = new Set();
     const visit = (doc) => {
-      if (!doc || out.includes(doc)) return;
+      if (!doc || seen.has(doc)) return;
+      seen.add(doc);
       out.push(doc);
       let frames = [];
       try {
@@ -128,10 +167,33 @@
   /** element references handed out by snapshot(), kept out of the DOM */
   const refs = new Map();
 
+  // A node can still be connected to a document whose iframe was removed or
+  // navigated. Validate the entire embedding chain before using its geometry.
+  const refConnected = (el) => {
+    if (!el.isConnected) return false;
+    try {
+      let doc = el.ownerDocument;
+      while (doc && doc !== document) {
+        const frame = doc.defaultView && doc.defaultView.frameElement;
+        if (!frame || !frame.isConnected || frame.contentDocument !== doc) return false;
+        doc = frame.ownerDocument;
+      }
+      return doc === document;
+    } catch {
+      // A frame may have navigated across origins since the last snapshot.
+      return false;
+    }
+  };
+
   /** every locator syntax: number | css | css= | xpath= | text= | :has-text() | role= */
   const findAll = (sel) => {
     if (typeof sel === 'number' || (typeof sel === 'string' && /^\d+$/.test(sel.trim()) && !sel.includes('='))) {
-      const el = refs.get(Number(sel));
+      const index = Number(sel);
+      const el = refs.get(index);
+      if (el && !refConnected(el)) {
+        refs.delete(index);
+        return [];
+      }
       return el ? [el] : [];
     }
     if (sel === undefined || sel === null || sel === '') return [];
@@ -153,13 +215,18 @@
     if (needle !== null) {
       const lower = needle.toLowerCase();
       if (!lower) return [];
+      const { visible } = visibilityReader();
       return queryAll(TEXTY)
-        .filter((el) => visible(el) && textOf(el).toLowerCase().includes(lower))
-        .sort((a, b) => textOf(a).length - textOf(b).length);
+        .filter(visible)
+        .map((el) => ({ el, text: textOf(el) }))
+        .filter((item) => item.text.toLowerCase().includes(lower))
+        .sort((a, b) => a.text.length - b.text.length)
+        .map((item) => item.el);
     }
 
     const roleMatch = ROLE_RE.exec(s);
     if (roleMatch) {
+      const { visible } = visibilityReader();
       const role = roleMatch[1].toLowerCase();
       const name = (roleMatch[2] || '').toLowerCase();
       return queryAll(roleSelector(role)).filter(
@@ -176,7 +243,91 @@
 
   const find = (sel) => findAll(sel)[0] || null;
 
-  const absoluteRect = (el, scroll) => {
+  const isFixedContainingBlock = (style) => {
+    if (style.transform && style.transform !== 'none') return true;
+    if (style.perspective && style.perspective !== 'none') return true;
+    if (style.filter && style.filter !== 'none') return true;
+    if (style.backdropFilter && style.backdropFilter !== 'none') return true;
+    if (style.rotate && style.rotate !== 'none') return true;
+    if (style.scale && style.scale !== 'none') return true;
+    if (style.translate && style.translate !== 'none') return true;
+    if (style.contain && /\b(paint|layout|strict|content)\b/.test(style.contain)) return true;
+    if (style.contentVisibility === 'auto') return true;
+    if (style.willChange && /(?:^|,\s*)(transform|translate|rotate|scale|perspective|filter|backdrop-filter|contain|content-visibility)(?:,|$)/.test(style.willChange)) return true;
+    return false;
+  };
+
+  const assertAxisAlignedStyle = (style) => {
+    if (!style) return;
+    const transform = style.transform;
+    if (transform && transform !== 'none') {
+      const m = /^matrix\(([^)]+)\)$/.exec(transform);
+      const values = m ? m[1].split(',').map(Number) : [];
+      if (values.length !== 6 || !values.every(Number.isFinite) || values[0] <= 0 || values[3] <= 0 || Math.abs(values[1]) > 1e-7 || Math.abs(values[2]) > 1e-7) {
+        throw new Error('cannot safely target an iframe with a non-axis-aligned transform');
+      }
+    }
+    if ((style.rotate && style.rotate !== 'none' && !/^0(?:deg|rad|turn)?$/.test(style.rotate)) || (style.perspective && style.perspective !== 'none')) {
+      throw new Error('cannot safely target an iframe with a non-axis-aligned transform');
+    }
+    if (style.scale && style.scale !== 'none' && style.scale.split(/\s+/).some((n) => !(parseFloat(n) > 0))) {
+      throw new Error('cannot safely target an iframe with a reflected transform');
+    }
+  };
+
+  const clipByAncestors = (target, rect, view, checkTransforms) => {
+    let { left, top, right, bottom } = rect;
+    const targetStyle = view.getComputedStyle(target);
+    if (checkTransforms) assertAxisAlignedStyle(targetStyle);
+    let position = targetStyle.position;
+    for (let node = composedParentOf(target); node?.nodeType === 1; node = composedParentOf(node)) {
+      const style = view.getComputedStyle(node);
+      if (style.display === 'contents') continue;
+      if (checkTransforms) assertAxisAlignedStyle(style);
+      const positioned = style.position && style.position !== 'static';
+      if (position === 'fixed' && !isFixedContainingBlock(style)) continue;
+      if (position === 'absolute' && !positioned && !isFixedContainingBlock(style)) continue;
+      // A positioned ancestor can itself escape the overflow of intervening boxes.
+      position = style.position;
+      const clipX = /^(hidden|clip|scroll|auto)$/.test(style.overflowX || style.overflow || '');
+      const clipY = /^(hidden|clip|scroll|auto)$/.test(style.overflowY || style.overflow || '');
+      if (!clipX && !clipY) continue;
+      const nr = node.getBoundingClientRect();
+      const nx = node.offsetWidth ? nr.width / node.offsetWidth : 1;
+      const ny = node.offsetHeight ? nr.height / node.offsetHeight : 1;
+      if (clipX) {
+        left = Math.max(left, nr.left + (node.clientLeft || 0) * nx);
+        right = Math.min(right, nr.left + ((node.clientLeft || 0) + node.clientWidth) * nx);
+      }
+      if (clipY) {
+        top = Math.max(top, nr.top + (node.clientTop || 0) * ny);
+        bottom = Math.min(bottom, nr.top + ((node.clientTop || 0) + node.clientHeight) * ny);
+      }
+    }
+    return { left, top, right, bottom };
+  };
+
+  const matchesHitTarget = (hit, target) => {
+    for (let node = hit; node; node = composedParentOf(node)) {
+      if (node === target) return true;
+    }
+    return false;
+  };
+
+  const deepElementFromPoint = (root, x, y) => {
+    if (!root || typeof root.elementFromPoint !== 'function') return null;
+    let hit = root.elementFromPoint(x, y);
+    const seen = new Set();
+    while (hit && hit.shadowRoot && !seen.has(hit)) {
+      seen.add(hit);
+      const inner = typeof hit.shadowRoot.elementFromPoint === 'function' ? hit.shadowRoot.elementFromPoint(x, y) : null;
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    return hit;
+  };
+
+  const absoluteRect = (el, scroll, forAction) => {
     const frames = [];
     let owner = el.ownerDocument && el.ownerDocument.defaultView;
     while (owner && owner !== window) {
@@ -192,18 +343,70 @@
     const r = el.getBoundingClientRect();
     let left = r.left;
     let top = r.top;
+    let right = r.right === undefined ? r.left + r.width : r.right;
+    let bottom = r.bottom === undefined ? r.top + r.height : r.bottom;
+    const layers = [];
+    const elView = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+    if (forAction && frames.length) {
+      ({ left, top, right, bottom } = clipByAncestors(el, { left, top, right, bottom }, elView, false));
+    }
     let win = el.ownerDocument && el.ownerDocument.defaultView;
     while (win && win !== window) {
       const frame = win.frameElement;
       if (!frame) break;
+      const view = (frame.ownerDocument && frame.ownerDocument.defaultView) || window;
+      const frameStyle = view.getComputedStyle(frame);
       const fr = frame.getBoundingClientRect();
-      left += fr.left;
-      top += fr.top;
+      const sx = frame.offsetWidth ? fr.width / frame.offsetWidth : 1;
+      const sy = frame.offsetHeight ? fr.height / frame.offsetHeight : 1;
+      const padLeft = parseFloat(frameStyle && frameStyle.paddingLeft) || 0;
+      const padTop = parseFloat(frameStyle && frameStyle.paddingTop) || 0;
+      const ox = fr.left + ((frame.clientLeft || 0) + padLeft) * sx;
+      const oy = fr.top + ((frame.clientTop || 0) + padTop) * sy;
+      if (forAction) {
+        if (Number.isFinite(win.innerWidth)) {
+          left = Math.max(0, left); right = Math.min(win.innerWidth, right);
+          top = Math.max(0, top); bottom = Math.min(win.innerHeight, bottom);
+        }
+        layers.push({ frame, ox, oy, sx, sy, parentDoc: frame.ownerDocument });
+      }
+      left = ox + left * sx; right = ox + right * sx;
+      top = oy + top * sy; bottom = oy + bottom * sy;
+      if (forAction) {
+        ({ left, top, right, bottom } = clipByAncestors(frame, { left, top, right, bottom }, view, true));
+      }
       win = frame.ownerDocument && frame.ownerDocument.defaultView;
     }
-    return { x: left + r.width / 2, y: top + r.height / 2, w: r.width, h: r.height };
+    if (forAction && frames.length) {
+      if (Number.isFinite(window.innerWidth)) {
+        left = Math.max(0, left); right = Math.min(window.innerWidth, right);
+        top = Math.max(0, top); bottom = Math.min(window.innerHeight, bottom);
+      }
+      if (right <= left || bottom <= top) throw new Error('iframe target is fully clipped');
+      let px = (left + right) / 2;
+      let py = (top + bottom) / 2;
+      for (let i = layers.length - 1; i >= 0; i--) {
+        const layer = layers[i];
+        if (layer.parentDoc && typeof layer.parentDoc.elementFromPoint === 'function') {
+          const outerHit = deepElementFromPoint(layer.parentDoc, px, py);
+          if (outerHit !== layer.frame) {
+            throw new Error('iframe target is occluded or not hit-testable at computed coordinates');
+          }
+        }
+        px = (px - layer.ox) / layer.sx;
+        py = (py - layer.oy) / layer.sy;
+      }
+      const innerDoc = el.ownerDocument;
+      if (innerDoc && typeof innerDoc.elementFromPoint === 'function') {
+        const innerHit = deepElementFromPoint(innerDoc, px, py);
+        if (!matchesHitTarget(innerHit, el)) {
+          throw new Error('iframe target is occluded or not hit-testable at computed coordinates');
+        }
+      }
+    }
+    return { x: (left + right) / 2, y: (top + bottom) / 2, w: right - left, h: bottom - top };
   };
-  const rect = (el) => absoluteRect(el, true);
+  const rect = (el, forAction = true) => absoluteRect(el, true, forAction);
 
   /** interactive elements from a document and its same-origin frames/shadow roots */
   const collect = (root, out) => {
@@ -243,10 +446,11 @@
     const max = Math.max(1, Math.min(Number(opts.max) || 400, 2000));
     const root = opts.root ? document.querySelector(opts.root) : null;
     if (opts.root && !root) return '(snapshot root not found: ' + opts.root + ')';
+    const { visible, box } = visibilityReader();
 
     const inViewport = (el) => {
       if (scope !== 'viewport') return true;
-      const r = el.getBoundingClientRect();
+      const r = box(el);
       return r.bottom > 0 && r.top < window.innerHeight && r.right > 0 && r.left < window.innerWidth;
     };
 
@@ -291,7 +495,7 @@
     href: el.href || undefined,
     visible: visible(el),
     box: (() => {
-      const r = absoluteRect(el, false);
+      const r = absoluteRect(el, false, false);
       // x/y stay center points (what mouseMove/click expect); left/top are
       // the unambiguous corners.
       return {

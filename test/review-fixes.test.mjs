@@ -76,9 +76,9 @@ test("paths: prefers the current profile name on a fresh install", () => {
  * ------------------------------------------------------------------ */
 
 test("installer: falls back to the latest release when the version is unpublished", () => {
-  const urls = releaseAssetUrls("https://github.com/o/r/releases/download", "0.9.1", "host.tar.gz");
+  const urls = releaseAssetUrls("https://github.com/o/r/releases/download", "0.9.2", "host.tar.gz");
   assert.deepEqual(urls, [
-    "https://github.com/o/r/releases/download/v0.9.1/host.tar.gz",
+    "https://github.com/o/r/releases/download/v0.9.2/host.tar.gz",
     "https://github.com/o/r/releases/latest/download/host.tar.gz",
   ]);
   assert.deepEqual(releaseAssetUrls("https://x/download/", "1.0.0", "a.zip"), [

@@ -1729,7 +1729,7 @@ async function handle(message) {
     const result = {
       protocolVersion: params?.protocolVersion || "2024-11-05",
       capabilities: { tools: {} },
-      serverInfo: { name: "raw-browser", version: "0.9.1" },
+      serverInfo: { name: "raw-browser", version: "0.9.2" },
     };
     if (instructionsEnabled()) result.instructions = SERVER_INSTRUCTIONS;
     reply(id, result);

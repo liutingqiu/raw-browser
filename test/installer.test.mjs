@@ -101,16 +101,16 @@ test("the installer keeps one stable host path per browser", () => {
 
 test("installer fallback URLs do not duplicate /download/ for GitHub Releases", () => {
   assert.deepEqual(
-    releaseAssetUrls(DEFAULT_RELEASE_BASE, "0.9.1", "raw-bridge-host-linux-x64.tar.gz"),
+    releaseAssetUrls(DEFAULT_RELEASE_BASE, "0.9.2", "raw-bridge-host-linux-x64.tar.gz"),
     [
-      "https://github.com/liutingqiu/raw-browser/releases/download/v0.9.1/raw-bridge-host-linux-x64.tar.gz",
+      "https://github.com/liutingqiu/raw-browser/releases/download/v0.9.2/raw-bridge-host-linux-x64.tar.gz",
       "https://github.com/liutingqiu/raw-browser/releases/latest/download/raw-bridge-host-linux-x64.tar.gz",
     ],
   );
   assert.deepEqual(
-    releaseAssetUrls(DEFAULT_RELEASE_BASE, "0.9.1", "SHA256SUMS.txt"),
+    releaseAssetUrls(DEFAULT_RELEASE_BASE, "0.9.2", "SHA256SUMS.txt"),
     [
-      "https://github.com/liutingqiu/raw-browser/releases/download/v0.9.1/SHA256SUMS.txt",
+      "https://github.com/liutingqiu/raw-browser/releases/download/v0.9.2/SHA256SUMS.txt",
       "https://github.com/liutingqiu/raw-browser/releases/latest/download/SHA256SUMS.txt",
     ],
   );
