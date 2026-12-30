@@ -106,7 +106,7 @@ export function verifyHostArchive(file, rid) {
 export function verifyPackageArchive(file, version) {
   const files = readTarGz(fs.readFileSync(file));
   for (const name of files.keys()) if (!name.startsWith("package/") || name.startsWith("package/src/")) fail("unexpected npm archive member: " + name);
-  for (const name of ["package.json", "dist/browser.js", "dist/browser-cli.js", "dist/page-helpers.js", "scripts/raw-bridge.mjs", "scripts/tab-owners.mjs", "scripts/permissions.mjs", "scripts/install-edge-bridge.mjs", "scripts/install-edge-bridge.ps1", "scripts/verify-release-assets.mjs", "mcp/raw-browser-mcp.mjs", "mcp/page-script.mjs", "mcp/page-script-worker.mjs", "edge-bridge/extension/manifest.json"]) {
+  for (const name of ["package.json", "dist/browser.js", "dist/browser-cli.js", "dist/page-helpers.js", "scripts/raw-bridge.mjs", "scripts/tab-owners.mjs", "scripts/permissions.mjs", "scripts/install-edge-bridge.mjs", "scripts/install-edge-bridge.ps1", "scripts/verify-release-assets.mjs", "mcp/raw-browser-mcp.mjs", "mcp/page-script.mjs", "mcp/page-script-worker.mjs", "mcp/subprocess.mjs", "edge-bridge/extension/manifest.json"]) {
     if (!files.get("package/" + name)?.length) fail("missing npm runtime file: " + name);
   }
   const manifest = JSON.parse(files.get("package/package.json").toString("utf8"));

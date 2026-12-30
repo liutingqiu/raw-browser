@@ -9,6 +9,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { mcpClient } from "../test-support/mcp-client.mjs";
+import { identityBridge } from "../test-support/identity-bridge.mjs";
 import vm from "node:vm";
 
 const repo = path.resolve(import.meta.dirname, "..");
@@ -185,6 +186,9 @@ test("npm pack smoke: unpacked tarball runs raw-bridge (with dist/page-helpers.j
     // Must not contain src/ or bulky dev assets/scripts.
     assert.equal(fs.existsSync(path.join(pkgRoot, "src")), false, "tarball must not ship src/");
     assert.equal(fs.existsSync(path.join(pkgRoot, "dist", "page-helpers.js")), true);
+    for (const file of ["page-script.mjs", "page-script-worker.mjs", "subprocess.mjs"]) {
+      assert.equal(fs.existsSync(path.join(pkgRoot, "mcp", file)), true, "packed MCP runtime is missing " + file);
+    }
     assert.equal(fs.existsSync(path.join(pkgRoot, "assets", "demo.gif")), false);
     assert.equal(fs.existsSync(path.join(pkgRoot, "assets", "demo.mp4")), false);
     assert.equal(fs.existsSync(path.join(pkgRoot, "scripts", "build.mjs")), false);
@@ -233,6 +237,48 @@ test("npm pack smoke: unpacked tarball runs raw-bridge (with dist/page-helpers.j
       assert.equal(list.result.tools.length, 27);
     } finally {
       await mcp.close();
+    }
+
+    // Exercise worker URL resolution and both bundled dispatch paths from the
+    // extracted package; initialization alone never opens a page-script worker.
+    for (const subprocess of [false, true]) {
+      const fixtureHome = path.join(work, "packed-script-" + subprocess);
+      const fixture = await identityBridge("packed-profile");
+      let client;
+      try {
+        fs.mkdirSync(path.join(fixtureHome, "browser-profiles"), { recursive: true });
+        fs.writeFileSync(path.join(fixtureHome, "chrome-bridge.json"), JSON.stringify({ token: fixture.state.token, port: fixture.port }));
+        fs.writeFileSync(path.join(fixtureHome, "chrome-sessions.json"), JSON.stringify({ sessions: [{
+          pid: process.pid, port: fixture.port, profileId: fixture.state.profileId, bridgeEpoch: fixture.state.epoch,
+        }] }));
+        fs.writeFileSync(path.join(fixtureHome, "browser-profiles", "current.json"), JSON.stringify({
+          mode: "chrome-extension", account: fixture.state.profileId,
+        }));
+        client = mcpClient(path.join(pkgRoot, "mcp", "raw-browser-mcp.mjs"), {
+          ...env, RAW_HOME: fixtureHome, RAW_CLI: "", RAW_BROWSER_PORT: "", RAW_BROWSER_ACCOUNT: "",
+          RAW_BRIDGE_CONFIG: "", RAW_TAB_OWNERS_FILE: "", RAW_PERMISSIONS_FILE: path.join(fixtureHome, "permissions.json"),
+          RAW_MCP_SUBPROCESS: subprocess ? "1" : "0",
+        });
+        await client.call("initialize");
+        const claim = await client.tool("raw_claim", { label: "packed-worker", tabId: "1" });
+        assert.equal(claim.isError, false, claim.text);
+        const constant = await client.tool("raw_run", { code: "return 42;" });
+        assert.equal(constant.isError, false, constant.text);
+        assert.equal(constant.text, "returned: 42");
+        const pageRpc = await client.tool("raw_run", { code: "return await page.url();" });
+        assert.equal(pageRpc.isError, false, pageRpc.text);
+        assert.equal(pageRpc.text, "returned: https://packed-profile.test/");
+        const loop = await client.tool("raw_run", { code: "for (;;) {}", timeoutMs: 150 });
+        assert.equal(loop.isError, true, loop.text);
+        assert.match(loop.text, /exceeded 150ms/);
+        assert.deepEqual((await client.call("ping")).result, {}, "CPU deadline must leave packed MCP responsive");
+        const afterDeadline = await client.tool("raw_run", { code: "return 43;" });
+        assert.equal(afterDeadline.isError, false, afterDeadline.text);
+        assert.equal(afterDeadline.text, "returned: 43");
+      } finally {
+        await client?.close();
+        await fixture.close();
+      }
     }
   } finally {
     await mock.close();
