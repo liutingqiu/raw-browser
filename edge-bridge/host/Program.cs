@@ -139,16 +139,18 @@ var browserSlug = isChrome ? "raw-chrome" : "raw-edge";
 app.MapGet("/json/version", (HttpContext context) =>
 {
     if (!Authorized(context)) return Results.Unauthorized();
+    var state = native.Describe();
     return Results.Json(new JsonObject {
         ["Browser"] = browserName,
         ["Protocol-Version"] = "1.3",
-        ["Raw-Extension-Version"] = native.ExtensionVersion,
-        ["Raw-Extension-Protocol"] = native.ExtensionProtocol ?? "",
+        ["Raw-Extension-Version"] = state.ExtensionVersion,
+        ["Raw-Extension-Protocol"] = state.ExtensionProtocol ?? "",
         ["Raw-Bridge-Epoch"] = bridgeEpoch,
-        ["Raw-Ready"] = native.Ready,
-        ["Raw-Profile-Id"] = native.ProfileId ?? "",
-        ["Raw-Account"] = native.AccountEmail ?? "",
-        ["User-Agent"] = native.ExtensionUserAgent ?? "",
+        ["Raw-Ready"] = state.Ready,
+        ["Raw-Capabilities"] = state.Capabilities,
+        ["Raw-Profile-Id"] = state.ProfileId ?? "",
+        ["Raw-Account"] = state.AccountEmail ?? "",
+        ["User-Agent"] = state.ExtensionUserAgent ?? "",
         ["V8-Version"] = "",
         ["WebKit-Version"] = "",
         ["webSocketDebuggerUrl"] = $"ws://127.0.0.1:{port}/devtools/browser/{browserSlug}?token={Uri.EscapeDataString(token!)}",
@@ -160,22 +162,24 @@ app.MapGet("/json/version", (HttpContext context) =>
 app.MapGet("/raw/health", (HttpContext context) =>
 {
     if (!Authorized(context)) return Results.Unauthorized();
+    var state = native.Describe();
     var health = new JsonObject {
         ["hostLive"] = true,
-        ["nativeConnected"] = native.NativeConnected,
-        ["extensionHello"] = native.HelloReceived,
-        ["profileResolved"] = !string.IsNullOrWhiteSpace(native.ProfileId),
-        ["protocolCompatible"] = native.ProtocolCompatible,
-        ["ready"] = native.Ready,
+        ["nativeConnected"] = state.NativeConnected,
+        ["extensionHello"] = state.HelloReceived,
+        ["profileResolved"] = !string.IsNullOrWhiteSpace(state.ProfileId),
+        ["protocolCompatible"] = state.ProtocolCompatible,
+        ["ready"] = state.Ready,
+        ["capabilities"] = state.Capabilities,
         ["debuggerReady"] = null, // Per-tab, and only known after an actual probe.
         ["bridgeEpoch"] = bridgeEpoch,
-        ["profileId"] = native.ProfileId ?? "",
+        ["profileId"] = state.ProfileId ?? "",
         ["hostVersion"] = Version,
-        ["extensionVersion"] = native.ExtensionVersion ?? "",
-        ["code"] = native.Ready ? "READY" : !native.HelloReceived ? "EXTENSION_NOT_CONNECTED"
-            : !native.ProtocolCompatible ? "PROTOCOL_UNSUPPORTED" : "PROFILE_UNRESOLVED",
+        ["extensionVersion"] = state.ExtensionVersion ?? "",
+        ["code"] = state.Ready ? "READY" : !state.HelloReceived ? "EXTENSION_NOT_CONNECTED"
+            : !state.ProtocolCompatible ? "PROTOCOL_UNSUPPORTED" : !state.ClientLifecycleCompatible ? "CAPABILITY_UNSUPPORTED" : "PROFILE_UNRESOLVED",
     };
-    return Results.Json(health, statusCode: native.Ready ? 200 : 503);
+    return Results.Json(health, statusCode: state.Ready ? 200 : 503);
 });
 
 app.MapGet("/json/protocol", (HttpContext context) =>
@@ -306,7 +310,8 @@ static string ParseNewTabUrl(string? queryString)
     {
         var eq = segment.IndexOf('=');
         var key = eq >= 0 ? Uri.UnescapeDataString(segment[..eq]) : Uri.UnescapeDataString(segment);
-        if (string.Equals(key, "token", StringComparison.OrdinalIgnoreCase)) continue;
+        if (string.Equals(key, "token", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(key, "bridgeEpoch", StringComparison.OrdinalIgnoreCase)) continue;
         kept.Add(segment);
     }
     if (kept.Count == 0) return "about:blank";
@@ -608,6 +613,22 @@ sealed class SocketRegistration(string? tabId, WebSocket socket)
         catch { Socket.Abort(); }
     }
 
+    public async Task CompleteSocketAsync()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        try
+        {
+            await SendLock.WaitAsync(cts.Token);
+            try
+            {
+                if (Socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
+                    await Socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", cts.Token);
+            }
+            finally { SendLock.Release(); }
+        }
+        catch { Socket.Abort(); }
+    }
+
     public async Task<bool> SendTextAsync(string text)
     {
         if (Socket.State != WebSocketState.Open) return false;
@@ -639,17 +660,36 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
     readonly ConcurrentDictionary<Guid, SocketRegistration> browserSockets = new();
     readonly SemaphoreSlim outputLock = new(1, 1);
     int nativeClosed;
-    public string? ExtensionVersion { get; private set; }
-    public string? ExtensionUserAgent { get; private set; }
-    public string? ExtensionProtocol { get; private set; }
-    public string? ProfileId { get; private set; }
-    public string? AccountEmail { get; private set; }
+    sealed record ExtensionIdentity(string? Version, string? UserAgent, string? Protocol, string? ProfileId, string? Email, bool ClientLifecycle);
+    ExtensionIdentity? extensionIdentity;
+    ExtensionIdentity? Identity => Volatile.Read(ref extensionIdentity);
+    public string? ExtensionVersion => Identity?.Version;
+    public string? ExtensionUserAgent => Identity?.UserAgent;
+    public string? ExtensionProtocol => Identity?.Protocol;
+    public string? ProfileId => Identity?.ProfileId;
+    public string? AccountEmail => Identity?.Email;
     public Action<JsonObject>? OnHello { get; set; }
-    int helloReceived;
-    public bool HelloReceived => Volatile.Read(ref helloReceived) != 0;
+    public bool HelloReceived => Identity is not null;
     public bool NativeConnected => Volatile.Read(ref nativeClosed) == 0;
     public bool ProtocolCompatible => ExtensionProtocol == "1";
-    public bool Ready => NativeConnected && HelloReceived && ProtocolCompatible && !string.IsNullOrWhiteSpace(ProfileId);
+    public bool ClientLifecycleCompatible => Identity is { Protocol: "1", ClientLifecycle: true };
+    public JsonArray Capabilities => ClientLifecycleCompatible ? new JsonArray("client-lifecycle-v1") : new JsonArray();
+    public bool Ready => NativeConnected && ClientLifecycleCompatible && !string.IsNullOrWhiteSpace(ProfileId);
+
+    public sealed record StatusSnapshot(string? ExtensionVersion, string? ExtensionUserAgent, string? ExtensionProtocol,
+        string? ProfileId, string? AccountEmail, bool HelloReceived, bool NativeConnected, bool ProtocolCompatible,
+        bool ClientLifecycleCompatible, bool Ready, JsonArray Capabilities);
+    public StatusSnapshot Describe()
+    {
+        var identity = Identity;
+        var connected = NativeConnected;
+        var protocol = identity?.Protocol == "1";
+        var lifecycle = protocol && identity?.ClientLifecycle == true;
+        return new StatusSnapshot(identity?.Version, identity?.UserAgent, identity?.Protocol, identity?.ProfileId,
+            identity?.Email, identity is not null, connected, protocol, lifecycle,
+            connected && lifecycle && !string.IsNullOrWhiteSpace(identity?.ProfileId),
+            lifecycle ? new JsonArray("client-lifecycle-v1") : new JsonArray());
+    }
 
     public Guid AddPageSocket(string tabId, WebSocket socket) => Add(pageSockets, new SocketRegistration(tabId, socket));
     public Task RemovePageSocketAsync(Guid id) => RemoveAsync(pageSockets, id);
@@ -669,9 +709,17 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
     {
         if (!sockets.TryRemove(id, out var registration)) return;
         registration.Outbox.Writer.TryComplete();
+        // Acknowledge the close handshake before waiting for extension cleanup.
+        await registration.CompleteSocketAsync();
+        _ = ReleaseClientAsync(registration.ClientId);
+    }
+
+    async Task ReleaseClientAsync(string clientId)
+    {
+        if (!ClientLifecycleCompatible) return;
         try
         {
-            await RequestAsync("releaseClient", new JsonObject { ["clientId"] = registration.ClientId }, timeoutMs: 5_000);
+            await RequestAsync("releaseClient", new JsonObject { ["clientId"] = clientId }, timeoutMs: 5_000);
         }
         catch (Exception error) when (error is IOException or TimeoutException or InvalidOperationException)
         {
@@ -749,6 +797,8 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
         if (Volatile.Read(ref nativeClosed) != 0) throw new IOException("extension native channel closed");
         if (HelloReceived && !ProtocolCompatible)
             throw new InvalidOperationException("PROTOCOL_UNSUPPORTED: update the extension and native host to compatible versions");
+        if (op == "cdp" && payload["clientId"] is not null && !ClientLifecycleCompatible)
+            throw new InvalidOperationException("CAPABILITY_UNSUPPORTED: update the extension and native host together for isolated client sessions");
         var requestId = Guid.NewGuid().ToString("N");
         var completion = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
         pending[requestId] = completion;
@@ -776,6 +826,9 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
 
     public async Task<JsonNode?> BrowserRequestAsync(string method, JsonNode parameters, string? tabId = null, int timeoutMs = 60_000, CancellationToken cancellationToken = default, string? clientId = null)
     {
+        if (!string.IsNullOrEmpty(clientId) && !ClientLifecycleCompatible &&
+            method is "Target.setDiscoverTargets" or "Target.setAutoAttach" or "Target.attachToTarget" or "Target.detachFromTarget")
+            throw new InvalidOperationException("CAPABILITY_UNSUPPORTED: update the extension and native host together for isolated client sessions");
         var payload = new JsonObject {
             ["method"] = method,
             ["params"] = parameters.DeepClone(),
@@ -901,17 +954,23 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
                     var kind = message["kind"]?.GetValue<string>();
                     if (kind == "hello")
                     {
-                        ExtensionVersion = message["version"]?.GetValue<string>();
-                        ExtensionUserAgent = message["userAgent"]?.GetValue<string>();
-                        ExtensionProtocol = message["protocolVersion"]?.GetValue<string>();
-                        ProfileId = message["profileId"]?.GetValue<string>();
-                        AccountEmail = message["email"]?.GetValue<string>();
-                        if (string.IsNullOrEmpty(AccountEmail))
+                        // Publish the hello as one immutable snapshot. HTTP probes
+                        // must never see a new user-agent paired with old readiness.
+                        var extensionVersion = message["version"]?.GetValue<string>();
+                        var extensionUserAgent = message["userAgent"]?.GetValue<string>();
+                        var extensionProtocol = message["protocolVersion"]?.GetValue<string>();
+                        var clientLifecycle = message["capabilities"] is JsonArray capabilities &&
+                            capabilities.Any(capability => capability is JsonValue value && value.TryGetValue<string>(out var name) && name == "client-lifecycle-v1");
+                        var profileId = message["profileId"]?.GetValue<string>();
+                        var accountEmail = message["email"]?.GetValue<string>();
+                        if (string.IsNullOrEmpty(accountEmail) &&
+                            Environment.GetEnvironmentVariable("RAW_BRIDGE_LEGACY_EMAIL_LOOKUP") == "1")
                         {
-                            AccountEmail = SessionTable.LookupChromeEmail(ProfileId, browserKind);
-                            if (!string.IsNullOrEmpty(AccountEmail)) message["email"] = AccountEmail;
+                            accountEmail = SessionTable.LookupChromeEmail(profileId, browserKind);
+                            if (!string.IsNullOrEmpty(accountEmail)) message["email"] = accountEmail;
                         }
-                        Volatile.Write(ref helloReceived, 1);
+                        Volatile.Write(ref extensionIdentity, new ExtensionIdentity(extensionVersion, extensionUserAgent,
+                            extensionProtocol, profileId, accountEmail, clientLifecycle));
                         message["bridgeEpoch"] = bridgeEpoch;
                         log($"extension hello version={ExtensionVersion} protocol={ExtensionProtocol} profileResolved={!string.IsNullOrEmpty(ProfileId)}");
                         if (!string.IsNullOrEmpty(ExtensionProtocol) && ExtensionProtocol != "1")
@@ -920,6 +979,13 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
                         }
                         try { OnHello?.Invoke(message); }
                         catch (Exception error) { log($"session update failed: {error.Message}"); }
+                        await SendNativeAsync(new JsonObject {
+                            ["kind"] = "helloAck", ["ready"] = Ready, ["protocolVersion"] = "1",
+                            ["bridgeEpoch"] = bridgeEpoch, ["profileId"] = ProfileId ?? "",
+                            ["capabilities"] = Capabilities,
+                            ["code"] = Ready ? "READY" : !ProtocolCompatible ? "PROTOCOL_UNSUPPORTED"
+                                : !ClientLifecycleCompatible ? "CAPABILITY_UNSUPPORTED" : "PROFILE_UNRESOLVED",
+                        });
                     }
                     else if (kind == "response")
                     {

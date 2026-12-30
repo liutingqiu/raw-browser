@@ -1,21 +1,43 @@
 <!doctype html>
-<html>
+<html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Raw connection</title>
   <style>
-    body { font: 13px system-ui, sans-serif; margin: 12px; min-width: 240px; color: #1f2328; }
-    h1 { font-size: 14px; margin: 0 0 8px; }
-    #status { font-weight: 600; margin: 0 0 4px; }
-    #detail { color: #59636e; margin: 0 0 10px; white-space: pre-wrap; }
-    button { font: inherit; padding: 5px 10px; border: 1px solid #b7bdc7; border-radius: 6px; background: #f6f8fa; cursor: pointer; }
+    body { font: 13px system-ui, sans-serif; margin: 16px; width: 300px; color: #1f2328; }
+    h1 { font-size: 15px; margin: 0 0 12px; }
+    #status { font-weight: 600; margin: 0 0 6px; }
+    #identity { color: #59636e; overflow-wrap: anywhere; margin: 0 0 8px; }
+    #detail { line-height: 1.5; margin: 0 0 12px; white-space: pre-wrap; }
+    #notice { color: #9a3412; line-height: 1.5; }
+    #notice:empty { display: none; }
+    .actions { display: flex; gap: 8px; }
+    button { font: inherit; padding: 6px 10px; border: 1px solid #b7bdc7; border-radius: 6px; background: #f6f8fa; cursor: pointer; }
     button:hover { background: #eef1f4; }
+    button:focus-visible { outline: 2px solid #0969da; outline-offset: 2px; }
+    button:disabled { opacity: .6; cursor: wait; }
+    footer { color: #59636e; line-height: 1.5; margin-top: 12px; }
+    @media (prefers-color-scheme: dark) {
+      body { color: #e6edf3; background: #161b22; }
+      #identity, footer { color: #a0abb7; }
+      button { color: inherit; background: #21262d; border-color: #59636e; }
+      button:hover { background: #30363d; }
+      #notice { color: #f0b27a; }
+    }
   </style>
 </head>
-<body>
+<body aria-busy="true">
   <h1>Raw Browser Bridge</h1>
-  <p id="status">Checking…</p>
+  <p id="status" role="status" aria-live="polite">Checking connection…</p>
+  <p id="identity"></p>
   <p id="detail"></p>
-  <button id="toggle" type="button">Disconnect</button>
+  <p id="notice" role="alert"></p>
+  <div class="actions">
+    <button id="toggle" type="button" disabled>Reconnect</button>
+    <button id="retry" type="button" disabled>Check again</button>
+  </div>
+  <footer>Only this browser profile is affected. Disconnect releases Raw control; it leaves your tabs open.</footer>
   <script src="popup.js"></script>
 </body>
 </html>

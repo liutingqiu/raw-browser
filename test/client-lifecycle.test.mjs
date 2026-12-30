@@ -15,12 +15,12 @@ function event() {
   return { addListener: (fn) => listeners.push(fn), emit: (...args) => Promise.all(listeners.map((fn) => fn(...args))) };
 }
 
-function world(withWorker = false) {
+function world(withWorker = false, options = {}) {
   const tabs = [
     { id: 11, windowId: 1, url: "https://one.invalid/", title: "one", active: true },
     { id: 21, windowId: 1, url: "https://two.invalid/", title: "two", active: false },
   ];
-  const calls = { attach: [], detach: [], commands: [], ports: [] };
+  const calls = { attach: [], detach: [], commands: [], ports: [], fetches: [] };
   const chrome = {
     tabs: {
       query: async () => tabs.map((tab) => ({ ...tab })),
@@ -44,11 +44,12 @@ function world(withWorker = false) {
     alarms: { create() {}, onAlarm: event() },
     storage: { local: {
       get(defaults, callback) {
+        if (options.storageGet) return options.storageGet(defaults, callback);
         const state = { ...defaults, profileId: "test-profile" };
         if (callback) callback(state);
         else return Promise.resolve(state);
       },
-      set: async () => {},
+      set: options.storageSet || (async () => {}),
     } },
     runtime: {
       id: "test-extension", getManifest: () => ({ version: "test" }),
@@ -64,8 +65,8 @@ function world(withWorker = false) {
     chrome,
     navigator: { userAgent: "Mock Chrome" },
     crypto: { randomUUID: () => "test-profile" },
-    fetch: async () => ({ ok: false }),
-    setTimeout: (fn, ms) => { const timer = setTimeout(fn, ms); timer.unref(); return timer; },
+    fetch: async (url) => { calls.fetches.push(url); throw new Error("network must not be used for identity"); },
+    setTimeout: (fn, ms) => { const timer = setTimeout(fn, options.fastDeadlines && ms === 2500 ? 15 : ms); timer.unref(); return timer; },
     clearTimeout,
   });
   vm.runInContext(coreSource, context);
@@ -146,6 +147,7 @@ test("Client lifecycle: disconnect during pending attach cannot resurrect a rele
 
 test("Worker lifecycle: replay, new tabs, generic events and downloads are scoped, and native disconnect releases all leases", async () => {
   const { bridge, chrome, calls, context, tabs } = world(true);
+  await turn();
   const port = calls.ports[0];
   let next = 0;
   const invoke = async (clientId, method, params) => {
@@ -188,4 +190,53 @@ test("Worker lifecycle: replay, new tabs, generic events and downloads are scope
   const before = calls.attach.length;
   await chrome.tabs.onCreated.emit({ id: 44, windowId: 1, url: "https://after.invalid/" });
   assert.equal(calls.attach.length, before);
+});
+
+function statusOf(chrome) {
+  return new Promise((resolve) => { void chrome.runtime.onMessage.emit({ type: "raw-status" }, {}, resolve); });
+}
+
+test("Worker readiness: identity stays local, native liveness is not readiness, and hello acknowledgement is capability checked", async () => {
+  const { chrome, calls, context } = world(true);
+  await turn(); await turn();
+  const port = calls.ports[0];
+  const hello = port.messages.find((message) => message.kind === "hello");
+  assert.deepEqual(hello.capabilities, ["client-lifecycle-v1"]);
+  assert.equal(hello.email, undefined);
+  assert.deepEqual(calls.fetches, []);
+  const waiting = await statusOf(chrome);
+  assert.equal(waiting.nativeConnected, true);
+  assert.equal(waiting.helloSent, true);
+  assert.equal(waiting.hostReady, null);
+  assert.equal(waiting.debuggerReady, null);
+  await context.handleNativeMessage({ kind: "helloAck", ready: true, protocolVersion: "1", bridgeEpoch: "test-epoch", profileId: "test-profile" }, port);
+  assert.equal((await statusOf(chrome)).code, "CAPABILITY_UNSUPPORTED");
+  await context.handleNativeMessage({ kind: "helloAck", ready: true, protocolVersion: "1", bridgeEpoch: "test-epoch", profileId: "test-profile", capabilities: ["client-lifecycle-v1"] }, port);
+  assert.equal((await statusOf(chrome)).hostReady, true);
+  assert.equal((await statusOf(chrome)).code, "READY");
+  await context.handleNativeMessage({ kind: "helloAck", ready: true, protocolVersion: "1", bridgeEpoch: "test-epoch", profileId: "another-profile", capabilities: ["client-lifecycle-v1"] }, port);
+  assert.equal((await statusOf(chrome)).code, "PROFILE_MISMATCH");
+  await port.onDisconnect.emit();
+  assert.equal((await statusOf(chrome)).hostReady, null);
+  assert.equal((await statusOf(chrome)).nativeConnected, false);
+  await context.handleNativeMessage({ kind: "request", requestId: "late", op: "cdp", payload: { clientId: "old", tabId: 11, method: "Page.enable" } }, port);
+  assert.deepEqual(calls.commands, [], "departed native-port messages must not resurrect client leases");
+});
+
+test("Worker identity storage has a deadline and failed pause persistence has an actionable result", async () => {
+  const { chrome, calls } = world(true, {
+    fastDeadlines: true,
+    storageGet: (defaults) => "paused" in defaults ? Promise.resolve({ paused: false }) : new Promise(() => {}),
+    storageSet: async () => { throw new Error("storage denied"); },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  const state = await statusOf(chrome);
+  assert.equal(state.code, "PROFILE_UNRESOLVED");
+  assert.equal(state.helloSent, false);
+  assert.equal(calls.ports[0].messages.some((message) => message.kind === "hello"), false);
+  const result = await new Promise((resolve) => { void chrome.runtime.onMessage.emit({ type: "raw-disconnect" }, {}, resolve); });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "STORAGE_UNAVAILABLE");
+  assert.equal(result.paused, true);
+  assert.equal((await statusOf(chrome)).code, "PAUSED");
 });

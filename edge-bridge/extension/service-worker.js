@@ -7,46 +7,37 @@ let reconnectTimer;
 let reconnectDelay = 1000;
 let paused = false;
 let identityPromise;
+let identity = { profileId: "", alias: "" };
+let helloSent = false;
+let hostReady = null;
+let hostCapabilities = [];
+let hostEpoch = "";
+let connectionCode = "STARTING";
 const bridge = RawEdgeBridgeCore.createBridgeExecutor(chrome);
 
-/** Stable per Chrome profile. chrome.storage.local is not shared across profiles. */
+function withDeadline(promise, ms, message) {
+  let timer;
+  return Promise.race([Promise.resolve(promise), new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), ms);
+  })]).finally(() => clearTimeout(timer));
+}
+
+/** Identity is local to the browser profile and never requires a website visit. */
 function profileIdentity() {
   identityPromise ??= (async () => {
-    const stored = await chrome.storage.local.get({ profileId: "" });
-    let profileId = stored.profileId;
+    const stored = await withDeadline(chrome.storage.local.get({ profileId: "", profileAlias: "" }), 2500, "profile storage timed out");
+    let profileId = typeof stored.profileId === "string" ? stored.profileId : "";
     if (!profileId) {
       profileId = crypto.randomUUID();
-      await chrome.storage.local.set({ profileId });
+      await withDeadline(chrome.storage.local.set({ profileId }), 2500, "profile storage timed out");
     }
-    const email = await profileEmail();
-    return { profileId, email };
+    identity = { profileId, alias: typeof stored.profileAlias === "string" ? stored.profileAlias.replace(/[\x00-\x1f\x7f]/g, "").slice(0, 32) : "" };
+    return identity;
   })().catch((error) => {
     identityPromise = undefined;
     throw error;
   });
   return identityPromise;
-}
-
-/** The signed-in address for this profile, used only to label the bridge. */
-async function profileEmail() {
-  const urls = [
-    "https://accounts.google.com/ListAccounts?gpsia=1&source=ogb&json=standard",
-    "https://mail.google.com/mail/u/0/feed/atom",
-  ];
-  for (const url of urls) {
-    try {
-      const response = await fetch(url, { credentials: "include" });
-      if (!response.ok) continue;
-      const text = (await response.text())
-        .replace(/^\)\]\}'\s*/, "")
-        .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(Number.parseInt(hex, 16)));
-      const match = text.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i);
-      if (match) return match[0];
-    } catch {
-      /* try the next source */
-    }
-  }
-  return "";
 }
 
 /**
@@ -55,23 +46,30 @@ async function profileEmail() {
  * host retires the previous one, so the two ends would kill each other.
  */
 function post(message, sourcePort) {
-  if (sourcePort && nativePort !== sourcePort) return;
+  if (sourcePort && nativePort !== sourcePort) return false;
   if (!nativePort) {
     scheduleReconnect();
-    return;
+    return false;
   }
   try {
     nativePort.postMessage(message);
+    return true;
   } catch {
     const broken = nativePort;
     dropPort(broken);
     scheduleReconnect();
+    return false;
   }
 }
 
 function dropPort(port) {
   if (nativePort !== port) return;
   nativePort = undefined;
+  helloSent = false;
+  hostReady = null;
+  hostCapabilities = [];
+  hostEpoch = "";
+  connectionCode = paused ? "PAUSED" : "HOST_DISCONNECTED";
   // The departed host owned every client id from this native-port lifetime.
   void bridge.releaseAllClients().catch(() => {});
   try {
@@ -101,12 +99,20 @@ function connect() {
   try {
     port = chrome.runtime.connectNative(HOST);
   } catch {
+    connectionCode = "HOST_UNAVAILABLE";
     scheduleReconnect();
     return;
   }
   nativePort = port;
+  helloSent = false;
+  hostReady = null;
+  hostCapabilities = [];
+  hostEpoch = "";
+  connectionCode = "PREPARING_PROFILE";
   port.onMessage.addListener((message) => handleNativeMessage(message, port));
   port.onDisconnect.addListener(() => {
+    // Consume lastError without disclosing local installation paths in the UI.
+    void chrome.runtime.lastError;
     dropPort(port);
     scheduleReconnect();
   });
@@ -118,19 +124,21 @@ function connect() {
   profileIdentity()
     .then((identity) => {
       if (nativePort !== port) return;
-      post({
+      helloSent = post({
         kind: "hello",
         extensionId: chrome.runtime.id,
         version: chrome.runtime.getManifest().version,
         protocolVersion: "1",
         userAgent: navigator.userAgent,
         profileId: identity.profileId,
-        email: identity.email,
-      });
+        capabilities: ["client-lifecycle-v1"],
+      }, port);
+      if (helloSent) connectionCode = "AWAITING_HOST";
     })
     .catch((error) => {
       if (nativePort !== port) return;
-      post({ kind: "bridgeWarning", message: `profileIdentity failed: ${String(error?.message ?? error)}` });
+      connectionCode = "PROFILE_UNRESOLVED";
+      post({ kind: "bridgeWarning", message: "Profile identity could not be loaded. Check extension storage and reconnect." }, port);
     });
 }
 
@@ -144,6 +152,16 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 
 async function handleNativeMessage(message, sourcePort = nativePort) {
+  if (sourcePort !== nativePort) return;
+  if (message?.kind === "helloAck") {
+    hostCapabilities = Array.isArray(message.capabilities) ? message.capabilities.filter((value) => value === "client-lifecycle-v1") : [];
+    const profileMatches = Boolean(identity.profileId) && message.profileId === identity.profileId;
+    hostEpoch = typeof message.bridgeEpoch === "string" ? message.bridgeEpoch : "";
+    hostReady = message.ready === true && message.protocolVersion === "1" && profileMatches && Boolean(hostEpoch) && hostCapabilities.includes("client-lifecycle-v1");
+    connectionCode = !profileMatches ? "PROFILE_MISMATCH" : hostReady ? "READY"
+      : message.protocolVersion !== "1" ? "PROTOCOL_UNSUPPORTED" : !hostCapabilities.includes("client-lifecycle-v1") ? "CAPABILITY_UNSUPPORTED" : !hostEpoch ? "HOST_IDENTITY_UNRESOLVED" : "PROFILE_UNRESOLVED";
+    return;
+  }
   if (message?.kind !== "request" || typeof message.requestId !== "string") return;
   try {
     const result = await bridge.execute(message);
@@ -322,33 +340,45 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === "raw-status") {
     sendResponse({
       connected: Boolean(nativePort),
+      nativeConnected: Boolean(nativePort),
+      helloSent,
+      hostReady,
+      debuggerReady: null,
+      capabilities: [...hostCapabilities],
+      bridgeEpoch: hostEpoch,
+      code: paused ? "PAUSED" : connectionCode,
+      profileId: identity.profileId,
+      profileAlias: identity.alias,
       paused,
       version: chrome.runtime.getManifest().version,
       protocolVersion: "1",
-      browser: navigator.userAgent,
+      browser: /Edg\//.test(navigator.userAgent) ? "Edge" : "Chrome",
     });
     return;
   }
-  if (message?.type === "raw-disconnect") {
-    paused = true;
-    chrome.storage.local.set({ paused: true });
+  if (message?.type !== "raw-disconnect" && message?.type !== "raw-reconnect") return;
+  paused = message.type === "raw-disconnect";
+  if (paused) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = undefined;
+    connectionCode = "PAUSED";
     if (nativePort) dropPort(nativePort);
-    sendResponse({ ok: true, paused });
-    return;
-  }
-  if (message?.type === "raw-reconnect") {
-    paused = false;
-    chrome.storage.local.set({ paused: false });
-    connect();
-    sendResponse({ ok: true, paused });
-  }
+  } else connect();
+  withDeadline(chrome.storage.local.set({ paused }), 2500, "pause storage timed out")
+    .then(() => sendResponse({ ok: true, paused }))
+    .catch(() => sendResponse({ ok: false, paused, code: "STORAGE_UNAVAILABLE" }));
+  return true;
 });
 
-function bootstrap() {
-  chrome.storage.local.get({ paused: false }, (state) => {
+async function bootstrap() {
+  try {
+    const state = await withDeadline(chrome.storage.local.get({ paused: false }), 2500, "pause storage timed out");
     paused = state.paused === true;
+    connectionCode = paused ? "PAUSED" : "CONNECTING";
     if (!paused) connect();
-  });
+  } catch {
+    connectionCode = "STORAGE_UNAVAILABLE";
+  }
 }
 
 chrome.runtime.onInstalled.addListener(bootstrap);

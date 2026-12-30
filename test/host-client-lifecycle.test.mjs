@@ -56,18 +56,19 @@ test("Native host: per-socket identity, addressed events, disconnect cleanup and
   await new Promise((resolve) => probe.close(resolve));
   fs.writeFileSync(path.join(root, 'chrome-bridge.json'), JSON.stringify({ token, port: portHint }));
   const child = spawn(path.join(root, executable), [], { cwd: root, stdio: ['pipe', 'pipe', 'pipe'], env: {
-    ...process.env, RAW_HOME: root, RAW_BRIDGE_BROWSER: 'chrome', DOTNET_ROLL_FORWARD: 'Major', RAW_BRIDGE_LOG: '0',
+    ...process.env, HOME: root, USERPROFILE: root, XDG_CONFIG_HOME: path.join(root, 'config'), RAW_HOME: root, RAW_BRIDGE_BROWSER: 'chrome', DOTNET_ROLL_FORWARD: 'Major', RAW_BRIDGE_LOG: '0',
   } });
-  const requests = []; let buffered = Buffer.alloc(0); let stderr = '';
+  const requests = [], nativeMessages = []; let buffered = Buffer.alloc(0); let stderr = '';
   child.stderr.on('data', (value) => { stderr += value; });
   child.stdout.on('data', (value) => {
     buffered = Buffer.concat([buffered, value]);
     while (buffered.length >= 4) {
       const size = buffered.readInt32LE(); if (buffered.length < size + 4) break;
       const message = JSON.parse(buffered.subarray(4, size + 4)); buffered = buffered.subarray(size + 4);
+      nativeMessages.push(message);
       if (message.kind !== 'request') continue;
       requests.push(message);
-      child.stdin.write(frame({ kind: 'response', requestId: message.requestId, ok: true, result: {
+      child.stdin.write(frame({ kind: 'response', requestId: message.requestId, ok: true, result: message.op === 'listTabs' ? [] : {
         clientId: message.payload?.clientId ?? null, id: '42', title: '', url: 'about:blank',
       } }));
     }
@@ -80,7 +81,24 @@ test("Native host: per-socket identity, addressed events, disconnect cleanup and
       catch { return null; }
     });
     await until(async () => { try { return (await fetch('http://127.0.0.1:' + port + '/json/version', { headers: { 'X-Raw-Bridge-Token': token } })).ok; } catch { return false; } });
-    child.stdin.write(frame({ kind: 'hello', profileId: 'test-profile', protocolVersion: '1', version: 'test' }));
+    child.stdin.write(frame({ kind: 'hello', profileId: 'test-profile', protocolVersion: '1', version: 'legacy' }));
+    await until(() => nativeMessages.find((message) => message.kind === 'helloAck'));
+    const legacyAck = nativeMessages.find((message) => message.kind === 'helloAck');
+    assert.equal(legacyAck.ready, false);
+    assert.equal(legacyAck.code, 'CAPABILITY_UNSUPPORTED');
+    assert.deepEqual(legacyAck.capabilities, []);
+    const legacy = await socket(port, token, '/devtools/browser/raw-chrome'); sockets.push(legacy.ws);
+    legacy.ws.send(JSON.stringify({ id: 900, method: 'Target.setDiscoverTargets', params: { discover: true } }));
+    const unsupported = await until(() => legacy.received.find((message) => message.id === 900));
+    assert.match(unsupported.error.message, /CAPABILITY_UNSUPPORTED/);
+    const listing = await fetch('http://127.0.0.1:' + port + '/json/list', { headers: { 'X-Raw-Bridge-Token': token } });
+    assert.equal(listing.status, 200);
+    assert.deepEqual(await listing.json(), []);
+    legacy.ws.close();
+    child.stdin.write(frame({ kind: 'hello', profileId: 'test-profile', protocolVersion: '1', capabilities: ['client-lifecycle-v1'], version: 'test' }));
+    const acknowledgement = await until(() => nativeMessages.find((message) => message.kind === 'helloAck' && message.ready));
+    assert.deepEqual(acknowledgement.capabilities, ['client-lifecycle-v1']);
+    assert.ok(acknowledgement.bridgeEpoch);
     const a = await socket(port, token, '/devtools/browser/raw-chrome'); sockets.push(a.ws);
     const b = await socket(port, token, '/devtools/browser/raw-chrome'); sockets.push(b.ws);
     const p = await socket(port, token, '/devtools/page/101'); sockets.push(p.ws);
