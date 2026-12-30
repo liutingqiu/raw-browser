@@ -9,6 +9,7 @@ import path from "node:path";
 import {
   claimTab,
   ownerOf,
+  ownerSessionOf,
   ownedTabIds,
   pruneRegistry,
   readRegistry,
@@ -102,4 +103,47 @@ test("TabOwners: scoped renameOwner moves only the caller's tabs", () => {
   assert.equal(ownerOf("2", { file }), "renamed");
   assert.deepEqual(ownedTabIds("shared", { file }), ["1"]);
   assert.deepEqual(ownedTabIds("renamed", { file }), ["2"]);
+});
+
+
+test("TabOwners: identical display labels do not merge immutable sessions", () => {
+  const file = tempFile();
+  const a = { file, sessionId: "session-A" };
+  const b = { file, sessionId: "session-B" };
+  claimTab("shared", "1", a);
+  claimTab("shared", "2", b);
+  assert.deepEqual(ownedTabIds("shared", a), ["1"]);
+  assert.deepEqual(ownedTabIds("shared", b), ["2"]);
+  assert.equal(ownerOf("1", { file }), "shared");
+  assert.equal(ownerSessionOf("1", { file }), "session-A");
+  assert.throws(() => claimTab("shared", "1", b), /controlled by "shared"/);
+  assert.throws(() => releaseTab("shared", "1", b), /controlled by "shared"/);
+
+  const keyBeforeRename = readRegistry(file).tabs["2"];
+  renameOwner("shared", "renamed", b);
+  assert.equal(readRegistry(file).tabs["2"], keyBeforeRename);
+  assert.equal(ownerOf("1", { file }), "shared");
+  assert.equal(ownerOf("2", { file }), "renamed");
+  assert.equal(ownerSessionOf("2", { file }), "session-B");
+  assert.deepEqual(ownedTabIds("any display label", b), ["2"]);
+});
+
+test("TabOwners: version 1 ownership is preserved and never adopted by label", () => {
+  const file = tempFile();
+  fs.writeFileSync(file, JSON.stringify({
+    version: 1,
+    owners: { shared: { label: "shared", tabs: ["1"], updatedAt: 12 } },
+    tabs: { 1: "shared" }, groups: { 1: "original-task" },
+  }));
+  const options = { file, sessionId: "new-session" };
+  assert.deepEqual(ownedTabIds("shared", options), []);
+  assert.equal(ownerOf("1", { file }), "shared");
+  assert.equal(ownerSessionOf("1", { file }), null);
+  assert.throws(() => claimTab("shared", "1", options), /controlled by "shared"/);
+  claimTab("shared", "2", options);
+  assert.equal(readRegistry(file).groups["1"], "original-task");
+  assert.equal(ownerSessionOf("1", { file }), null);
+  assert.equal(ownerSessionOf("2", { file }), "new-session");
+  claimTab("shared", "1", { ...options, force: true });
+  assert.equal(ownerSessionOf("1", { file }), "new-session");
 });

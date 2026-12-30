@@ -11,6 +11,7 @@ import readline from "node:readline";
 const repo = path.resolve(import.meta.dirname, "..");
 const MCP = path.join(repo, "mcp", "raw-browser-mcp.mjs");
 const STUB = path.join(repo, "test-support", "stub-bridge.mjs");
+const FAULT_STUB = path.join(repo, "test-support", "ownership-fault-bridge.mjs");
 
 function makeWorld(permissions) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "raw-tabs-"));
@@ -63,12 +64,17 @@ function client(world, extraEnv = {}) {
       resolve(message);
     }
   });
-  const call = (method, params = {}) =>
-    new Promise((resolve) => {
-      const requestId = id++;
+  const request = (method, params = {}, requestId = id++) => {
+    const promise = new Promise((resolve) => {
       pending.set(requestId, resolve);
       child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: requestId, method, params })}\n`);
     });
+    return { id: requestId, promise };
+  };
+  const call = (method, params = {}) => request(method, params).promise;
+  const cancel = (requestId) => child.stdin.write(`${JSON.stringify({
+    jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId },
+  })}\n`);
   const tool = async (name, args = {}) => {
     const message = await call("tools/call", { name, arguments: args });
     const text = message.result?.content?.[0]?.text ?? "";
@@ -80,7 +86,7 @@ function client(world, extraEnv = {}) {
     }
     return { isError: message.result?.isError, text, data };
   };
-  return { call, tool, close: () => child.kill() };
+  return { call, request, cancel, tool, close: () => child.kill() };
 }
 
 async function boot(world, env) {
@@ -356,10 +362,135 @@ test("TabOwnership: multi-profile bridge ports isolate tab-owners registries", a
     assert.equal(fs.existsSync(path.join(world.home, "tab-owners-chrome-9335.json")), true);
     const reg1 = JSON.parse(fs.readFileSync(path.join(world.home, "tab-owners-chrome.json"), "utf8"));
     const reg2 = JSON.parse(fs.readFileSync(path.join(world.home, "tab-owners-chrome-9335.json"), "utf8"));
-    assert.equal(reg1.tabs["999"], "agent-one");
-    assert.equal(reg2.tabs["999"], "agent-two");
+    assert.equal(reg1.owners[reg1.tabs["999"]].label, "agent-one");
+    assert.equal(reg2.owners[reg2.tabs["999"]].label, "agent-two");
+    assert.notEqual(reg1.owners[reg1.tabs["999"]].sessionId, reg2.owners[reg2.tabs["999"]].sessionId);
   } finally {
     p1.close();
     p2.close();
   }
+});
+
+
+test("TabOwnership: equal model labels remain isolated through claim, write, group and rename", async () => {
+  const world = makeWorld();
+  const a = await boot(world, { RAW_OWNER_LABEL: "same-label" });
+  const b = await boot(world, { RAW_OWNER_LABEL: "same-label" });
+  try {
+    const ta = await a.tool("raw_claim", { label: "same-label", group: "same-task" });
+    const tb = await b.tool("raw_claim", { label: "same-label", group: "same-task" });
+    assert.equal(ta.isError, false, ta.text);
+    assert.equal(tb.isError, false, tb.text);
+    assert.deepEqual(tb.data.ownedTabs, [tb.data.tabId]);
+    const deniedClaim = await b.tool("raw_claim", { label: "same-label", tabId: ta.data.tabId });
+    assert.equal(deniedClaim.isError, true);
+    assert.match(deniedClaim.text, /controlled by "same-label"/);
+    const deniedWrite = await b.tool("raw_eval", { tabId: ta.data.tabId, expression: "1" });
+    assert.equal(deniedWrite.isError, true);
+    assert.match(deniedWrite.text, /read-only/);
+    const deniedRelease = await b.tool("raw_release", { tabId: ta.data.tabId });
+    assert.equal(deniedRelease.isError, true);
+    const renamed = await b.tool("raw_claim", { label: "renamed", group: "same-task", tabId: tb.data.tabId });
+    assert.equal(renamed.isError, false, renamed.text);
+    const cleaned = await b.tool("raw_group", { close: true, group: "same-task" });
+    assert.deepEqual(cleaned.data.closed, [tb.data.tabId]);
+    const remaining = await a.tool("raw_tabs");
+    assert.equal(remaining.data.find((tab) => tab.id === ta.data.tabId).owned, true);
+    assert.equal(remaining.data.find((tab) => tab.id === ta.data.tabId).owner, "same-label");
+  } finally {
+    a.close(); b.close();
+  }
+});
+
+function changeWorld(world, changes) {
+  const state = JSON.parse(fs.readFileSync(world.stateFile, "utf8"));
+  Object.assign(state, changes);
+  fs.writeFileSync(world.stateFile, JSON.stringify(state));
+}
+
+async function waitForFile(file) {
+  const deadline = Date.now() + 5000;
+  while (!fs.existsSync(file)) {
+    assert.ok(Date.now() < deadline, "timed out waiting for " + path.basename(file));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+test("MCP cancellation: queued per-tab and exclusive requests never dispatch, and completed ids leave no tombstones", async () => {
+  const world = makeWorld();
+  const started = path.join(world.home, "started");
+  const release = path.join(world.home, "release");
+  const trace = path.join(world.home, "trace");
+  const a = await boot(world, { RAW_CLI: FAULT_STUB, STUB_STARTED: started, STUB_RELEASE: release, STUB_TRACE: trace });
+  try {
+    const claimed = await a.tool("raw_claim", { label: "worker" });
+    const tabId = claimed.data.tabId;
+    const blocking = a.request("tools/call", { name: "raw_eval", arguments: { tabId, expression: "__test_block__" } });
+    await waitForFile(started);
+    const click = a.request("tools/call", { name: "raw_click", arguments: { tabId, selector: "#must-not-click" } });
+    const close = a.request("tools/call", { name: "raw_close", arguments: { tabId } });
+    a.cancel(click.id);
+    a.cancel(close.id);
+    a.cancel(100000); // Unknown ids must not be remembered.
+    await a.call("ping"); // All preceding cancellation notifications have been processed.
+    fs.writeFileSync(release, "release");
+    const [, clickReply, closeReply] = await Promise.all([blocking.promise, click.promise, close.promise]);
+    assert.equal(clickReply.result.isError, true);
+    assert.equal(closeReply.result.isError, true);
+    assert.match(clickReply.result.content[0].text, /cancelled before execution/);
+    assert.match(closeReply.result.content[0].text, /cancelled before execution/);
+    const calls = fs.readFileSync(trace, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    assert.ok(!calls.some((call) => call.command === "click" || call.command === "close"));
+    const tabs = await a.tool("raw_tabs");
+    assert.equal(tabs.data.find((tab) => tab.id === tabId).owned, true);
+    // Reusing a completed id is a fresh request, unaffected by its previous cancellation.
+    const reused = await a.request("tools/call", { name: "raw_eval", arguments: { tabId, expression: "1" } }, click.id).promise;
+    assert.equal(reused.result.isError, false);
+    const unknownId = await a.request("tools/call", { name: "raw_eval", arguments: { tabId, expression: "1" } }, 100000).promise;
+    assert.equal(unknownId.result.isError, false);
+  } finally { a.close(); }
+});
+
+test("TabOwnership: partial group close reports closed, failed and unknown without dropping remaining ownership", async () => {
+  const world = makeWorld();
+  const a = await boot(world, { RAW_CLI: FAULT_STUB });
+  try {
+    const one = await a.tool("raw_claim", { label: "worker", group: "task" });
+    const two = await a.tool("raw_new");
+    const three = await a.tool("raw_new");
+    const four = await a.tool("raw_new");
+    changeWorld(world, { closeOutcomes: {
+      [two.data.tabId]: "reject", [three.data.tabId]: "disconnect", [four.data.tabId]: "lostReplyClosed",
+    } });
+    const result = await a.tool("raw_group", { group: "task", close: true });
+    assert.equal(result.isError, true);
+    assert.deepEqual(result.data.closed.sort(), [one.data.tabId, four.data.tabId].sort());
+    assert.deepEqual(result.data.failed.map((item) => item.tabId), [two.data.tabId]);
+    assert.deepEqual(result.data.unknown.map((item) => item.tabId), [three.data.tabId]);
+    assert.deepEqual(result.data.ownedTabs.sort(), [two.data.tabId, three.data.tabId].sort());
+    const retry = await a.tool("raw_close", { tabId: two.data.tabId });
+    assert.equal(retry.isError, true);
+    assert.equal(retry.data.closed, null);
+    assert.deepEqual(retry.data.failed.map((item) => item.tabId), [two.data.tabId]);
+    assert.ok(retry.data.ownedTabs.includes(two.data.tabId));
+  } finally { a.close(); }
+});
+
+test("TabOwnership: failed close with unavailable verification preserves the original owner, including forced close", async () => {
+  const world = makeWorld();
+  const a = await boot(world, { RAW_CLI: FAULT_STUB });
+  const b = await boot(world, { RAW_CLI: FAULT_STUB });
+  try {
+    const claimed = await a.tool("raw_claim", { label: "original" });
+    const tabId = claimed.data.tabId;
+    changeWorld(world, { closeOutcomes: { [tabId]: "disconnect" }, failListing: true });
+    const result = await b.tool("raw_close", { tabId, force: true });
+    assert.equal(result.isError, true);
+    assert.equal(result.data.closed, null);
+    assert.deepEqual(result.data.unknown.map((item) => item.tabId), [tabId]);
+    changeWorld(world, { failListing: false });
+    const tabs = await a.tool("raw_tabs");
+    assert.equal(tabs.data.find((tab) => tab.id === tabId).owner, "original");
+    assert.equal(tabs.data.find((tab) => tab.id === tabId).owned, true);
+  } finally { a.close(); b.close(); }
 });

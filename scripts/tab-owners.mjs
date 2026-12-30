@@ -14,7 +14,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const VERSION = 1;
+const VERSION = 2;
 const MAX_LABEL = 32;
 const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
 /** stat-driven in-memory cache keyed by absolute file path. */
@@ -23,7 +23,7 @@ const registryCache = new Map();
 function cloneState(state) {
   const owners = {};
   for (const [label, entry] of Object.entries(state.owners)) {
-    owners[label] = { label: entry.label, tabs: [...entry.tabs], updatedAt: entry.updatedAt };
+    owners[label] = { ...entry, tabs: [...entry.tabs] };
   }
   return {
     version: state.version,
@@ -71,11 +71,12 @@ function normalizeState(raw) {
   const tabs = raw.tabs && typeof raw.tabs === "object" ? raw.tabs : {};
   const groups = raw.groups && typeof raw.groups === "object" ? raw.groups : {};
   const cleanOwners = {};
-  for (const [label, entry] of Object.entries(owners)) {
+  for (const [key, entry] of Object.entries(owners)) {
     if (!entry || typeof entry !== "object") continue;
     const list = Array.isArray(entry.tabs) ? entry.tabs.filter((id) => typeof id === "string") : [];
-    cleanOwners[label] = {
-      label,
+    cleanOwners[key] = {
+      label: sanitizeLabel(entry.label ?? key),
+      ...(typeof entry.sessionId === "string" && entry.sessionId ? { sessionId: entry.sessionId } : {}),
       tabs: [...new Set(list)],
       updatedAt: Number(entry.updatedAt) || 0,
     };
@@ -91,6 +92,15 @@ function normalizeState(raw) {
     if (typeof tabId === "string" && typeof group === "string" && cleanTabs[tabId]) cleanGroups[tabId] = group;
   }
   return { version: VERSION, owners: cleanOwners, tabs: cleanTabs, groups: cleanGroups };
+}
+
+/** Legacy callers keep label keys; MCP callers use an immutable session identity. */
+function ownerKey(label, sessionId) {
+  if (sessionId === undefined) return sanitizeLabel(label);
+  if (typeof sessionId !== "string" || !sessionId || sessionId.length > 128 || /[\u0000-\u001f\u007f]/.test(sessionId)) {
+    throw new Error("invalid tab owner session id");
+  }
+  return `@session:${sessionId}`;
 }
 
 function readRegistryCached(file = defaultRegistryPath()) {
@@ -191,19 +201,22 @@ function detachTab(state, tabId) {
  * `force` is set (an explicit takeover), which is what a human would expect a
  * "take over this tab" button to do.
  */
-export function claimTab(label, tabId, { file = defaultRegistryPath(), force = false } = {}) {
-  const owner = sanitizeLabel(label);
+export function claimTab(label, tabId, { file = defaultRegistryPath(), force = false, sessionId } = {}) {
+  const displayLabel = sanitizeLabel(label);
+  const owner = ownerKey(label, sessionId);
   const id = String(tabId);
   if (!id) throw new Error("claimTab needs a tab id");
   return withLock(file, () => {
     const state = cloneState(readRegistryCached(file));
     const current = state.tabs[id];
     if (current && current !== owner) {
-      if (!force) throw new Error(`tab ${id} is controlled by "${current}"`);
+      if (!force) throw new Error(`tab ${id} is controlled by "${state.owners[current]?.label ?? current}"`);
       detachTab(state, id);
     }
     state.tabs[id] = owner;
-    const entry = state.owners[owner] ?? { label: owner, tabs: [], updatedAt: 0 };
+    const entry = state.owners[owner] ?? { label: displayLabel, tabs: [], updatedAt: 0 };
+    entry.label = displayLabel;
+    if (sessionId !== undefined) entry.sessionId = sessionId;
     if (!entry.tabs.includes(id)) entry.tabs.push(id);
     entry.updatedAt = Date.now();
     state.owners[owner] = entry;
@@ -213,13 +226,13 @@ export function claimTab(label, tabId, { file = defaultRegistryPath(), force = f
 }
 
 /** Give a tab back to the unowned pool; it stays open. */
-export function releaseTab(label, tabId, { file = defaultRegistryPath() } = {}) {
-  const owner = sanitizeLabel(label);
+export function releaseTab(label, tabId, { file = defaultRegistryPath(), sessionId } = {}) {
+  const owner = ownerKey(label, sessionId);
   const id = String(tabId);
   return withLock(file, () => {
     const state = cloneState(readRegistryCached(file));
     const current = state.tabs[id];
-    if (current && current !== owner) throw new Error(`tab ${id} is controlled by "${current}"`);
+    if (current && current !== owner) throw new Error(`tab ${id} is controlled by "${state.owners[current]?.label ?? current}"`);
     if (!current && !(id in state.groups)) return state;
     detachTab(state, id);
     writeRegistry(state, file);
@@ -240,8 +253,8 @@ export function forgetTab(tabId, { file = defaultRegistryPath() } = {}) {
 }
 
 /** Drop every tab of one agent (used when it renames itself or shuts down). */
-export function releaseAll(label, { file = defaultRegistryPath() } = {}) {
-  const owner = sanitizeLabel(label);
+export function releaseAll(label, { file = defaultRegistryPath(), sessionId } = {}) {
+  const owner = ownerKey(label, sessionId);
   return withLock(file, () => {
     const state = cloneState(readRegistryCached(file));
     const tabs = state.owners[owner]?.tabs ?? [];
@@ -253,12 +266,20 @@ export function releaseAll(label, { file = defaultRegistryPath() } = {}) {
 }
 
 /** Move an agent's tabs to a new label, so renaming keeps its pages. */
-export function renameOwner(fromLabel, toLabel, { file = defaultRegistryPath(), tabIds } = {}) {
+export function renameOwner(fromLabel, toLabel, { file = defaultRegistryPath(), tabIds, sessionId } = {}) {
   const from = sanitizeLabel(fromLabel);
   const to = sanitizeLabel(toLabel);
   const filter = tabIds === undefined ? null : new Set([...tabIds].map(String));
   return withLock(file, () => {
     const state = cloneState(readRegistryCached(file));
+    if (sessionId !== undefined) {
+      const entry = state.owners[ownerKey(fromLabel, sessionId)];
+      if (!entry || entry.label === to) return state;
+      entry.label = to;
+      entry.updatedAt = Date.now();
+      writeRegistry(state, file);
+      return state;
+    }
     if (from === to) return state;
     const entry = state.owners[from];
     if (!entry) return state;
@@ -339,10 +360,18 @@ export function groupOf(tabId, { file = defaultRegistryPath() } = {}) {
 
 export function ownerOf(tabId, { file = defaultRegistryPath() } = {}) {
   const state = readRegistryCached(file);
-  return state.tabs[String(tabId)] ?? null;
+  const key = state.tabs[String(tabId)];
+  return key ? state.owners[key]?.label ?? key : null;
 }
 
-export function ownedTabIds(label, { file = defaultRegistryPath() } = {}) {
+/** Null denotes a legacy label owner; it never identifies a new MCP session. */
+export function ownerSessionOf(tabId, { file = defaultRegistryPath() } = {}) {
   const state = readRegistryCached(file);
-  return [...(state.owners[sanitizeLabel(label)]?.tabs ?? [])];
+  const key = state.tabs[String(tabId)];
+  return key ? state.owners[key]?.sessionId ?? null : null;
+}
+
+export function ownedTabIds(label, { file = defaultRegistryPath(), sessionId } = {}) {
+  const state = readRegistryCached(file);
+  return [...(state.owners[ownerKey(label, sessionId)]?.tabs ?? [])];
 }

@@ -26,8 +26,8 @@ import {
   setTabGroup,
   ownedTabIds,
   ownerOf,
+  ownerSessionOf,
   pruneRegistry,
-  readRegistry,
   releaseTab,
   renameOwner,
   sanitizeLabel,
@@ -71,6 +71,8 @@ const detectedBrowser = (process.env.RAW_BRIDGE_BROWSER || process.env.RAW_BROWS
 let browser = detectedBrowser === "chrome" ? "chrome" : "edge";
 let currentTabId = null;
 const inFlight = new Map();
+// Only live requests are retained: queued cancellation needs no unbounded tombstones.
+const requests = new Map();
 const bridgeClient = USE_IN_PROCESS_BRIDGE
   ? createBridgeClient({ browser, env: process.env, timeoutMs: DEFAULT_TIMEOUT, background: true })
   : null;
@@ -416,18 +418,22 @@ function bridgeArgs() {
 
 function registerCancel(requestId, cancelFn) {
   if (requestId === undefined) return () => {};
+  if (requests.get(requestId)?.cancelled) {
+    cancelFn();
+    return () => {};
+  }
   let set = inFlight.get(requestId);
   if (!set) inFlight.set(requestId, (set = new Set()));
   set.add(cancelFn);
   return () => {
     set.delete(cancelFn);
-    if (set.size === 0) inFlight.delete(requestId);
+    if (set.size === 0 && inFlight.get(requestId) === set) inFlight.delete(requestId);
   };
 }
 
 function runRawSubprocess(argv, timeoutMs = DEFAULT_TIMEOUT, requestId, externalSignal) {
   return new Promise((resolve) => {
-    if (externalSignal?.aborted) {
+    if (externalSignal?.aborted || requests.get(requestId)?.cancelled) {
       resolve({ ok: false, text: "raw command cancelled" });
       return;
     }
@@ -468,6 +474,9 @@ function runRawSubprocess(argv, timeoutMs = DEFAULT_TIMEOUT, requestId, external
 }
 
 async function runRaw(argv, timeoutMs = DEFAULT_TIMEOUT, requestId, externalSignal) {
+  if (requests.get(requestId)?.cancelled || externalSignal?.aborted) {
+    return { ok: false, text: "raw command cancelled before dispatch" };
+  }
   if (!USE_IN_PROCESS_BRIDGE || !bridgeClient) {
     return await runRawSubprocess(argv, timeoutMs, requestId, externalSignal);
   }
@@ -529,6 +538,7 @@ function registryFile() {
   return path.join(dir, `tab-owners-${browser}.json`);
 }
 const PROCESS_DEFAULT_OWNER = sanitizeLabel(`agent-${process.pid}-${crypto.randomBytes(2).toString("hex")}`);
+const SESSION_ID = crypto.randomUUID();
 const DEFAULT_OWNER = process.env.RAW_OWNER_LABEL
   ? sanitizeLabel(process.env.RAW_OWNER_LABEL)
   : PROCESS_DEFAULT_OWNER;
@@ -544,7 +554,7 @@ function ensureOwner() {
 }
 
 function ownedTabs() {
-  return ownerLabel ? ownedTabIds(ownerLabel, { file: registryFile() }) : [];
+  return ownedTabIds(ownerLabel, { file: registryFile(), sessionId: SESSION_ID });
 }
 
 /** A note for actions that reach into another agent's tab (cooperation, not a refusal). */
@@ -555,7 +565,7 @@ function withNote(text, tabId) {
 function ownershipNote(tabId) {
   const id = String(tabId);
   const owner = ownerOf(id, { file: registryFile() });
-  if (!owner || owner === ownerLabel) return "";
+  if (!owner || ownerSessionOf(id, { file: registryFile() }) === SESSION_ID) return "";
   return `\n[note: tab ${id} belongs to "${owner}"]`;
 }
 
@@ -579,7 +589,7 @@ function targetTab(explicit) {
 function assertClosable(tabId, force) {
   const id = String(tabId);
   const owner = ownerOf(id, { file: registryFile() });
-  if (owner && owner !== ownerLabel && force !== true) {
+  if (owner && ownerSessionOf(id, { file: registryFile() }) !== SESSION_ID && force !== true) {
     throw new Error(`tab ${id} belongs to "${owner}"; pass "force": true to close it anyway`);
   }
   return id;
@@ -589,7 +599,7 @@ function assertClosable(tabId, force) {
 function assertWritable(tabId) {
   const id = String(tabId);
   const owner = ownerOf(id, { file: registryFile() });
-  if (owner && owner !== ownerLabel) {
+  if (owner && ownerSessionOf(id, { file: registryFile() }) !== SESSION_ID) {
     throw new Error(
       `tab ${id} belongs to "${owner}" and is read-only for other agents; ` +
         `call raw_clone { "tabId": "${id}" } to work on your own copy`,
@@ -955,12 +965,38 @@ async function openClaimedTab(url, requestId, groupName) {
   const value = result.value;
   const tabId = String(value?.id ?? value?.tabId ?? "");
   if (!tabId) return { error: asText(result.value ?? result.text) };
-  claimTab(label, tabId, { file: registryFile() });
+  claimTab(label, tabId, { file: registryFile(), sessionId: SESSION_ID });
   sessionTabs.add(tabId);
   currentTabId = tabId;
   const group = await ensureGrouped(tabId, groupName || currentGroup || label, requestId);
   await stampOwner(tabId, label, requestId);
   return { tabId, label, group };
+}
+
+/** Retain ownership unless the browser acknowledged closure or the tab is absent. */
+async function closeTrackedTab(tabId, requestId) {
+  const id = String(tabId);
+  const result = await runRaw(["close", id], DEFAULT_TIMEOUT, requestId);
+  let confirmed = result.ok && String(result.value?.closed ?? "") === id;
+  let verification;
+  if (!confirmed) {
+    verification = await runRaw(["tabs"], DEFAULT_TIMEOUT, requestId);
+    confirmed = verification.ok && Array.isArray(verification.value) &&
+      !verification.value.some((tab) => String(tab.id) === id);
+  }
+  if (confirmed) {
+    // A forced close releases the other session only after confirmation too.
+    forgetTab(id, { file: registryFile() });
+    sessionTabs.delete(id);
+    invalidateTabGroup(id);
+    if (currentTabId === id) currentTabId = ownedTabs()[0] ?? null;
+    return { status: "closed", tabId: id };
+  }
+  const error = asText(result.value ?? result.text) || "closure was not acknowledged";
+  const ambiguous = /cancel|timed? ?out|timeout|socket|disconnect|unavailable|ECONN|EPIPE/i.test(error);
+  const stillPresent = verification?.ok && Array.isArray(verification.value) &&
+    verification.value.some((tab) => String(tab.id) === id);
+  return { status: stillPresent && !ambiguous ? "failed" : "unknown", tabId: id, error };
 }
 
 async function callTool(name, args = {}, requestId) {
@@ -1001,11 +1037,12 @@ async function callTool(name, args = {}, requestId) {
         if (!validIds.has(id)) sessionTabs.delete(id);
       }
       const state = pruneRegistry(ids, { file: registryFile() });
-      const label = ownerLabel;
       const annotated = result.value.map((tab) => {
         const id = String(tab.id);
-        const owner = state.tabs[id] ?? null;
-        return { ...tab, owner, owned: Boolean(label) && owner === label, group: state.groups[id] ?? null };
+        const ownerKey = state.tabs[id];
+        const entry = ownerKey ? state.owners[ownerKey] : null;
+        const owner = entry?.label ?? null;
+        return { ...tab, owner, owned: entry?.sessionId === SESSION_ID, group: state.groups[id] ?? null };
       });
       // Listing tabs is read-only: keep working on the tab we already own.
       const owned = annotated.filter((tab) => tab.owned).map((tab) => String(tab.id));
@@ -1076,7 +1113,7 @@ async function callTool(name, args = {}, requestId) {
       const groupName = sanitizeLabel(args.group || label);
       if (previousOwner && label !== previousOwner && sessionTabs.size > 0) {
         // Renaming only moves tabs claimed by this session, never another process's tabs.
-        renameOwner(previousOwner, label, { file: registryFile(), tabIds: sessionTabs });
+        renameOwner(previousOwner, label, { file: registryFile(), sessionId: SESSION_ID });
       }
       ownerLabel = label;
       currentGroup = groupName;
@@ -1085,7 +1122,7 @@ async function callTool(name, args = {}, requestId) {
       if (args.tabId !== undefined && args.tabId !== null && args.tabId !== "") {
         tabId = String(args.tabId);
         try {
-          claimTab(label, tabId, { file: registryFile(), force: args.force === true });
+          claimTab(label, tabId, { file: registryFile(), force: args.force === true, sessionId: SESSION_ID });
         } catch (error) {
           return { text: `${error.message}; pass "force": true to take it over`, isError: true };
         }
@@ -1106,7 +1143,7 @@ async function callTool(name, args = {}, requestId) {
       await stampOwner(tabId, label, requestId);
       return {
         text: JSON.stringify(
-          { label, tabId, group, ownedTabs: ownedTabIds(label, { file: registryFile() }) },
+          { label, tabId, group, ownedTabs: ownedTabs() },
           null,
           2,
         ),
@@ -1134,7 +1171,7 @@ async function callTool(name, args = {}, requestId) {
       } catch (error) {
         return { text: error.message, isError: true };
       }
-      releaseTab(ownerLabel, tabId, { file: registryFile() });
+      releaseTab(ownerLabel, tabId, { file: registryFile(), sessionId: SESSION_ID });
       sessionTabs.delete(tabId);
       invalidateTabGroup(tabId);
       if (currentTabId === tabId) currentTabId = ownedTabs()[0] ?? null;
@@ -1150,21 +1187,15 @@ async function callTool(name, args = {}, requestId) {
       } catch (error) {
         return { text: error.message, isError: true };
       }
-      const result = await runRaw(["close", tabId], DEFAULT_TIMEOUT, requestId);
-      // A forced close of another agent's tab forgets it for that agent too.
-      forgetTab(tabId, { file: registryFile() });
-      sessionTabs.delete(tabId);
-      invalidateTabGroup(tabId);
-      if (currentTabId === tabId) currentTabId = ownedTabs()[0] ?? null;
-      if (!result.ok) {
-        return {
-          text: `${asText(result.value ?? result.text)}\n(the tab was released from this agent; it may already be gone)`,
-          isError: true,
-        };
-      }
+      const result = await closeTrackedTab(tabId, requestId);
       return {
-        text: JSON.stringify({ closed: tabId, ownedTabs: ownedTabs() }, null, 2),
-        isError: false,
+        text: JSON.stringify({
+          closed: result.status === "closed" ? tabId : null,
+          failed: result.status === "failed" ? [result] : [],
+          unknown: result.status === "unknown" ? [result] : [],
+          ownedTabs: ownedTabs(),
+        }, null, 2),
+        isError: result.status !== "closed",
       };
     }
     case "raw_text": {
@@ -1348,18 +1379,18 @@ async function callTool(name, args = {}, requestId) {
       if (args.close === true) {
         if (inGroup.length === 0) return { text: `no tabs in group "${groupName}"`, isError: true };
         const closed = [];
+        const failed = [];
+        const unknown = [];
         for (const id of inGroup) {
-          await runRaw(["close", id], DEFAULT_TIMEOUT, requestId);
-          forgetTab(id, { file: registryFile() });
-          sessionTabs.delete(id);
-          invalidateTabGroup(id);
-          closed.push(id);
+          const result = await closeTrackedTab(id, requestId);
+          if (result.status === "closed") closed.push(id);
+          else if (result.status === "failed") failed.push(result);
+          else unknown.push(result);
         }
-        deleteGroupNameEntries(groupName);
-        if (closed.includes(currentTabId)) currentTabId = ownedTabs()[0] ?? null;
+        if (failed.length === 0 && unknown.length === 0) deleteGroupNameEntries(groupName);
         return {
-          text: JSON.stringify({ closed, group: groupName, ownedTabs: ownedTabs() }, null, 2),
-          isError: false,
+          text: JSON.stringify({ closed, failed, unknown, group: groupName, ownedTabs: ownedTabs() }, null, 2),
+          isError: failed.length > 0 || unknown.length > 0,
         };
       }
 
@@ -1748,12 +1779,13 @@ async function handle(message) {
   if (method === "notifications/initialized" || method === "notifications/cancelled") {
     if (method === "notifications/cancelled") {
       const target = params?.requestId;
+      const request = requests.get(target);
+      if (request) request.cancelled = true;
       const set = inFlight.get(target);
       if (set) {
         for (const cancel of [...set]) {
           try { cancel(); } catch { /* already gone */ }
         }
-        inFlight.delete(target);
       }
     }
     return;
@@ -1767,6 +1799,12 @@ async function handle(message) {
     return;
   }
   if (method === "tools/call") {
+    if (requests.has(id)) {
+      replyError(id, -32600, "request id is already active");
+      return;
+    }
+    const request = { cancelled: false };
+    requests.set(id, request);
     const name = params?.name;
     const args = params?.arguments || {};
     let replied = false;
@@ -1777,6 +1815,10 @@ async function handle(message) {
     };
     const run = async () => {
       try {
+        if (request.cancelled) {
+          respond({ content: [{ type: "text", text: "raw request cancelled before execution" }], isError: true });
+          return;
+        }
         const result = await callTool(name, args, id);
         const content = [{ type: "text", text: result.text ?? "" }];
         if (result.image) content.push(result.image);
@@ -1786,7 +1828,12 @@ async function handle(message) {
       }
     };
 
-    await scheduleTool(name, args, run);
+    try {
+      await scheduleTool(name, args, run);
+    } finally {
+      requests.delete(id);
+      inFlight.delete(id);
+    }
     return;
   }
   if (id !== undefined && id !== null) replyError(id, -32601, `method not found: ${method}`);
