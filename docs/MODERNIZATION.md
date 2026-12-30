@@ -10,12 +10,12 @@ user data are not test fixtures.
 | 0. Preserve and align | One checkout, original local instructions preserved, reviewed upstream fixes retained | Recovery ref/patch exists; version check and baseline tests | Verified locally |
 | A. Strict targets | Explicit profile/account cannot fall back to another target | Missing/ambiguous selection sends no browser actions; identity verified | Runtime and MCP routing verified locally |
 | B. Session identity | Display labels do not grant ownership; resources are scoped to a browser session | Same-label agents and reused tab IDs stay isolated | Verified locally |
-| C. Execution results | Queued cancellation prevents execution; close results are truthful; scripts have a terminable deadline | Regression tests for cancellation, partial failure, unknown effects and CPU loops | Verified locally |
-| D. Connection lifecycle | Per-client subscriptions and attachment lifetimes, detectable event loss | Two-client isolation, disconnect and resynchronization tests | Planned |
-| E. First use and diagnostics | Setup, profiles, doctor and popup provide actionable connection states | Help works with broken config; no secret diagnostics; recoverable UI states | Planned |
-| F. Upgrade and release | Whole-install rollback and verified distribution artifacts | Failure injection; exact packed/native artifacts verified before publication | Planned |
-| G. Policy and privacy | Invalid configured policy cannot silently grant access | Invalid/revoked policies fail closed; privileged capabilities explicit | Planned |
-| H. System acceptance | Installed-package and real-extension workflows, bounded diagnostics and documented limits | Local fixture E2E, multi-agent/profile checks, clean resource teardown | Planned |
+| C. Execution results | Queued cancellation prevents execution; close results are truthful; scripts have a terminable deadline | Regression tests for cancellation, partial failure, unknown effects and CPU loops | Targeted checks pass; final integration pending |
+| D. Connection lifecycle | Per-client subscriptions and attachment lifetimes, detectable event loss | Two-client isolation, disconnect and resynchronization tests | Implemented and locally tested; real extension integration in progress |
+| E. First use and diagnostics | Setup, profiles, doctor and popup provide actionable connection states | Help works with broken config; no secret diagnostics; recoverable UI states | Core diagnostics/selection/alias complete; two-entry setup, MCP config checks and localized control UI in progress |
+| F. Upgrade and release | Whole-install rollback and verified distribution artifacts | Failure injection; exact packed/native artifacts verified before publication | Local transaction, packed npm and standalone Linux x64 archive checks pass; other OS execution unverified |
+| G. Policy and privacy | Invalid configured policy cannot silently grant access | Invalid/revoked policies fail closed; privileged capabilities explicit | Implemented and locally tested; optional-permission migration assessed separately |
+| H. System acceptance | Installed-package and real-extension workflows, bounded diagnostics and documented limits | Local fixture E2E, multi-agent/profile checks, clean resource teardown | Packed runtime verified; real extension background click fix and complete recipes/CI gate still pending |
 
 Each change includes focused regression checks. Full type, unit, packaging and
 browser checks run at integration points. Mock protocol tests establish
@@ -54,3 +54,19 @@ platform coverage is recorded rather than treated as a pass.
   Test transports now reject pending calls on exit/error and per-request deadline.
 - Runtime validation: 40 runtime/input cases, typecheck, build and dedicated
   direct-CDP browser smoke passed. Real-extension acceptance is tracked separately.
+
+- Execution follow-up: `bfe98cc` drains issued worker RPC before success while
+  preserving caught-error recovery. `e17aff6` waits for external CLI closure on
+  timeout/cancellation with bounded TERM/KILL escalation and honors policy deny
+  after an earlier session approval. Focused worker and MCP terminal tests pass.
+- Packed-runtime follow-up: `9d8a90a` runs the actual extracted npm MCP in both
+  dispatch modes, verifies worker return/page RPC/CPU timeout and recovery, and
+  rejects packages missing worker or subprocess modules. No package was published.
+- Native artifact validation: the final self-contained Linux x64 single-file
+  executable was archived, validated, extracted byte-for-byte and executed from
+  that extraction for both browser protocol modes. Windows/macOS workflow gates
+  are configured but were not executed on this machine. Installed hosts remain
+  unchanged; their versions are separate from this development checkout.
+- Trace work adds opt-in private MCP metadata with hashed identities and no
+  arguments, page output or error text. It establishes queue/dispatch timings;
+  host/extension/DOM timing breakdown remains a separate integration task.

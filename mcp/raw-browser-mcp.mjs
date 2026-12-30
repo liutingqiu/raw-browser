@@ -12,6 +12,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { runIsolatedPageScript } from "./page-script.mjs";
 import { runSubprocess } from "./subprocess.mjs";
+import { createTraceWriter, traceResultCode } from "./trace.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -44,6 +45,7 @@ import {
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_TIMEOUT = Number(process.env.RAW_MCP_TIMEOUT_MS || 60_000);
+const traceWriter = createTraceWriter(process.env.RAW_TRACE_FILE, { warn: (message) => process.stderr.write(message + "\n") });
 
 function findCli() {
   if (process.env.RAW_CLI) return process.env.RAW_CLI;
@@ -467,6 +469,16 @@ SIDE_EFFECT_UNKNOWN: the command may already have acted; inspect before retrying
 }
 
 async function runRaw(argv, timeoutMs = DEFAULT_TIMEOUT, requestId, externalSignal) {
+  const trace = callContexts.getStore()?.trace;
+  const started = performance.now();
+  trace?.event("transport-start");
+  const result = await dispatchRaw(argv, timeoutMs, requestId, externalSignal);
+  trace?.event("transport-end", { durationMs: performance.now() - started, code: traceResultCode(result.text, !result.ok),
+    sideEffectUnknown: String(result.text).includes("SIDE_EFFECT_UNKNOWN") });
+  return result;
+}
+
+async function dispatchRaw(argv, timeoutMs = DEFAULT_TIMEOUT, requestId, externalSignal) {
   if (requests.get(requestId)?.cancelled || externalSignal?.aborted) {
     return { ok: false, text: "raw command cancelled before dispatch" };
   }
@@ -1665,6 +1677,8 @@ function scheduleTool(name, args, run, requestId) {
   const prepare = async () => {
     if (requests.get(requestId)?.cancelled) return false;
     context = await prepareCallContext(name, args, requestId);
+    context.trace = requests.get(requestId)?.trace;
+    context.trace?.event("target", context.target);
     return true;
   };
   const execute = () => context ? callContexts.run(context, run) : run();
@@ -1723,7 +1737,7 @@ async function handle(message) {
     if (method === "notifications/cancelled") {
       const target = params?.requestId;
       const request = requests.get(target);
-      if (request) request.cancelled = true;
+      if (request) { request.cancelled = true; request.trace?.event("cancel-requested"); }
       const set = inFlight.get(target);
       if (set) {
         for (const cancel of [...set]) {
@@ -1746,7 +1760,8 @@ async function handle(message) {
       replyError(id, -32600, "request id is already active");
       return;
     }
-    const request = { cancelled: false };
+    const request = { cancelled: false, trace: traceWriter.start(params?.name, SESSION_ID) };
+    request.trace.event("queued");
     requests.set(id, request);
     const name = params?.name;
     const args = params?.arguments || {};
@@ -1754,9 +1769,12 @@ async function handle(message) {
     const respond = (payload) => {
       if (replied) return;
       replied = true;
+      const text = payload.content?.[0]?.text;
+      request.trace.event("completed", { code: traceResultCode(text, payload.isError), sideEffectUnknown: String(text).includes("SIDE_EFFECT_UNKNOWN") });
       reply(id, payload);
     };
     const run = async () => {
+      request.trace.event("running");
       try {
         if (request.cancelled) {
           respond({ content: [{ type: "text", text: "raw request cancelled before execution" }], isError: true });
