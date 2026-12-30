@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
 import { runIsolatedPageScript } from "../mcp/page-script.mjs";
 
 const run = (code, opts = {}) => runIsolatedPageScript(code, { tabId: "42", methods: {}, timeoutMs: 2_000, ...opts });
@@ -51,4 +52,107 @@ test("raw_run cannot schedule a later browser operation after it returns", async
 test("raw_run page errors are reported, and pre-cancelled scripts never start", async () => {
   await assert.rejects(run('await page.text();', { methods: { text: async () => { throw new Error("page gone"); } } }), /page gone/);
   await assert.rejects(run('throw new Error("must not run")', { signal: AbortSignal.abort() }), { code: "CANCELLED" });
+});
+
+test("raw_run drains every issued page call before reporting success", async () => {
+  const first = Promise.withResolvers();
+  const second = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const signals = [];
+  let settled = false;
+  const running = run('page.click("first"); page.fill("second", "value"); return "done";', {
+    methods: {
+      click: (_args, signal) => { signals.push(signal); return first.promise; },
+      fill: (_args, signal) => { signals.push(signal); started.resolve(); return second.promise; },
+    },
+  }).finally(() => { settled = true; });
+  await started.promise;
+  await delay(30);
+  assert.equal(settled, false);
+  assert.equal(signals.some((signal) => signal.aborted), false);
+  second.resolve("filled");
+  await delay(20);
+  assert.equal(settled, false, "one completed call must not release another pending call");
+  first.resolve("clicked");
+  assert.deepEqual(await running, { logs: [], value: "done" });
+});
+
+test("raw_run reports rejected unawaited page calls, including immediately settled replies", async () => {
+  await assert.rejects(run('Promise.reject(new Error("unhandled script promise")); return "done";'), /unhandled script promise/);
+  for (const code of ['page.click("submit"); return "done";', 'page.click("submit"); await sleep(40); return "done";']) {
+    await assert.rejects(run(code, {
+      methods: { click: async () => { throw new Error("submission refused"); } },
+    }), /submission refused/);
+  }
+  const started = Promise.withResolvers();
+  const rejected = Promise.withResolvers();
+  const running = run('page.text(); page.click("submit"); return "done";', {
+    methods: {
+      text: () => new Promise(() => {}),
+      click: () => { started.resolve(); return rejected.promise; },
+    },
+  });
+  const checked = assert.rejects(running, /late refusal/);
+  await started.promise;
+  await delay(30);
+  rejected.reject(new Error("late refusal"));
+  await checked;
+});
+
+test("raw_run preserves errors handled by the script", async () => {
+  const result = await run('try { await page.click("submit"); } catch (error) { console.log(error.message); } return "recovered";', {
+    methods: { click: async () => { throw new Error("expected refusal"); } },
+  });
+  assert.deepEqual(result, { logs: ["expected refusal"], value: "recovered" });
+  assert.equal((await run('return await page.click("submit").catch(() => "recovered");', {
+    methods: { click: async () => { throw new Error("expected refusal"); } },
+  })).value, "recovered");
+  assert.equal((await run('const pending = page.click("submit"); await sleep(40); return await pending.catch(() => "recovered later");', {
+    methods: { click: async () => { throw new Error("expected refusal"); } },
+  })).value, "recovered later");
+});
+
+test("raw_run drain keeps the original deadline and aborts pending calls on timeout", async () => {
+  let rpcSignal;
+  await assert.rejects(run('page.click("submit"); return "done";', {
+    timeoutMs: 250,
+    methods: { click: (_args, signal) => { rpcSignal = signal; return new Promise(() => {}); } },
+  }), { code: "DEADLINE_EXCEEDED" });
+  assert.equal(rpcSignal.aborted, true);
+});
+
+test("raw_run drain remains cancellable after the script body has returned", async () => {
+  const controller = new AbortController();
+  const started = Promise.withResolvers();
+  let rpcSignal;
+  const running = run('page.click("submit"); return "done";', {
+    signal: controller.signal,
+    methods: { click: (_args, signal) => { rpcSignal = signal; started.resolve(); return new Promise(() => {}); } },
+  });
+  const checked = assert.rejects(running, { code: "CANCELLED" });
+  await started.promise;
+  await delay(40);
+  assert.equal(rpcSignal.aborted, false);
+  controller.abort();
+  await checked;
+  assert.equal(rpcSignal.aborted, true);
+});
+
+test("raw_run stops timers and promise continuations from issuing new calls while draining", async () => {
+  const started = Promise.withResolvers();
+  const released = Promise.withResolvers();
+  const calls = [];
+  const running = run('page.text().then(() => page.click("continuation")); setTimeout(() => page.click("timer"), 40); return "done";', {
+    methods: {
+      text: () => { calls.push("text"); started.resolve(); return released.promise; },
+      click: ([selector]) => { calls.push(selector); },
+    },
+  });
+  await started.promise;
+  await delay(90);
+  assert.deepEqual(calls, ["text"]);
+  released.resolve("read");
+  assert.equal((await running).value, "done");
+  await delay(40);
+  assert.deepEqual(calls, ["text"]);
 });

@@ -3,9 +3,11 @@ import { parentPort, workerData } from "node:worker_threads";
 
 let nextId = 0;
 const pending = new Map();
+let acceptingCalls = true;
 const page = { tabId: workerData.tabId };
 for (const name of workerData.methods) {
   page[name] = (...args) => new Promise((resolve, reject) => {
+    if (!acceptingCalls) { reject(new Error("raw_run script has already returned")); return; }
     const id = ++nextId;
     pending.set(id, { resolve, reject });
     try { parentPort.postMessage({ type: "call", id, method: name, args }); }
@@ -34,10 +36,20 @@ const log = (...args) => {
 };
 const consoleProxy = Object.freeze({ log, info: log, warn: log, error: log });
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, Math.max(0, Number(ms) || 0)));
+const unhandled = new Map();
+process.on("unhandledRejection", (error, promise) => unhandled.set(promise, error));
+process.on("rejectionHandled", (promise) => unhandled.delete(promise));
 try {
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
   const value = await new AsyncFunction("page", "sleep", "console", workerData.code)(page, sleep, consoleProxy);
-  parentPort.postMessage({ type: "done", logs, value });
+  acceptingCalls = false;
+  // Let already-rejected promises report unhandled rejections before success.
+  // Calls whose replies have not arrived remain visible in pendingIds even if
+  // the parent has already received their terminal browser result.
+  await new Promise((resolve) => setImmediate(resolve));
+  if (unhandled.size > 0) throw unhandled.values().next().value;
+  parentPort.postMessage({ type: "done", logs, value, pendingIds: [...pending.keys()] });
 } catch (error) {
+  acceptingCalls = false;
   parentPort.postMessage({ type: "failed", error: String(error?.message ?? error) });
 }
