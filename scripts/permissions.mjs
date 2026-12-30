@@ -16,14 +16,11 @@ const VERSION = 1;
 const DECISIONS = new Set(["allow", "ask", "deny"]);
 /** stat-driven in-memory cache keyed by resolved path. */
 const permissionsCache = new Map();
+const configuredPolicies = new Set();
 
 function statKey(file) {
-  try {
-    const st = fs.statSync(file, { bigint: true });
-    return { ino: st.ino, size: st.size, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs };
-  } catch {
-    return null;
-  }
+  const st = fs.statSync(file, { bigint: true });
+  return { ino: st.ino, size: st.size, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs };
 }
 
 function sameStat(a, b) {
@@ -47,48 +44,96 @@ function emptyPermissions() {
   return { version: VERSION, defaultAccess: "allow", origins: {} };
 }
 
-function normalize(raw) {
-  if (!raw || typeof raw !== "object") return emptyPermissions();
-  const defaultAccess = DECISIONS.has(raw.defaultAccess) ? raw.defaultAccess : "allow";
+export class PermissionsPolicyError extends Error {
+  constructor(code, file, detail) {
+    const resolved = path.resolve(file);
+    const recovery = "Repair the permissions file or restore a known-good backup, then retry. Approval cannot replace an invalid policy.";
+    super(`${code}: permissions policy at ${resolved}: ${detail}. ${recovery}`);
+    this.name = "PermissionsPolicyError";
+    this.code = code;
+    this.path = resolved;
+    this.recovery = recovery;
+  }
+
+  toJSON() {
+    return { code: this.code, message: this.message, path: this.path, recovery: this.recovery };
+  }
+}
+
+function record(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function normalize(raw, file) {
+  const invalid = (detail) => { throw new PermissionsPolicyError("RAW_PERMISSIONS_INVALID_SCHEMA", file, detail); };
+  if (!record(raw)) invalid("expected a policy object");
+  if (Object.keys(raw).some((key) => !["version", "defaultAccess", "origins"].includes(key))) invalid("unknown policy field");
+  if (raw.version !== undefined && raw.version !== VERSION) invalid("unsupported policy version (expected 1)");
+  if (!DECISIONS.has(raw.defaultAccess)) invalid("defaultAccess must be allow, ask or deny");
+  if (raw.origins !== undefined && !record(raw.origins)) invalid("origins must be an object");
   const origins = {};
-  if (raw.origins && typeof raw.origins === "object") {
+  if (raw.origins) {
     for (const [origin, entry] of Object.entries(raw.origins)) {
-      if (!entry || typeof entry !== "object") continue;
-      if (!DECISIONS.has(entry.access)) continue;
+      if (originFor(origin) !== origin) invalid("origin keys must be canonical http(s) origins");
+      if (!record(entry) || !DECISIONS.has(entry.access)) invalid("each origin must have allow, ask or deny access");
+      if (Object.keys(entry).some((key) => !["access", "approvedAt"].includes(key))) invalid("unknown origin policy field");
+      if (entry.approvedAt !== undefined && (typeof entry.approvedAt !== "number" || !Number.isFinite(entry.approvedAt) || entry.approvedAt < 0)) invalid("approvedAt must be a non-negative timestamp");
       origins[origin] = {
         access: entry.access,
-        approvedAt: Number(entry.approvedAt) || 0,
+        approvedAt: entry.approvedAt ?? 0,
       };
     }
   }
-  return { version: VERSION, defaultAccess, origins };
+  return { version: VERSION, defaultAccess: raw.defaultAccess, origins };
 }
 
 function readPermissionsCached(file = defaultPermissionsPath()) {
   const resolved = path.resolve(file);
-  const st = statKey(resolved);
-  if (!st) {
+  let st;
+  try {
+    st = statKey(resolved);
+    configuredPolicies.add(resolved);
+  } catch (error) {
     permissionsCache.delete(resolved);
-    return emptyPermissions();
+    if (error?.code === "ENOENT" && !configuredPolicies.has(resolved)) {
+      // A dangling symlink is a configured but unavailable policy, not first use.
+      try { fs.lstatSync(resolved); configuredPolicies.add(resolved); } catch (linkError) {
+        if (linkError?.code === "ENOENT") return emptyPermissions();
+      }
+    }
+    configuredPolicies.add(resolved);
+    throw new PermissionsPolicyError("RAW_PERMISSIONS_UNREADABLE", resolved, "cannot read the configured policy");
   }
   if (st.ino !== 0n) {
     const cached = permissionsCache.get(resolved);
     if (cached && sameStat(cached.stat, st)) return cached.state;
   }
   try {
-    const text = fs.readFileSync(resolved, "utf8").replace(/^\ufeff/, "");
-    const state = normalize(JSON.parse(text));
+    let text;
+    try { text = fs.readFileSync(resolved, "utf8").replace(/^\ufeff/, ""); } catch {
+      throw new PermissionsPolicyError("RAW_PERMISSIONS_UNREADABLE", resolved, "cannot read the configured policy");
+    }
+    let parsed;
+    try { parsed = JSON.parse(text); } catch {
+      throw new PermissionsPolicyError("RAW_PERMISSIONS_INVALID_JSON", resolved, "invalid JSON");
+    }
+    const state = normalize(parsed, resolved);
     if (st.ino !== 0n) permissionsCache.set(resolved, { stat: st, state });
     else permissionsCache.delete(resolved);
     return state;
-  } catch {
+  } catch (error) {
     permissionsCache.delete(resolved);
-    return emptyPermissions();
+    throw error;
   }
 }
 
 export function readPermissions(file = defaultPermissionsPath()) {
   return clonePermissions(readPermissionsCached(file));
+}
+
+/** Validate before granting even a process-local approval. Never repairs or writes. */
+export function assertPermissionsHealthy(file = defaultPermissionsPath()) {
+  readPermissionsCached(file);
 }
 
 function writePermissions(state, file) {
@@ -97,7 +142,9 @@ function writePermissions(state, file) {
   const tmp = `${resolved}.${process.pid}.${Date.now()}.tmp`;
   fs.writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
   fs.renameSync(tmp, resolved);
-  const st = statKey(resolved);
+  configuredPolicies.add(resolved);
+  let st;
+  try { st = statKey(resolved); } catch { /* a later read reports the failure */ }
   if (st && st.ino !== 0n) permissionsCache.set(resolved, { stat: st, state: clonePermissions(state) });
   else permissionsCache.delete(resolved);
 }
@@ -127,9 +174,9 @@ export function originFor(url) {
  * origin model and always allowed; the caller can still refuse on its own.
  */
 export function accessFor(url, { file = defaultPermissionsPath(), permissions } = {}) {
+  const state = permissions === undefined ? readPermissionsCached(file) : normalize(permissions, file);
   const origin = originFor(url);
   if (!origin) return { origin: null, decision: "allow", source: "non-http" };
-  const state = permissions ?? readPermissionsCached(file);
   const entry = state.origins[origin];
   if (entry) return { origin, decision: entry.access, source: "origin" };
   return { origin, decision: state.defaultAccess, source: "default" };

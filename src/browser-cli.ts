@@ -13,6 +13,8 @@ const BRIDGE_INSTALLER = path.join(PACKAGE_ROOT, "scripts", "install-edge-bridge
 const HELP = `raw - browser automation runtime
 
 Usage:
+  raw doctor [--json]
+  raw profiles list [--json]
   raw status
   raw run [options] < script.js
   raw run -e "console.log(await page.title())"
@@ -46,57 +48,84 @@ let command = "run";
 if (args[0] && !args[0].startsWith("-")) command = args.shift()!;
 
 const rawHome = process.env.RAW_HOME || path.join(os.homedir(), ".raw");
-const browserProfileConfig = path.join(rawHome, "browser-profiles", "current.json");
-let defaultBrowserProfile = DEFAULT_BROWSER_PROFILE;
-let defaultBrowserPath: string | undefined;
-let bridgeBrowser: "edge" | "chrome" | undefined;
 
-try {
-  const current = JSON.parse(fs.readFileSync(browserProfileConfig, "utf8").replace(/^﻿/, ""));
-  if (typeof current.profile === "string" && path.isAbsolute(current.profile)) defaultBrowserProfile = current.profile;
-  if (typeof current.browser === "string" && path.isAbsolute(current.browser)) defaultBrowserPath = current.browser;
-  if (current.mode === "edge-extension") bridgeBrowser = "edge";
-  else if (current.mode === "chrome-extension") bridgeBrowser = "chrome";
-  else if (current.mode === "extension") bridgeBrowser = current.browser === "chrome" ? "chrome" : "edge";
-  if (typeof current.account === "string" && current.account.trim()) {
-    process.env.RAW_BROWSER_ACCOUNT ??= current.account.trim();
-  }
-} catch (error: any) {
-  if (error?.code !== "ENOENT") {
-    process.stderr.write(`raw: invalid browser profile config ${browserProfileConfig}: ${error.message}\n`);
-    process.exit(2);
-  }
-}
+function configureBrowser() {
+  const browserProfileConfig = path.join(rawHome, "browser-profiles", "current.json");
+  let defaultBrowserProfile = DEFAULT_BROWSER_PROFILE;
+  let defaultBrowserPath: string | undefined;
+  let bridgeBrowser: "edge" | "chrome" | undefined;
 
-process.env.RAW_BROWSER_PROFILE ??= defaultBrowserProfile;
-if (defaultBrowserPath) process.env.RAW_BROWSER_PATH ??= defaultBrowserPath;
-if (bridgeBrowser) {
-  const bridgeConfigPath = path.join(rawHome, `${bridgeBrowser}-bridge.json`);
   try {
-    const bridgeConfig = JSON.parse(fs.readFileSync(bridgeConfigPath, "utf8").replace(/^﻿/, ""));
-    if (typeof bridgeConfig.token !== "string" || !bridgeConfig.token) {
-      throw new Error("missing token");
+    const current = JSON.parse(fs.readFileSync(browserProfileConfig, "utf8").replace(/^﻿/, ""));
+    if (typeof current.profile === "string" && path.isAbsolute(current.profile)) defaultBrowserProfile = current.profile;
+    if (typeof current.browser === "string" && path.isAbsolute(current.browser)) defaultBrowserPath = current.browser;
+    if (current.mode === "edge-extension") bridgeBrowser = "edge";
+    else if (current.mode === "chrome-extension") bridgeBrowser = "chrome";
+    else if (current.mode === "extension") bridgeBrowser = current.browser === "chrome" ? "chrome" : "edge";
+    if (typeof current.account === "string" && current.account.trim()) {
+      process.env.RAW_BROWSER_ACCOUNT ??= current.account.trim();
     }
-    process.env.RAW_BROWSER_EXTERNAL_BRIDGE ??= "1";
-    process.env.RAW_BROWSER_BRIDGE_BROWSER ??= bridgeBrowser;
-    process.env.RAW_BROWSER_BRIDGE_TOKEN ??= bridgeConfig.token;
-    process.env.RAW_BRIDGE_CONFIG ??= bridgeConfigPath;
   } catch (error: any) {
-    process.stderr.write(
-      `raw: cannot use the ${bridgeBrowser} extension bridge (${bridgeConfigPath}): ${error.message}. Run the bridge installer first: node "${BRIDGE_INSTALLER}" --browser ${bridgeBrowser}.\n`,
-    );
-    process.exit(2);
+    if (error?.code !== "ENOENT") {
+      process.stderr.write(`raw: invalid browser profile config ${browserProfileConfig}: ${error.message}\n`);
+      process.exit(2);
+    }
   }
+
+  process.env.RAW_BROWSER_PROFILE ??= defaultBrowserProfile;
+  if (defaultBrowserPath) process.env.RAW_BROWSER_PATH ??= defaultBrowserPath;
+  if (bridgeBrowser) {
+    const bridgeConfigPath = path.join(rawHome, `${bridgeBrowser}-bridge.json`);
+    try {
+      const bridgeConfig = JSON.parse(fs.readFileSync(bridgeConfigPath, "utf8").replace(/^﻿/, ""));
+      if (typeof bridgeConfig.token !== "string" || !bridgeConfig.token) {
+        throw new Error("missing token");
+      }
+      process.env.RAW_BROWSER_EXTERNAL_BRIDGE ??= "1";
+      process.env.RAW_BROWSER_BRIDGE_BROWSER ??= bridgeBrowser;
+      process.env.RAW_BROWSER_BRIDGE_TOKEN ??= bridgeConfig.token;
+      process.env.RAW_BRIDGE_CONFIG ??= bridgeConfigPath;
+    } catch (error: any) {
+      process.stderr.write(
+        `raw: cannot use the ${bridgeBrowser} extension bridge (${bridgeConfigPath}): ${error.message}. Run the bridge installer first: node "${BRIDGE_INSTALLER}" --browser ${bridgeBrowser}.\n`,
+      );
+      process.exit(2);
+    }
+  }
+  process.env.RAW_DOWNLOAD_DIR ??= DEFAULT_DOWNLOAD_DIR;
 }
-process.env.RAW_DOWNLOAD_DIR ??= DEFAULT_DOWNLOAD_DIR;
 
 if (command === "help" || args.includes("-h") || args.includes("--help")) {
   process.stdout.write(HELP);
+} else if (command === "doctor" || command === "profiles") {
+  try {
+    const json = args.includes("--json");
+    const options = args.filter((arg) => arg !== "--json");
+    if (command === "doctor" && options.length) throw new Error(`unknown doctor option "${options[0]}"`);
+    if (command === "profiles" && (options.length !== 1 || options[0] !== "list")) throw new Error("usage: raw profiles list [--json]");
+    const diagnostics = await import("./cli-diagnostics.ts");
+    const result = command === "doctor" ? await diagnostics.doctor(rawHome) : diagnostics.listProfiles(rawHome);
+    if (json) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    else {
+      process.stdout.write(`Raw ${command === "doctor" ? "diagnostics (read-only)" : "profiles"}: ${result.ok ? "ok" : "needs attention"}\n`);
+      process.stdout.write(`mode: ${result.current.mode}\n`);
+      for (const profile of result.profiles) process.stdout.write(`${profile.selected ? "*" : "-"} ${profile.browser} ${profile.profileId || "identity pending"}  pid=${profile.pid} port=${profile.port} ${profile.alive ? "running" : "stale"}\n`);
+      if (!result.profiles.length) process.stdout.write("No extension profiles are registered.\n");
+      const probes = "probes" in result && Array.isArray(result.probes) ? result.probes : [];
+      for (const probe of probes) process.stdout.write(`${probe.browser} local port ${probe.port}: ${probe.status}${probe.readiness ? ` (${probe.readiness})` : ""}\n`);
+      for (const issue of result.issues) process.stdout.write(`${issue.code}: ${issue.message}${issue.recovery ? ` ${issue.recovery}` : ""}\n`);
+    }
+    if (!result.ok) process.exitCode = 1;
+  } catch (error) {
+    process.stderr.write(`raw: ${error instanceof Error ? error.message : String(error)}\n`);
+    process.exitCode = 2;
+  }
 } else if (command !== "run" && command !== "status") {
   process.stderr.write(`raw: unknown command "${command}"\n\n${HELP}`);
   process.exitCode = 2;
 } else {
   try {
+    configureBrowser();
     let code: string | undefined;
     let timeoutMs = 180_000;
     let space: string | undefined;

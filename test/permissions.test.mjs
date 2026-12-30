@@ -9,7 +9,9 @@ import path from "node:path";
 import {
   accessFor,
   approveOrigin,
+  assertPermissionsHealthy,
   originFor,
+  PermissionsPolicyError,
   readPermissions,
 } from "../scripts/permissions.mjs";
 
@@ -59,9 +61,50 @@ test("Permissions: bare hosts and ports normalize, other schemes are outside the
   assert.equal(accessFor("file:///tmp/a.html", { file: tempFile() }).decision, "allow");
 });
 
-test("Permissions: a corrupt file reads as the default policy", () => {
+test("Permissions: corrupt configured policy blocks reads, access and approval without rewriting it", () => {
   const file = tempFile();
-  fs.writeFileSync(file, "{ not json");
-  assert.equal(readPermissions(file).defaultAccess, "allow");
-  assert.deepEqual(readPermissions(file).origins, {});
+  const damaged = "{ not json";
+  fs.writeFileSync(file, damaged);
+  for (const action of [() => readPermissions(file), () => accessFor("https://example.com", { file }), () => assertPermissionsHealthy(file), () => approveOrigin("https://example.com", { file })]) {
+    assert.throws(action, (error) => {
+      assert.ok(error instanceof PermissionsPolicyError);
+      assert.equal(error.code, "RAW_PERMISSIONS_INVALID_JSON");
+      assert.equal(error.path, file);
+      assert.match(error.recovery, /Approval cannot replace/);
+      assert.equal(error.toJSON().code, error.code);
+      return true;
+    });
+  }
+  assert.equal(fs.readFileSync(file, "utf8"), damaged);
+});
+
+test("Permissions: invalid schema never normalizes into a broader policy", () => {
+  const file = tempFile();
+  for (const raw of [null, [], {}, { defaultAccess: "alow" }, { version: 2, defaultAccess: "allow" }, { defaultAccess: "allow", origin: {} }, { defaultAccess: "ask", origins: [] }, { defaultAccess: "ask", origins: { "https://x.example": { access: "alow" } } }, { defaultAccess: "ask", origins: { "https://x.example/path": { access: "allow" } } }, { defaultAccess: "ask", origins: { "https://x.example": { access: "deny", approvedAt: -1 } } }]) {
+    fs.writeFileSync(file, JSON.stringify(raw));
+    assert.throws(() => accessFor("https://x.example", { file }), { code: "RAW_PERMISSIONS_INVALID_SCHEMA" });
+  }
+});
+
+test("Permissions: an unreadable configured path is not treated as a missing first-use file", () => {
+  const file = tempFile();
+  fs.mkdirSync(file);
+  assert.throws(() => readPermissions(file), { code: "RAW_PERMISSIONS_UNREADABLE" });
+  assert.throws(() => approveOrigin("https://x.example", { file }), { code: "RAW_PERMISSIONS_UNREADABLE" });
+  assert.equal(fs.statSync(file).isDirectory(), true);
+});
+
+test("Permissions: policy damage invalidates a previously cached approval and can be repaired", () => {
+  const file = tempFile();
+  fs.writeFileSync(file, JSON.stringify({ defaultAccess: "allow" }));
+  assert.equal(accessFor("https://x.example", { file }).decision, "allow");
+  fs.writeFileSync(file, "{broken");
+  assert.throws(() => accessFor("https://x.example", { file }), { code: "RAW_PERMISSIONS_INVALID_JSON" });
+  // Non-http actions must still validate configured policy before the caller acts.
+  assert.throws(() => accessFor("about:blank", { file }), { code: "RAW_PERMISSIONS_INVALID_JSON" });
+  fs.writeFileSync(file, JSON.stringify({ version: 1, defaultAccess: "deny", origins: {} }));
+  assert.equal(accessFor("https://x.example", { file }).decision, "deny");
+  fs.unlinkSync(file);
+  assert.throws(() => accessFor("https://x.example", { file }), { code: "RAW_PERMISSIONS_UNREADABLE" });
+  assert.throws(() => approveOrigin("https://x.example", { file }), { code: "RAW_PERMISSIONS_UNREADABLE" });
 });
