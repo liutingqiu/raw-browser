@@ -67,7 +67,7 @@ function world(withWorker = false, options = {}) {
     crypto: { randomUUID: () => "test-profile" },
     fetch: async (url) => { calls.fetches.push(url); throw new Error("network must not be used for identity"); },
     setTimeout: (fn, ms) => { const timer = setTimeout(fn, options.fastDeadlines && ms === 2500 ? 15 : ms); timer.unref(); return timer; },
-    clearTimeout,
+    clearTimeout, AbortController,
   });
   vm.runInContext(coreSource, context);
   let bridge;
@@ -373,4 +373,112 @@ test("Worker pause prevents pending attachment from starting a command and prese
   assert.deepEqual(plain(tabs), before);
   assert.deepEqual(plain((await statusOf(chrome)).controls), {available:true,clientCount:0,tabCount:0,clients:[]});
   assert.deepEqual(calls.fetches, []);
+});
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+}
+const clickRequest = (requestId) => ({ kind: "request", requestId, op: "cdp", payload: { clientId: "cancel-client", tabId: 11, method: "Raw.click", params: { selector: "button", helpersVersion: "test" } } });
+const nativeResponse = (port, requestId) => port.messages.filter((message) => message.kind === "response" && message.requestId === requestId);
+
+test("Worker cancellation reaches pending extension input, duplicate ids do not replace it, and completed ids are cleaned up", async () => {
+  const { chrome, context, calls } = world(true);
+  await turn();
+  const port = calls.ports[0];
+  const gate = deferred(), entered = deferred();
+  chrome.debugger.sendCommand = async ({ tabId }, method, params) => {
+    calls.commands.push({ tabId, method });
+    if (method === "Runtime.evaluate") { entered.resolve(); await gate.promise; return { result: { value: { x: 24, y: 18 } } }; }
+    return {};
+  };
+  const request = clickRequest("cancel-native");
+  const pending = context.handleNativeMessage(request, port);
+  await entered.promise;
+  await context.handleNativeMessage({ ...request, payload: { ...request.payload, method: "Runtime.enable" } }, port);
+  assert.deepEqual(calls.commands.map((call) => call.method), ["Emulation.setFocusEmulationEnabled", "Runtime.evaluate"]);
+  await context.handleNativeMessage({ kind: "cancel", requestId: request.requestId }, port);
+  await pending;
+  const responses = nativeResponse(port, request.requestId);
+  assert.equal(responses.length, 1);
+  assert.equal(responses[0].ok, false);
+  assert.match(responses[0].error, /REQUEST_CANCELLED/);
+  assert.equal(calls.commands.some((call) => call.method.startsWith("Input.")), false);
+  gate.resolve(); await turn(); await turn();
+  await context.handleNativeMessage({ ...request, payload: { ...request.payload, method: "Runtime.enable" } }, port);
+  assert.equal(nativeResponse(port, request.requestId).length, 2);
+  assert.equal(nativeResponse(port, request.requestId)[1].ok, true);
+  assert.equal(calls.commands.some((call) => call.method.startsWith("Input.")), false);
+});
+
+test("Worker ignores stale-port cancel frames and still completes the current port's click", async () => {
+  const { chrome, context, calls } = world(true);
+  await turn();
+  const port = calls.ports[0];
+  const gate = deferred(), entered = deferred();
+  const inputs = [];
+  chrome.debugger.sendCommand = async (_target, method, params) => {
+    if (method === "Runtime.evaluate") { entered.resolve(); await gate.promise; return { result: { value: { x: 24, y: 18 } } }; }
+    if (method.startsWith("Input.")) inputs.push(params.type);
+    return {};
+  };
+  const pending = context.handleNativeMessage(clickRequest("stale-cancel"), port);
+  await entered.promise;
+  await context.handleNativeMessage({ kind: "cancel", requestId: "stale-cancel" }, {});
+  gate.resolve(); await pending;
+  assert.equal(nativeResponse(port, "stale-cancel")[0].ok, true);
+  assert.deepEqual(inputs, ["mousePressed", "mouseReleased"]);
+});
+
+test("Native disconnect aborts outstanding input and suppresses departed-port responses", async () => {
+  const { bridge, chrome, context, calls } = world(true);
+  await turn();
+  const oldPort = calls.ports[0];
+  const gate = deferred(), entered = deferred();
+  const inputs = [];
+  chrome.debugger.sendCommand = async (_target, method, params) => {
+    if (method === "Runtime.evaluate") { entered.resolve(); await gate.promise; return { result: { value: { x: 24, y: 18 } } }; }
+    if (method.startsWith("Input.")) inputs.push(params.type);
+    return {};
+  };
+  const pending = context.handleNativeMessage(clickRequest("departed"), oldPort);
+  await entered.promise;
+  await oldPort.onDisconnect.emit(); await pending;
+  gate.resolve(); await turn(); await turn();
+  assert.deepEqual(inputs, []);
+  assert.deepEqual(nativeResponse(oldPort, "departed"), []);
+  assert.deepEqual(plain(bridge.controlSnapshot()), { clientCount: 0, tabCount: 0, clients: [] });
+  context.connect(); await turn();
+  const newPort = calls.ports.at(-1);
+  assert.notEqual(newPort, oldPort);
+  const request = clickRequest("departed");
+  await context.handleNativeMessage({ ...request, payload: { ...request.payload, method: "Runtime.enable" } }, newPort);
+  assert.equal(nativeResponse(newPort, "departed")[0].ok, true);
+});
+
+test("Worker trace echo validates the id, includes only opt-in duration, and also covers failures", async () => {
+  const { context, calls } = world(true);
+  await turn();
+  const port = calls.ports[0];
+  const traceId = "8d8a27e1-4ec3-42e7-865c-7dfc8d4f3202";
+  const invoke = async (requestId, extra) => {
+    await context.handleNativeMessage({ kind: "request", requestId, op: "listTabs", payload: { clientId: "trace-client" }, ...extra }, port);
+    return nativeResponse(port, requestId)[0];
+  };
+  const normal = await invoke("trace-default", { traceId });
+  assert.deepEqual(normal.rawTrace, { traceId });
+  const timed = await invoke("trace-timed", { traceId, traceTimings: true });
+  assert.deepEqual(Object.keys(timed.rawTrace).sort(), ["durationMs", "traceId"]);
+  assert.equal(Number.isFinite(timed.rawTrace.durationMs), true);
+  assert.ok(timed.rawTrace.durationMs >= 0);
+  const failed = await invoke("trace-failed", { traceId, traceTimings: true, op: "unsupported-test-operation" });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.rawTrace.traceId, traceId);
+  assert.equal(Number.isFinite(failed.rawTrace.durationMs), true);
+  assert.deepEqual((await invoke("trace-no-flag", { traceId, traceTimings: "true" })).rawTrace, { traceId });
+  for (const [index, invalid] of ["", "https://private.invalid/secret", traceId + "\n", traceId.replaceAll("-", "")].entries()) {
+    assert.equal((await invoke("trace-invalid-" + index, { traceId: invalid, traceTimings: true })).rawTrace, undefined);
+  }
+  assert.equal((await invoke("trace-none", {})).rawTrace, undefined);
 });

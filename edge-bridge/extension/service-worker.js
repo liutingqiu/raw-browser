@@ -16,6 +16,7 @@ let hostEpoch = "";
 let connectionCode = "STARTING";
 const bridge = RawEdgeBridgeCore.createBridgeExecutor(chrome);
 const controlReferences = new Map();
+const nativeRequests = new Map();
 let nextControlReference = 0;
 
 /** Local display references never reveal native client ids or page metadata. */
@@ -103,6 +104,11 @@ function dropPort(port) {
   hostCapabilities = [];
   hostEpoch = "";
   connectionCode = paused ? "PAUSED" : "HOST_DISCONNECTED";
+  for (const [id, request] of nativeRequests) {
+    if (request.port !== port) continue;
+    nativeRequests.delete(id);
+    request.controller.abort();
+  }
   // The departed host owned every client id from this native-port lifetime.
   controlReferences.clear();
   void bridge.releaseAllClients().catch(() => {});
@@ -196,15 +202,32 @@ async function handleNativeMessage(message, sourcePort = nativePort) {
       : message.protocolVersion !== "1" ? "PROTOCOL_UNSUPPORTED" : !hostCapabilities.includes("client-lifecycle-v1") ? "CAPABILITY_UNSUPPORTED" : !hostEpoch ? "HOST_IDENTITY_UNRESOLVED" : "PROFILE_UNRESOLVED";
     return;
   }
+  if (message?.kind === "cancel" && typeof message.requestId === "string") {
+    const active = nativeRequests.get(message.requestId);
+    if (active?.port === sourcePort) active.controller.abort();
+    return;
+  }
   if (message?.kind !== "request" || typeof message.requestId !== "string") return;
+  // Duplicates cannot replace a live controller or cause two responses for one id.
+  if (nativeRequests.has(message.requestId)) return;
+  const controller = new AbortController();
+  const active = { port: sourcePort, controller };
+  nativeRequests.set(message.requestId, active);
+  const traceId = typeof message.traceId === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(message.traceId) ? message.traceId : undefined;
+  let durationMs;
+  const trace = () => traceId ? { rawTrace: { traceId, ...(message.traceTimings === true ? { durationMs } : {}) } } : {};
   try {
-    const result = await bridge.execute(message);
-    post({ kind: "response", requestId: message.requestId, ok: true, result: result ?? {} }, sourcePort);
+    const started = Date.now();
+    let result;
+    try { result = await bridge.execute(message, { signal: controller.signal }); }
+    finally { durationMs = Math.max(0, Date.now() - started); }
+    if (controller.signal.aborted) throw new Error("REQUEST_CANCELLED: request was cancelled; SIDE_EFFECT_UNKNOWN: inspect the page before retrying");
+    post({ kind: "response", requestId: message.requestId, ok: true, result: result ?? {}, ...trace() }, sourcePort);
     if (sourcePort !== nativePort) return;
     try {
-      await emitLifecycleEvents(message, sourcePort);
+      await emitLifecycleEvents(message, sourcePort, controller.signal);
     } catch (error) {
-      post({ kind: "bridgeWarning", message: String(error?.message ?? error) });
+      if (!controller.signal.aborted) post({ kind: "bridgeWarning", message: String(error?.message ?? error) }, sourcePort);
     }
   } catch (error) {
     post({
@@ -212,7 +235,10 @@ async function handleNativeMessage(message, sourcePort = nativePort) {
       requestId: message.requestId,
       ok: false,
       error: String(error?.message ?? error),
+      ...trace(),
     }, sourcePort);
+  } finally {
+    if (nativeRequests.get(message.requestId) === active) nativeRequests.delete(message.requestId);
   }
 }
 
@@ -221,14 +247,15 @@ async function handleNativeMessage(message, sourcePort = nativePort) {
  * the client asked. Real CDP delivers those as lifecycle events; without this
  * a browser-level client sees an empty target list until the next tab opens.
  */
-async function emitLifecycleEvents(message, sourcePort) {
+async function emitLifecycleEvents(message, sourcePort, signal) {
+  if (signal?.aborted) return;
   const method = message.payload?.method;
   const params = message.payload?.params ?? {};
   const clientId = message.payload?.clientId ?? "legacy";
   if (method === "Target.setDiscoverTargets" && params.discover === true) {
     const tabs = await bridge.execute({ op: "listTabs", payload: { clientId } });
     for (const tab of tabs ?? []) {
-      if (sourcePort !== nativePort || !bridge.shouldEmitTargetEvents(clientId)) return;
+      if (signal?.aborted || sourcePort !== nativePort || !bridge.shouldEmitTargetEvents(clientId)) return;
       post({ kind: "browserEvent", clientId, method: "Target.targetCreated", params: { targetInfo: RawEdgeBridgeCore.targetInfo(tab) } }, sourcePort);
     }
   }
@@ -236,9 +263,9 @@ async function emitLifecycleEvents(message, sourcePort) {
     const tabs = await bridge.execute({ op: "listTabs", payload: { clientId } });
     for (const tab of tabs ?? []) {
       try {
-        if (sourcePort !== nativePort || !bridge.shouldAutoAttach(clientId)) return;
-        await bridge.ensureAttached(tab.id, clientId, "auto");
-        if (sourcePort !== nativePort || !bridge.shouldAutoAttach(clientId)) return;
+        if (signal?.aborted || sourcePort !== nativePort || !bridge.shouldAutoAttach(clientId)) return;
+        await bridge.ensureAttached(tab.id, clientId, "auto", signal);
+        if (signal?.aborted || sourcePort !== nativePort || !bridge.shouldAutoAttach(clientId)) return;
         post({
           kind: "browserEvent",
           clientId,

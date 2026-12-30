@@ -508,6 +508,7 @@
     const clients = new Map();
     const tabLeases = new Map(); // tabId -> Map(clientId, lease token)
     const focusEmulation = new Map(); // latest successful explicit state on our debugger attachment
+    const debuggerGenerations = new Map(); // retired commands settle before this tab can attach again
     const LEGACY_CLIENT = "legacy";
 
     function clientKey(value) {
@@ -528,12 +529,133 @@
       return clients.get(client.id) === client;
     }
 
-    function withTabQueue(tabId, action) {
+    function cancellationError() {
+      return new Error("REQUEST_CANCELLED: request was cancelled before completion");
+    }
+
+    function throwIfCancelled(signal) {
+      if (signal?.aborted) throw cancellationError();
+    }
+
+    function waitWithSignal(promise, signal, canCancel = () => true) {
+      if (!signal) return promise;
+      return new Promise((resolve, reject) => {
+        const aborted = () => { if (canCancel()) reject(cancellationError()); };
+        signal.addEventListener("abort", aborted, { once: true });
+        promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", aborted));
+        if (signal.aborted) aborted();
+      });
+    }
+
+    function withTabQueue(tabId, action, signal) {
       const previous = tabQueues.get(tabId) ?? Promise.resolve();
-      const pending = previous.catch(() => {}).then(action);
+      let started = false;
+      const pending = previous.catch(() => {}).then(() => {
+        throwIfCancelled(signal);
+        started = true;
+        return action();
+      });
       tabQueues.set(tabId, pending);
-      return pending.finally(() => {
+      const tracked = pending.finally(() => {
         if (tabQueues.get(tabId) === pending) tabQueues.delete(tabId);
+      });
+      return waitWithSignal(tracked, signal, () => !started);
+    }
+
+    function quarantinedError(tabId) {
+      return new Error(`DEBUGGER_QUARANTINED: tab ${tabId} is awaiting command settlement and confirmed detach; inspect its state before retrying`);
+    }
+
+    function assertGeneration(generation, states = ["active"]) {
+      if (!generation || debuggerGenerations.get(generation.tabId) !== generation || !states.includes(generation.state)) {
+        throw quarantinedError(generation?.tabId ?? "unknown");
+      }
+    }
+
+    function forgetAttachment(tabId) {
+      attachedTabs.delete(tabId);
+      focusEmulation.delete(tabId);
+      tabLeases.delete(tabId);
+      for (const client of clients.values()) client.leases.delete(tabId);
+      clearTabOverlayState(tabId);
+    }
+
+    function detachedAlready(error) {
+      return /debugger is not attached|no debugger session with given id|no tab with (?:given )?id/i.test(String(error?.message ?? error));
+    }
+
+    // A detach acknowledgement is insufficient while an old attach or command
+    // is unresolved. Interrupt it, then confirm detachment after every old
+    // promise settles. Failed/hung recovery leaves new requests blocked.
+    function recoverGeneration(generation) {
+      if (debuggerGenerations.get(generation.tabId) !== generation || generation.state !== "quarantined"
+        || generation.recovering || generation.recoveryFailed
+        || (generation.detachAttempted && generation.pending.size > 0)) return;
+      const pendingBeforeDetach = generation.pending.size;
+      generation.detachAttempted = true;
+      generation.recovering = true;
+      const confirmed = () => {
+        generation.recovering = false;
+        if (debuggerGenerations.get(generation.tabId) !== generation) return;
+        if (pendingBeforeDetach === 0 && generation.pending.size === 0) {
+          debuggerGenerations.delete(generation.tabId);
+        } else if (generation.pending.size === 0) recoverGeneration(generation);
+      };
+      Promise.resolve().then(() => chromeApi.debugger.detach({ tabId: generation.tabId })).then(confirmed, (error) => {
+        if (detachedAlready(error)) { confirmed(); return; }
+        generation.recovering = false;
+        generation.recoveryFailed = true;
+      });
+    }
+
+    function quarantineGeneration(generation) {
+      if (!generation || debuggerGenerations.get(generation.tabId) !== generation) return;
+      generation.state = "quarantined";
+      forgetAttachment(generation.tabId);
+      for (const reject of [...generation.waiters]) reject(quarantinedError(generation.tabId));
+      recoverGeneration(generation);
+    }
+
+    function debuggerOperation(generation, action, label, timeoutMs, signal, states = ["active"]) {
+      assertGeneration(generation, states);
+      throwIfCancelled(signal);
+      let underlying;
+      try { underlying = Promise.resolve(action()); }
+      catch (error) { underlying = Promise.reject(error); }
+      generation.pending.add(underlying);
+      return new Promise((resolve, reject) => {
+        let settled = false;
+        let timer;
+        const finish = (error, value) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", aborted);
+          generation.waiters.delete(retired);
+          if (error) reject(error); else resolve(value);
+        };
+        const retired = (error) => finish(error);
+        const aborted = () => {
+          finish(cancellationError());
+          quarantineGeneration(generation);
+        };
+        generation.waiters.add(retired);
+        signal?.addEventListener("abort", aborted, { once: true });
+        timer = setTimeout(() => {
+          finish(new Error(`${label} timed out on tab ${generation.tabId} after ${timeoutMs}ms; DEBUGGER_QUARANTINED: inspect the tab before retrying`));
+          quarantineGeneration(generation);
+        }, timeoutMs);
+        underlying.then((value) => {
+          generation.pending.delete(underlying);
+          try { assertGeneration(generation, states); finish(null, value); }
+          catch (error) { finish(error); }
+          recoverGeneration(generation);
+        }, (error) => {
+          generation.pending.delete(underlying);
+          finish(error);
+          recoverGeneration(generation);
+        });
+        if (signal?.aborted) aborted();
       });
     }
 
@@ -603,68 +725,70 @@
       }
     }
 
-    async function ensureAttached(value, clientId, reason = "page") {
+    async function ensureAttached(value, clientId, reason = "page", signal) {
+      throwIfCancelled(signal);
       const tabId = tabIdFrom(value);
       const client = clientFor(clientId);
-      if (reason === "auto" && !client.autoAttach) throw new Error("client auto-attach subscription was released");
-      let lease = client.leases.get(tabId);
-      if (!lease) {
-        lease = { client, tabId, reasons: new Set() };
-        client.leases.set(tabId, lease);
-      }
-      lease.reasons.add(reason);
       return await withTabQueue(tabId, async () => {
+        if (!clientIsActive(client)) throw new Error("client attachment was released before it started");
+        if (reason === "auto" && !client.autoAttach) throw new Error("client auto-attach subscription was released");
+        if (debuggerGenerations.get(tabId)?.state === "quarantined") throw quarantinedError(tabId);
+        let lease = client.leases.get(tabId);
+        const created = !lease;
+        if (!lease) {
+          lease = { client, tabId, reasons: new Set() };
+          client.leases.set(tabId, lease);
+        }
+        const addedReason = !lease.reasons.has(reason);
+        lease.reasons.add(reason);
         const valid = () => clientIsActive(client) && client.leases.get(tabId) === lease && lease.reasons.size > 0;
-        if (!valid()) throw new Error("client attachment was released before it started");
-        if (!attachedTabs.has(tabId)) {
-          try {
-            await attachDebugger(tabId);
-          } catch (error) {
-            if (client.leases.get(tabId) === lease) client.leases.delete(tabId);
-            throw error;
+        try {
+          if (!attachedTabs.has(tabId)) await attachDebugger(tabId, signal);
+          throwIfCancelled(signal);
+          if (!valid()) {
+            await detachUnusedTab(tabId);
+            throw new Error("client attachment was released while attaching");
           }
+          let leases = tabLeases.get(tabId);
+          if (!leases) tabLeases.set(tabId, (leases = new Map()));
+          leases.set(client.id, lease);
+          return tabId;
+        } catch (error) {
+          if (addedReason) lease.reasons.delete(reason);
+          if (created && client.leases.get(tabId) === lease) client.leases.delete(tabId);
+          if (!tabLeases.get(tabId)?.size) await detachUnusedTab(tabId);
+          throw error;
         }
-        if (!valid()) {
-          await detachUnusedTab(tabId);
-          throw new Error("client attachment was released while attaching");
-        }
-        let leases = tabLeases.get(tabId);
-        if (!leases) tabLeases.set(tabId, (leases = new Map()));
-        leases.set(client.id, lease);
-        return tabId;
-      });
+      }, signal);
     }
 
-    async function attachDebugger(tabId) {
-      let timer;
+    async function attachDebugger(tabId, signal) {
+      if (debuggerGenerations.has(tabId)) throw quarantinedError(tabId);
+      const generation = { tabId, state: "attaching", pending: new Set(), waiters: new Set() };
+      debuggerGenerations.set(tabId, generation);
       try {
         try {
-          await Promise.race([
-            chromeApi.debugger.attach({ tabId }, "1.3"),
-            new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`debugger attach timed out on tab ${tabId}`)), 5000); })
-          ]);
+          await debuggerOperation(generation, () => chromeApi.debugger.attach({ tabId }, "1.3"), "debugger attach", 5000, signal, ["attaching"]);
         } catch (error) {
+          if (generation.state === "quarantined") throw error;
           const message = String(error?.message ?? error);
           if (/another debugger is already attached/i.test(message)) {
-            // It may be our own attachment left behind by a previous service
-            // worker lifetime. Detach (which only affects this extension) and
-            // make one clean attempt before blaming someone else.
+            // Only this extension's own previous attachment can be detached.
+            generation.cleanupDetach = true;
             try {
-              await chromeApi.debugger.detach({ tabId });
-              await chromeApi.debugger.attach({ tabId }, "1.3");
-              attachedTabs.add(tabId);
-              return tabId;
-            } catch {
-              attachedTabs.delete(tabId);
-              throw new Error(`another debugger is already attached to tab ${tabId}; close DevTools or the other extension and retry`);
-            }
-          }
-          if (!/already attached/i.test(message)) throw error;
+              await debuggerOperation(generation, () => chromeApi.debugger.detach({ tabId }), "debugger cleanup detach", 5000, signal, ["attaching"]);
+            } finally { generation.cleanupDetach = false; }
+            await debuggerOperation(generation, () => chromeApi.debugger.attach({ tabId }, "1.3"), "debugger attach retry", 5000, signal, ["attaching"]);
+          } else if (!/already attached/i.test(message)) throw error;
         }
+        throwIfCancelled(signal);
+        assertGeneration(generation, ["attaching"]);
+        generation.state = "active";
         attachedTabs.add(tabId);
         return tabId;
-      } finally {
-        clearTimeout(timer);
+      } catch (error) {
+        if (generation.state !== "quarantined") quarantineGeneration(generation);
+        throw error;
       }
     }
 
@@ -725,8 +849,13 @@
       if (!wasAttached) return;
       clearTabOverlayState(tabId);
       await hideGlow(tabId);
-      await chromeApi.debugger.detach({ tabId });
+      const generation = debuggerGenerations.get(tabId);
+      if (!generation || generation.state === "quarantined") return;
+      generation.state = "detaching";
+      await debuggerOperation(generation, () => chromeApi.debugger.detach({ tabId }), "debugger detach", 5000, undefined, ["detaching"]);
       focusEmulation.delete(tabId);
+      if (generation.pending.size === 0 && debuggerGenerations.get(tabId) === generation) debuggerGenerations.delete(tabId);
+      else quarantineGeneration(generation);
     }
 
     async function releaseLease(lease) {
@@ -854,7 +983,8 @@
       overlayTimers.set(tabId, timer);
     }
 
-    async function sendTabCommand(payload) {
+    async function sendTabCommand(payload, signal) {
+      throwIfCancelled(signal);
       const client = clientFor(payload.clientId);
       if (payload.sessionId) assertClientSession(payload.sessionId, client.id);
       const rawId = payload.tabId ?? payload.targetId ?? payload.sessionId;
@@ -862,18 +992,20 @@
       if (rawId !== undefined && rawId !== null && rawId !== "") {
         const parsedId = tabIdFrom(rawId);
         if (attachedTabs.has(parsedId)) {
-          tabId = await ensureAttached(parsedId, client.id);
+          tabId = await ensureAttached(parsedId, client.id, "page", signal);
         } else {
-          const tab = await tabFor(payload);
+          const tab = await waitWithSignal(tabFor(payload), signal);
           if (!clientIsActive(client)) throw new Error("client was released");
-          tabId = await ensureAttached(tab.id, client.id);
+          tabId = await ensureAttached(tab.id, client.id, "page", signal);
         }
       } else {
-        const tab = await tabFor(payload);
+        const tab = await waitWithSignal(tabFor(payload), signal);
         if (!clientIsActive(client)) throw new Error("client was released");
-        tabId = await ensureAttached(tab.id, client.id);
+        tabId = await ensureAttached(tab.id, client.id, "page", signal);
       }
 
+      throwIfCancelled(signal);
+      const generation = debuggerGenerations.get(tabId);
       const method = String(payload.method ?? "");
       if (OVERLAY_CAPTURE_METHODS.has(method)) {
         // Keep screenshots / PDFs completely clean: never trigger initial overlay
@@ -886,58 +1018,40 @@
       } else if (!glowCssTabs.has(tabId)) {
         // First command after attach or navigation: inject CSS + glow once.
         lastOverlayRefresh.set(tabId, Date.now());
-        await refreshOverlay(tabId);
+        await waitWithSignal(refreshOverlay(tabId), signal);
       } else if (!OVERLAY_QUIET_METHODS.has(method)) {
         // Subsequent commands: non-blocking coalesced refresh off the critical path.
         scheduleOverlayRefresh(tabId);
       }
       if (!clientIsActive(client)) throw new Error("client was released before command dispatch");
       assertClientSession(tabId, client.id);
-      const timeoutMs = typeof payload.timeoutMs === "number" ? payload.timeoutMs : 30_000;
+      throwIfCancelled(signal);
+      assertGeneration(generation);
+      const timeoutMs = Number.isFinite(payload.timeoutMs) && payload.timeoutMs > 0 ? payload.timeoutMs : 30_000;
       if (method === "Raw.click" || method === "Emulation.setFocusEmulationEnabled" || method.startsWith("Input.")) {
         return await withTabQueue(tabId, async () => {
+          throwIfCancelled(signal);
+          assertGeneration(generation);
           if (!clientIsActive(client)) throw new Error("client was released before input dispatch");
           assertClientSession(tabId, client.id);
-          if (method === "Raw.click") return await clickInBackground(tabId, client, payload.params ?? {}, timeoutMs);
+          if (method === "Raw.click") return await clickInBackground(tabId, client, payload.params ?? {}, timeoutMs, generation, signal);
           void paintAgentPointer(tabId, payload);
-          const result = await sendDebuggerCommand(tabId, method, payload.params ?? {}, timeoutMs);
+          const result = await sendDebuggerCommand(tabId, method, payload.params ?? {}, timeoutMs, generation, signal);
+          assertGeneration(generation);
           if (method === "Emulation.setFocusEmulationEnabled") focusEmulation.set(tabId, payload.params?.enabled === true);
           return result;
-        });
+        }, signal);
       }
       void paintAgentPointer(tabId, payload);
-      return await sendDebuggerCommand(tabId, method, payload.params ?? {}, timeoutMs);
+      return await sendDebuggerCommand(tabId, method, payload.params ?? {}, timeoutMs, generation, signal);
     }
 
-    async function sendDebuggerCommand(tabId, method, params, timeoutMs) {
-      return await new Promise((resolve, reject) => {
-        let settled = false;
-        const timer = setTimeout(() => {
-          if (!settled) {
-            settled = true;
-            reject(new Error(`CDP ${method} timed out on tab ${tabId} after ${timeoutMs}ms (tab may be sleeping or unresponsive)`));
-          }
-        }, timeoutMs);
-
-        chromeApi.debugger.sendCommand({ tabId }, method, params)
-          .then((res) => {
-            if (!settled) {
-              settled = true;
-              clearTimeout(timer);
-              resolve(res);
-            }
-          })
-          .catch((err) => {
-            if (!settled) {
-              settled = true;
-              clearTimeout(timer);
-              reject(err);
-            }
-          });
-      });
+    async function sendDebuggerCommand(tabId, method, params, timeoutMs, generation = debuggerGenerations.get(tabId), signal) {
+      return await debuggerOperation(generation, () => chromeApi.debugger.sendCommand({ tabId }, method, params), `CDP ${method}`, timeoutMs, signal);
     }
 
-    async function clickInBackground(tabId, client, params, timeoutMs) {
+    async function clickInBackground(tabId, client, params, timeoutMs, generation, signal) {
+      throwIfCancelled(signal);
       if (typeof params.selector !== "string" || typeof params.helpersVersion !== "string"
         || (params.helpersSource !== undefined && typeof params.helpersSource !== "string")) {
         throw new Error("Raw.click requires selector, helpersVersion and optional helpersSource strings");
@@ -947,7 +1061,7 @@
       let failure;
       let inputAttempted = false;
       try {
-        await sendDebuggerCommand(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true }, timeoutMs);
+        await sendDebuggerCommand(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true }, timeoutMs, generation, signal);
         // Input acknowledgements alone do not mean the renderer has applied
         // focus emulation. Resolve coordinates in that renderer before down.
         const expression = `(() => {
@@ -959,30 +1073,36 @@
           const r = window.__mai.rect(el);
           return { x: Math.round(r.x), y: Math.round(r.y) };
         })()`;
-        const evaluated = await sendDebuggerCommand(tabId, "Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true, userGesture: true }, timeoutMs);
+        const evaluated = await sendDebuggerCommand(tabId, "Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true, userGesture: true }, timeoutMs, generation, signal);
+        throwIfCancelled(signal);
         if (evaluated?.exceptionDetails) throw new Error(evaluated.exceptionDetails.exception?.description ?? evaluated.exceptionDetails.text ?? "click coordinates could not be resolved");
         const point = evaluated?.result?.value;
         if (point?.helpersRequired === true) result = { helpersRequired: true };
         else {
           if (!Number.isFinite(point?.x) || !Number.isFinite(point?.y)) throw new Error("click coordinates could not be resolved");
+          throwIfCancelled(signal);
+          assertGeneration(generation);
           if (!clientIsActive(client)) throw new Error("client was released before click input");
           assertClientSession(tabId, client.id);
           // Once down is accepted, finish its matching up even if the client
           // disconnects. Leaving a held button behind would affect later input.
           for (const type of ["mousePressed", "mouseReleased"]) {
+            if (type === "mousePressed") throwIfCancelled(signal);
             const event = { type, x: point.x, y: point.y, button: "left", buttons: type === "mousePressed" ? 1 : 0, clickCount: 1 };
             void paintAgentPointer(tabId, { method: "Input.dispatchMouseEvent", params: event });
             inputAttempted = true;
-            await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", event, timeoutMs);
+            await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", event, timeoutMs, generation);
           }
+          throwIfCancelled(signal);
           result = { clicked: params.selector, at: point };
         }
       } catch (error) { failure = error; }
       try {
-        await sendDebuggerCommand(tabId, "Emulation.setFocusEmulationEnabled", { enabled: previous }, timeoutMs);
+        await sendDebuggerCommand(tabId, "Emulation.setFocusEmulationEnabled", { enabled: previous }, timeoutMs, generation);
       } catch (error) {
         throw new Error(`${failure ? String(failure.message ?? failure) + '; ' : ''}FOCUS_RESTORE_FAILED: ${String(error.message ?? error)}; SIDE_EFFECT_UNKNOWN: inspect the page before retrying`);
       }
+      if (!failure && signal?.aborted) failure = cancellationError();
       if (failure) {
         if (inputAttempted && !String(failure.message ?? failure).includes("SIDE_EFFECT_UNKNOWN")) {
           throw new Error(`${String(failure.message ?? failure)}; SIDE_EFFECT_UNKNOWN: inspect the page before retrying`);
@@ -1015,7 +1135,8 @@
       };
     }
 
-    async function browserCommand(payload) {
+    async function browserCommand(payload, signal) {
+      throwIfCancelled(signal);
       const client = clientFor(payload.clientId);
       if (payload.sessionId) assertClientSession(payload.sessionId, client.id);
       const method = String(payload.method ?? "");
@@ -1054,7 +1175,7 @@
         case "Target.attachToTarget": {
           const tab = await tabFor(params);
           if (!clientIsActive(client)) throw new Error("client was released");
-          await ensureAttached(tab.id, client.id, "explicit");
+          await ensureAttached(tab.id, client.id, "explicit", signal);
           return { sessionId: sessionIdFor(tab.id) };
         }
         case "Target.detachFromTarget": {
@@ -1332,11 +1453,12 @@
           // chrome.debugger exposes all protocol domains supported by the
           // attached Edge build. Forward without a technical allow/deny list;
           // the calling prompt remains the authority for permitted actions.
-          return await sendTabCommand({ ...payload, params });
+          return await sendTabCommand({ ...payload, params }, signal);
       }
     }
 
-    async function execute(request) {
+    async function execute(request, { signal } = {}) {
+      throwIfCancelled(signal);
       const payload = request.payload ?? {};
       if (request.op === "releaseClient") return await releaseClient(payload.clientId);
       clientFor(payload.clientId);
@@ -1355,27 +1477,28 @@
           await activate(payload.tabId);
           return {};
         case "restoreClosedTab":
-          return await browserCommand({ method: "Raw.restoreClosedTab", params: payload, clientId: payload.clientId });
+          return await browserCommand({ method: "Raw.restoreClosedTab", params: payload, clientId: payload.clientId }, signal);
         case "detachTab":
           await detach(payload.tabId, payload.clientId);
           return {};
         case "cdp":
-          return await sendTabCommand(payload);
+          return await sendTabCommand(payload, signal);
         case "browserCdp":
-          return await browserCommand(payload);
+          return await browserCommand(payload, signal);
         default:
           throw new Error(`unsupported bridge operation: ${request.op}`);
       }
     }
 
     function noteDetached(value) {
-        const tabId = tabIdFrom(value);
-        attachedTabs.delete(tabId);
-        focusEmulation.delete(tabId);
-        tabLeases.delete(tabId);
-        for (const client of clients.values()) client.leases.delete(tabId);
-        clearTabOverlayState(tabId);
-        void hideGlow(tabId);
+      const tabId = tabIdFrom(value);
+      const generation = debuggerGenerations.get(tabId);
+      if (generation?.cleanupDetach) return;
+      forgetAttachment(tabId);
+      // Our detach call is bounded and will settle its own generation.
+      // External detaches retire command chains before they can send input.
+      if (generation && generation.state !== "detaching" && generation.state !== "quarantined") quarantineGeneration(generation);
+      void hideGlow(tabId);
     }
 
     function controlSnapshot() {
