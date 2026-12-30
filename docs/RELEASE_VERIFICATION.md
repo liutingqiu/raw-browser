@@ -15,11 +15,46 @@ installer can leave a lock and `.rollback-*/journal.json`; inspect that state an
 restore from its snapshot before removing the lock and retrying. Recovery
 snapshots include private configuration and must stay local.
 
-On Windows, process shutdown is restricted to the full executable paths in this
-installation's `current` directory. Other installations with the same process
-name are left running. The installer reports `Ready: false` with
-`needs-extension-setup-or-browser-restart`; only a subsequent bridge health check
-can establish that the extension handshake and selected profile are ready.
+Both browser binaries are replaced, so preflight inventories every live Edge
+and Chrome profile in the installation, not only the selected browser. A live
+profile must support authenticated maintenance retirement and an acknowledged,
+bounded extension reconnect hold. Token, profile and current host epoch must
+match; busy work refuses maintenance. No process-name or browser shutdown is
+used. The installer confirms that each retired process has exited and checks
+again for newly appeared hosts before changing persistent state.
+
+During the at-most-ten-second hold, the extension prevents native reconnects,
+including across worker restart. The hold expires automatically. Installation
+must keep a safety margin before expiry; it does not rely on copying faster than
+the ordinary one-second reconnect timer. A candidate commits only when every
+baseline profile is ready on a new epoch with the expected host version, exact
+executable SHA-256, audited extension version and required capabilities. A
+version string alone cannot prove that new bytes are running.
+
+On activation failure, retirement is limited to candidate epochs belonging to
+the baseline profiles and exact staged artifact. Persistent state is restored;
+`UPGRADE_ROLLED_BACK` requires the previous host hash/version and extension
+version to be observed healthy again. `RECOVERY_REQUIRED` retains the private
+snapshot, journal and install lock when that cannot be proved. A cleanup failure
+after commit is `COMMITTED_CLEANUP_REQUIRED`; it must not roll a healthy candidate
+back after deleting recovery data. Node and PowerShell share the readiness
+policy; PowerShell resolves a real Node application before mutation.
+
+A live legacy or incomplete host without the safe maintenance handshake is
+refused before activation with `ACTIVATION_REQUIRES_RECONNECT`. Explicitly stop
+the affected browsers, rerun the same installer, then start the browsers and
+load/reload the extension version matching the candidate. With no live profiles,
+installation returns `installed-pending` and `Ready: false`; run `raw doctor`
+after extension setup. This pending result is not a readiness pass. For a live
+upgrade, load a compatible audited extension before retrying; installation does
+not silently reload the extension or infer compatibility from version ordering.
+
+If `RECOVERY_REQUIRED` is returned, stop the affected browsers and preserve the
+reported `.rollback-*` directory. Restore the targets listed in its `journal.json`
+from their saved paths (and Windows registry defaults with their recorded value
+kinds), or remove targets recorded as previously absent. Confirm `raw doctor`
+and the original profile/version before removing the install lock and retrying.
+Do not remove a retained snapshot merely to bypass the lock.
 
 ## Download integrity
 
@@ -36,11 +71,15 @@ archive paths and symbolic links cannot escape the destination. A local
 
 ## Promotion gate
 
-The release workflow builds all six supported RIDs. It validates each final
-archive, extracts that archive on the matching operating system, and runs the
+The release workflow is configured to build all six supported RIDs, validate each final
+archive, extract that archive on the matching operating system, and run the
 native protocol smoke on the runner's CPU architecture. Cross-compiled CPU
 variants receive archive and architecture validation; this does not establish
 execution on a CPU architecture absent from the runner.
+The Windows runner also executes Job Object subprocess, argument and durable
+cleanup-isolation regressions before its host artifacts can advance. These
+Windows APIs cannot be validated by compiling the supervisor on Linux; local
+Linux results identify those execution cases as skipped.
 
 After collecting all six archives, the workflow packs one npm candidate and:
 
@@ -50,6 +89,17 @@ After collecting all six archives, the workflow packs one npm candidate and:
 4. Runs the packed CLI, bridge, installer dry run and MCP against local fixtures.
 5. Rechecks the final files and retains the verified candidate as a workflow
    artifact.
+
+Before publication, the same npm candidate and Linux x64 archive also pass the
+real Chrome/MV3/native/MCP gate. This configured gate extracts verified package
+members and the standalone native executable into temporary private directories,
+uses Xvfb with X11 explicitly selected, and runs two clean browser profiles with
+four MCP agents against loopback fixtures. It checks form receipts and trusted
+clicks, background focus, screenshot bytes, completed downloads, research scratch
+cleanup, independent claims, pause/takeover/reconnect snapshots and preservation
+of pre-existing fixture tabs. It never installs into a user's browser profile.
+The CI job is configured locally; an unexecuted remote workflow is not evidence
+of a pass. Current local execution evidence is Linux x64 only.
 
 GitHub release upload and optional npm publication use these same files. The npm
 job downloads the verified tarball and checks it again; it does not rebuild or
@@ -63,6 +113,7 @@ Useful local checks:
 node --test test/installer.test.mjs test/release-assets.test.mjs test/pack-smoke.test.mjs
 node scripts/verify-release-assets.mjs --host raw-bridge-host-linux-x64.tar.gz --rid linux-x64
 RAW_PACK_TARBALL=raw-browser.tgz node --test test/pack-smoke.test.mjs
+node test-support/extension-package-gate.mjs --package raw-browser.tgz --host-archive raw-bridge-host-linux-x64.tar.gz
 node scripts/verify-release-assets.mjs --dir release-assets --version 0.9.2 --write-checksums
 ```
 

@@ -148,3 +148,35 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm audit --audit-level=high
+
+  extension-artifacts:
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
+          cache: npm
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 9.0.x
+      - run: npm ci
+      - name: prepare isolated real-browser prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+          google-chrome --version
+      - name: build exact local distribution candidates
+        run: |
+          npm run build
+          dotnet publish edge-bridge/host/RawEdgeBridge.csproj -c Release -r linux-x64 \
+            --self-contained true -p:PublishSingleFile=true \
+            -p:IncludeNativeLibrariesForSelfExtract=true \
+            -p:EnableCompressionInSingleFile=true -o host-out --nologo
+          chmod +x host-out/raw-edge-bridge
+          tar --format=ustar -czf raw-bridge-host-linux-x64.tar.gz -C host-out raw-edge-bridge
+          npm pack --ignore-scripts --json > pack-result.json
+          node --input-type=module -e "import fs from 'node:fs'; fs.renameSync(JSON.parse(fs.readFileSync('pack-result.json','utf8'))[0].filename,'raw-browser.tgz');"
+      - name: accept extracted npm, native host and real MV3 extension
+        run: node test-support/extension-package-gate.mjs --package raw-browser.tgz --host-archive raw-bridge-host-linux-x64.tar.gz

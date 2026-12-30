@@ -35,12 +35,20 @@
 
 ```bash
 npm install -g raw-browser
+raw setup
+```
+
+选择**当前已登录的浏览器**，运行 `raw setup --browser chrome`（或 `edge`），
+再按下方扩展步骤连接；选择**独立测试环境**，运行 `raw setup --mode direct`，
+审阅配置草案后再应用。setup 只生成计划，不会安装、启动浏览器或自动改选目标。
+
+直连 CDP 使用 `~/.raw/` 下独立的专属 profile，保留该环境之后的登录态，
+不会沿用日常浏览器的现有登录。确认选中该模式后，可运行：
+
+```bash
 raw status
 raw run -e "const p = await page.newTab('https://example.com'); console.log(await p.title()); await p.closeTab()"
 ```
-
-直连 CDP 模式下，第一次运行会在 `~/.raw/` 下起一个专属浏览器 profile，
-之后一直沿用，登录态不会丢。
 
 从源码装：
 
@@ -140,7 +148,7 @@ powershell -ExecutionPolicy Bypass -File "$(npm root -g)\raw-browser\scripts\ins
 native messaging 宿主：Windows 走 HKCU，macOS 放在
 `~/Library/Application Support` 下的 `NativeMessagingHosts`，Linux 放在 `~/.config` 下。
 如果本机没有 .NET 9 SDK，它会从 [Releases](https://github.com/liutingqiu/raw-browser/releases)
-下载对应平台的预编译宿主，并在有 `SHA256SUMS.txt` 时校验。
+下载对应平台的预编译宿主，并强制使用同一 release 的 `SHA256SUMS.txt` 校验。
 想装自己编译的宿主用 `--host-path`，强制本地编译用 `--build-from-source`。
 
 宿主固定放在 `~/.raw/edge-bridge/current/`，这样升级时 native messaging 清单不用改路径；
@@ -151,30 +159,40 @@ native messaging 宿主：Windows 走 HKCU，macOS 放在
 Chrome/Edge 再在那儿跑安装器。Snap / Flatpak 沙箱里的浏览器读不到安装器写的用户级
 native messaging 目录，桥接要用 deb/rpm 或 app bundle 安装的浏览器。
 
-然后每个浏览器加载一次扩展：
+然后在每个需要控制的浏览器 profile 中加载扩展：
 
 1. 打开 `edge://extensions` 或 `chrome://extensions`。
 2. 打开「开发者模式」。
 3. 点「加载解压缩的扩展」，选安装器输出的 `ExtensionPath`（源码里是
    `edge-bridge/extension`）。
 
-在 `~/.raw/browser-profiles/current.json` 里选定走哪座桥：
+列出本地稳定 profile ID，先预演，再确认选择：
 
-```json
-{ "mode": "edge-extension" }
+```bash
+raw profiles list --json
+raw profiles select --browser chrome --profile-id ID --dry-run
+raw profiles select --browser chrome --profile-id ID
+raw doctor --json
 ```
 
-或者 `{ "mode": "chrome-extension" }`。多个配置同时连上时，再加上
-`"account": "you@gmail.com"`（用 `raw status` 打印出来的邮箱），`raw` 就只驱动那一个。
-`raw status` 会打印当前选的桥、端口和扩展版本。
-升级后如果桥连不上，重启一次浏览器：它在进程生命周期内缓存了 native messaging 宿主的路径。
-从老版本安装器升上来？先重启浏览器，再带 `--clean-legacy-hosts`（PowerShell 里是
-`-CleanLegacyHosts`）跑一次安装器，清掉旧的 `host-*` 目录。
+使用准确的稳定 ID；显示别名和邮箱不作为新配置的身份依据。扩展支持纯本地别名，
+启动不再查询 Google 账号。缺失、歧义或身份变化会阻止操作，选择前会保存原配置备份。
+`raw status` 会打印当前选中的桥、端口和扩展版本。
+支持维护握手的 host/扩展可在空闲时精确重连升级；只有同一 profile 的新 host 制品和
+扩展就绪后才提交。旧版或未就绪的在线 host 会在写入前拒绝升级：先明确关闭受影响的
+浏览器，再运行安装器，然后启动浏览器并加载/重载匹配扩展，运行 `raw doctor --json`。
+无在线 profile 时安装结果为 `installed-pending`，不代表已可用。
+从旧布局迁移时，可在浏览器关闭后带 `--clean-legacy-hosts`（PowerShell 为
+`-CleanLegacyHosts`）清理旧 `host-*` 目录。详见[升级验证与恢复](docs/RELEASE_VERIFICATION.md)。
 
 ## CLI
 
 | 命令 | 说明 |
 |---|---|
+| `raw setup` | 选择已登录环境或独立测试环境，生成只读计划 |
+| `raw doctor --json` | 脱敏配置与分层连接诊断 |
+| `raw profiles list/select` | 列出或验证选择稳定 profile |
+| `raw mcp-config` | 生成一份 MCP 配置，并检查显式指定的客户端文件 |
 | `raw status` | 显示调试端口、桥、profile 和浏览器可执行文件 |
 | `raw run` | 从 stdin 读脚本执行 |
 | `raw run -e "<code>"` | 执行一段内联脚本 |
@@ -195,6 +213,17 @@ native messaging 目录，桥接要用 deb/rpm 或 app bundle 安装的浏览器
 `screenshot`、`cookies`、`frames`、`call` 等）。每条命令都输出 JSON，退出码有意义。
 
 ## MCP server
+
+每个逻辑 agent 生成一份固定 profile 的配置，审阅后添加到对应客户端：
+
+```bash
+raw mcp-config --browser chrome --profile-id ID --agent research --format json --json
+raw mcp-config --browser chrome --profile-id ID --agent research --client-config /path/to/client.json --json
+```
+
+命令只输出片段、读取指定文件，不自动写入或结束进程。支持的 JSON/简单 TOML 可报告重复；
+不支持的语法会明确说明无法判断。多个独立 agent 各有一份 MCP、多个 profile 各有 host，
+不能仅凭同名进程数量判断重复。
 
 `npm install -g raw-browser` 会一并装上 `raw-mcp`，一个 stdio MCP server，把运行时
 暴露成 27 个工具：
@@ -232,7 +261,7 @@ native messaging 目录，桥接要用 deb/rpm 或 app bundle 安装的浏览器
 }
 ```
 
-server 会记住当前标签页，截图以 image 内容返回，工具调用串行执行，并支持取消。
+server 按 profile 与 host 生命周期记住当前标签页，截图以 image 内容返回；同标签调用按顺序执行，独立标签可并发，并支持取消。
 `raw-bridge.mjs` 不在 server 旁边时用 `RAW_CLI` 指定，用
 `RAW_BRIDGE_BROWSER=edge|chrome` 选桥；如不需要在 `initialize` 响应中附带默认的标签页清理说明，可设置 `RAW_MCP_INSTRUCTIONS=off`（或 `0` / `false`）。这个 server 已收录进
 [HOL Guard](https://github.com/hashgraph-online/hol-guard) 的 MCP 目录（条目名
@@ -269,7 +298,7 @@ Agent 之间可以配合，但是只读：显式传别的 Agent 的 `tabId` 可�
 
 ### 站点授权
 
-桥驱动的是人已登录的 profile，所以导航可以要求人工确认。
+桥驱动的是人已登录的 profile，所以导航可以要求调用方取得用户确认。此机制由调用 Agent 执行，不是独立的人类审批屏障。
 `$RAW_HOME/permissions.json` 默认是 `{"defaultAccess": "allow"}`；
 可以设成 `"ask"` 或 `"deny"`，也可以按 origin 固定：
 
@@ -283,6 +312,19 @@ Agent 之间可以配合，但是只读：显式传别的 Agent 的 `tabId` 可�
 设成 `ask` 后，导航会返回一个带 origin 的错误；人同意之后调用
 `raw_approve { "origin": "https://example.com", "scope": "session" }` 放行本次进程，
 `scope: "persistent"` 则写进文件长期生效。
+
+### 连接诊断与恢复
+
+先运行 `raw doctor --json` 和 `raw profiles list --json`；它们只读本地配置和连接状态，
+不会启动浏览器，也不输出 token 或邮箱。用稳定 profile ID 选择目标，先通过
+`raw profiles select --browser chrome --profile-id ID --dry-run` 预演，再去掉 `--dry-run` 应用。
+`raw setup --browser chrome --dry-run` 给出安装与配置步骤，不自动安装。
+
+显式 profile 不存在、存在歧义或与端口矛盾时会拒绝操作。一次多步骤调用固定到同一
+profile 和 host 生命周期。取消不撤销已发到网站的动作；遇到 SIDE_EFFECT_UNKNOWN
+先检查页面或回执再重试。坏权限配置会阻止操作，不能靠批准动作覆盖。
+
+详见[恢复、权限边界与三条任务配方](docs/RELIABILITY.md)及[分阶段验证记录](docs/MODERNIZATION.md)。
 
 ## 常见问题
 
@@ -338,8 +380,8 @@ CI 在 Ubuntu、Windows、macOS 上跑 Node 22 / 24 / 26，另外还有三平台
 1. **native messaging 要求桌面浏览器在同一个系统里。** 安装器覆盖 Windows、macOS、
    Linux 上稳定版的 Chrome 和 Edge；Snap/Flatpak 沙箱浏览器、以及 WSL 到 Windows
    浏览器的组合不在支持范围。
-2. **一个标签页一个调试器。** Chromium 只允许一个 CDP 客户端连同一个标签页，
-   多个客户端会互相踢掉。
+2. **外部调试器冲突。** Raw 客户端在同一扩展内共享 lease；外部调试器或 DevTools
+   仍可能断开该标签页的调试会话。
 3. **桥模式没有 `--space`。** 扩展造不出 `Target.createBrowserContext` 的等价物。
 4. **浏览器升级会改变地基。** Chromium 大版本偶尔会改调试器行为或权限提示；
    升级后重新加载扩展或重启浏览器。

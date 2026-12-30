@@ -42,6 +42,12 @@ jobs:
         with:
           node-version: 24.x
 
+      - name: exercise Windows subprocess supervision and durable cleanup isolation
+        run: |
+          npm ci
+          npm run build
+          node --test test/subprocess-windows.test.mjs test/quarantine.test.mjs
+
       - name: publish and validate the final Windows archives
         shell: pwsh
         run: |
@@ -181,6 +187,19 @@ jobs:
           node scripts/verify-release-assets.mjs --dir release-assets --version "${{ github.ref_name }}" --write-checksums
           RAW_PACK_TARBALL="$PWD/release-assets/raw-browser.tgz" node --test test/pack-smoke.test.mjs
           node scripts/verify-release-assets.mjs --dir release-assets --version "${{ github.ref_name }}"
+
+      - name: prepare the isolated real-extension acceptance
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+          google-chrome --version
+
+      - name: accept the exact npm and Linux native release candidates
+        run: >-
+          node test-support/extension-package-gate.mjs
+          --package release-assets/raw-browser.tgz
+          --host-archive release-assets/raw-bridge-host-linux-x64.tar.gz
+          --version "${{ github.ref_name }}"
 
       - uses: actions/upload-artifact@v4
         with:

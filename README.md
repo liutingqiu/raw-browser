@@ -36,12 +36,22 @@ Requires **Node.js 22.21+** and Chrome or Edge.
 
 ```bash
 npm install -g raw-browser
+raw setup
+```
+
+Choose **your signed-in browser** with `raw setup --browser chrome` (or `edge`),
+then follow [the extension setup](#drive-your-signed-in-browser). Choose a
+**dedicated test browser** with `raw setup --mode direct`; review and apply the
+configuration proposal before explicitly starting a task. Setup is a read-only
+plan and never installs or changes a browser selection for you.
+
+Direct mode launches a separate profile under `~/.raw/` and preserves its future
+logins. It does not use your existing signed-in browser. Once that mode is selected:
+
+```bash
 raw status
 raw run -e "const p = await page.newTab('https://example.com'); console.log(await p.title()); await p.closeTab()"
 ```
-
-In direct CDP mode the first run launches a dedicated browser profile under
-`~/.raw/` and keeps it across runs, so logins survive.
 
 From source instead:
 
@@ -149,7 +159,7 @@ selected native-messaging hosts: HKCU on Windows,
 `NativeMessagingHosts` under `~/Library/Application Support` on macOS, and under
 `~/.config` on Linux. If the .NET 9 SDK is missing, it downloads the matching
 prebuilt host from [Releases](https://github.com/liutingqiu/raw-browser/releases)
-and verifies `SHA256SUMS.txt` when available. Use `--host-path` to install a
+and requires a matching `SHA256SUMS.txt` from that same release. Use `--host-path` to install a
 host you built yourself, or `--build-from-source` to force a local build.
 
 The host always lives at `~/.raw/edge-bridge/current/` so the native-messaging
@@ -163,32 +173,44 @@ installer there. Snap- and Flatpak-confined browsers do not read the
 user-level native-messaging directory the installer writes; use a deb/rpm or
 app-bundle install for the bridge.
 
-Then load the unpacked extension once per browser:
+Then load the unpacked extension in each intended browser profile:
 
 1. Open `edge://extensions` or `chrome://extensions`.
 2. Enable **Developer mode**.
 3. Choose **Load unpacked** and select the path printed as `ExtensionPath` (in a
    clone it is `edge-bridge/extension`).
 
-Select the bridge in `~/.raw/browser-profiles/current.json`:
+List the local profile IDs and preview a verified selection:
 
-```json
-{ "mode": "edge-extension" }
+```bash
+raw profiles list --json
+raw profiles select --browser chrome --profile-id ID --dry-run
+raw profiles select --browser chrome --profile-id ID
+raw doctor --json
 ```
 
-or `{ "mode": "chrome-extension" }`. When several profiles are connected,
-add `"account": "you@gmail.com"` (the address `raw status` prints) so `raw`
-drives that profile. `raw status` prints the selected bridge, port and
-extension version. If the bridge does not connect after an upgrade,
-restart the browser once: it caches the native-messaging host path for the life
-of the process. Upgrading from an older installer? Restart the browser, then run
-the installer once with `--clean-legacy-hosts` (`-CleanLegacyHosts` in
-PowerShell) to remove the old `host-*` directories.
+Use the exact stable profile ID, rather than a display name or account email. The
+extension supports a local alias and no longer queries Google accounts at
+startup. Missing, ambiguous or changed identities stop the operation. Selection
+preserves a private backup of current.json. `raw status` reports the selected
+bridge, port and extension version. Compatible host/extension pairs support an
+idle, authenticated maintenance reconnect; the same profiles must prove the new
+artifact before commit. A live legacy or incomplete host refuses upgrade before
+activation. Explicitly stop the affected browsers, rerun the installer, then
+start the browsers, load/reload the matching extension and run `raw doctor`. An
+installation with no live profiles returns `installed-pending`, not ready.
+For old layouts, use `--clean-legacy-hosts` (`-CleanLegacyHosts` in PowerShell)
+while browsers are stopped to remove old `host-*` directories. See
+[upgrade verification and recovery](docs/RELEASE_VERIFICATION.md).
 
 ## CLI
 
 | Command | Description |
 |---|---|
+| `raw setup` | choose an existing browser or dedicated test environment; print a read-only plan |
+| `raw doctor --json` | redacted local configuration and layered readiness |
+| `raw profiles list/select` | enumerate or explicitly verify/select a stable profile |
+| `raw mcp-config` | generate one MCP entry; inspect only named client files for duplicates |
 | `raw status` | show the debugger, bridge, profile and browser binary |
 | `raw run` | read a script from stdin |
 | `raw run -e "<code>"` | run an inline script |
@@ -210,6 +232,19 @@ drives (`tabs`, `goto`, `eval`, `snapshot`, `click`, `fill`, `press`, `scroll`,
 sets a meaningful exit code.
 
 ## MCP server
+
+Generate a profile-pinned entry for each logical agent, then add it to that
+agent's client configuration after review:
+
+```bash
+raw mcp-config --browser chrome --profile-id ID --agent research --format json --json
+raw mcp-config --browser chrome --profile-id ID --agent research --client-config /path/to/client.json --json
+```
+
+The command prints a fragment and reads only explicit client files; it never
+edits them or kills processes. Simple JSON/TOML duplicates are reported;
+unsupported syntax is inconclusive. Each agent needs one MCP connection. Several
+independent agents or browser profiles legitimately create several processes.
 
 `npm install -g raw-browser` also installs `raw-mcp`, a stdio MCP server that
 exposes the runtime as 27 tools:
@@ -310,6 +345,18 @@ With `ask`, a navigation returns an error naming the origin; after the human
 says yes, `raw_approve { "origin": "https://example.com", "scope": "session" }`
 allows it for this process, and `scope: "persistent"` writes it to the file.
 
+## Connection diagnostics and recovery
+
+Use `raw doctor --json` and `raw profiles list --json` for read-only, redacted diagnostics.
+Preview a stable-ID selection with `raw profiles select --browser chrome --profile-id ID --dry-run`;
+omit `--dry-run` to apply a verified, backed-up atomic selection.
+`raw setup --browser chrome --dry-run` prints the installation/configuration plan.
+
+Explicit missing or ambiguous profiles fail closed. A multi-step call stays on its original
+profile/host lifetime. Cancellation does not undo website actions; inspect SIDE_EFFECT_UNKNOWN
+before retrying. Invalid configured policy cannot be replaced by an approval action.
+See [recovery and task recipes](docs/RELIABILITY.md) and [validation milestones](docs/MODERNIZATION.md).
+
 ## FAQ
 
 **Is this a Playwright replacement?**
@@ -370,8 +417,8 @@ native-host smoke tests on Windows, macOS and Linux and a dependency audit.
 1. **Native messaging needs a desktop browser in the same OS.** The installer
    covers Chrome and Edge stable on Windows, macOS and Linux; snap/Flatpak
    confined browsers and WSL-to-Windows browser setups are not registered.
-2. **One debugger per tab.** Chromium allows a single CDP debugger client per
-   tab; concurrent clients detach each other.
+2. **External debugger contention.** Raw clients share leases inside one
+   extension; an external debugger or DevTools can still detach its tab session.
 3. **No `--space` in bridge mode.** Extensions cannot create an equivalent of
    `Target.createBrowserContext`.
 4. **Browser updates can move the ground.** Major Chromium releases occasionally

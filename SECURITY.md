@@ -34,14 +34,26 @@ changes automatically.
 
 ### Profile identification and escape hatches
 
-- **Local profile labeling**: on startup, `edge-bridge/extension/service-worker.js` queries
-  `https://accounts.google.com/ListAccounts?gpsia=1&source=ogb&json=standard` and
-  `https://mail.google.com/mail/u/0/feed/atom` with browser credentials solely to identify the
-  signed-in email for multi-profile routing. If that returns empty, the native host falls back to
-  reading the browser's local `Local State` profile cache. The resolved email is stored only locally
-  in `~/.raw/{chrome,edge}-sessions.json` and exposed on loopback `/json/version` behind the bridge
-  token; it is never transmitted to any third party.
+- **Local profile labeling**: the extension generates a UUID in local profile storage and
+  accepts a local display alias. Startup does not query Google account endpoints. New selection
+  should use the stable profile ID. Explicit email aliases supplied by an older extension remain
+  compatible; the host only scans the local browser account cache when the operator explicitly
+  enables RAW_BRIDGE_LEGACY_EMAIL_LOOKUP=1 for migration. Health/doctor output excludes email and
+  tokens. The authenticated legacy version endpoint may still expose a supplied account alias.
 - **`raw_call` escape hatch**: the MCP `raw_call` tool (and `raw-bridge call`) forwards arbitrary
   `Raw.*` or browser-level CDP methods directly to the bridge and is **not** subject to MCP
   tab-ownership checks. Treat `raw_call` as full browser authority and restrict or review it in the
   calling agent's policy layer (for example, HOL Guard blocks `raw_eval` and `raw_call` by default).
+
+
+### Reliability and policy boundaries
+
+A configured but corrupt/unreadable permissions file fails closed. Session approval cannot
+repair that policy or override a later deny. The missing-file default remains allow for legacy
+first use. Origin checks are not an independent human approval boundary and do not sandbox
+arbitrary JavaScript or the raw_call escape hatch.
+
+Profile selection is strict and bridge lifetimes are fixed per task. A timeout or cancellation
+cannot undo a website action; SIDE_EFFECT_UNKNOWN requires verification before retry. See
+[session recovery and privileged capabilities](docs/RELIABILITY.md) and
+[release verification](docs/RELEASE_VERIFICATION.md).

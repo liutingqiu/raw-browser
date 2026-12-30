@@ -65,6 +65,7 @@ unscoped events.
 | Raw.eventGap | Event history is incomplete | Reconnect and refresh state |
 | RAW_PERMISSIONS_* | Configured policy is invalid/unreadable | Repair or restore it; approval cannot replace it |
 | SIDE_EFFECT_UNKNOWN | Actions may already have taken effect | Inspect before retrying |
+| PROCESS_CLEANUP_UNKNOWN | A CLI process tree has not been confirmed stopped | Keep the target isolated; inspect and stop surviving processes before explicitly clearing its local quarantine |
 | closed / failed / unknown | Confirmed / rejected / uncertain closure | Retain ownership until closure is confirmed |
 
 Queued cancellation skips execution. In-flight cancellation aborts waiting and
@@ -75,24 +76,52 @@ JSON-RPC. This is trusted code with a deadline boundary, not an OS sandbox.
 Already issued page calls are drained before success, under the original
 deadline. Caught page errors can be handled by the script; unhandled failures
 are not reported as success. External CLI timeout/cancellation waits for process
-closure after TERM/KILL escalation and stops ordinary descendant processes.
+closure after TERM/KILL escalation on POSIX. Windows uses a suspended target in
+a non-breakaway Job before starting target code; closing the supervisor also
+terminates ordinary descendants. A separate cleanup deadline returns an explicit
+unknown result and isolates the affected target if closure cannot be confirmed.
 Trusted code can access the OS; neither execution mode is an OS sandbox.
+
+Cleanup uncertainty is recorded privately in
+`$RAW_HOME/mcp-process-quarantine.jsonl` and survives MCP restart. Built-in
+transport isolation uses the stable browser/profile identity; external RAW_CLI
+adapters are isolated as one namespace because they control their own routing.
+The record contains hashes, not profile labels or commands. A damaged, unsafe,
+oversized or unreadable record blocks browser work; local status still explains
+the isolation. Never use restart as evidence of cleanup. After inspecting and
+stopping the remaining adapter processes, run
+`node /path/to/raw-browser/mcp/quarantine.mjs --list` to inspect the record, then
+`node /path/to/raw-browser/mcp/quarantine.mjs --clear --acknowledge-processes-stopped`
+to explicitly clear it. Restart affected MCP connections after that manual
+recovery. Clearing is not a process killer or a proof that processes stopped.
 
 ## Local metadata trace
 
 Set `RAW_TRACE_FILE=/private/directory/raw-trace.jsonl` on one MCP process to
 opt in. Use one file per logical agent. The destination must be a private regular
-file (created with mode 0600 on Unix); symlinks and shared files are rejected.
+file (created with mode 0600 on Unix); existing symlinks and shared files are
+rejected. Unix also uses O_NOFOLLOW. On Windows the private directory and
+same-user path replacement remain part of the trust boundary.
 Tracing failures disable tracing and leave browser results unchanged. There is
 no default trace, upload or network destination.
 
 Each tool call has a trace ID linking queue admission, fixed target, execution,
-bridge dispatch duration, cancellation and final result code. Session, profile
+bridge dispatch, native-host forwarding, extension execution, cancellation and
+final result code. Session, profile
 and epoch identifiers are hashed. Tool arguments, URLs, page contents, returned
-values, labels, tokens and raw error messages are excluded. This trace identifies
-MCP queue/transport timing; it does not yet separate host forwarding, extension
-execution and DOM time. Keep it local, rotate it explicitly and stop tracing
-when the diagnostic task ends. A trace outcome is not a website receipt.
+values, labels, tokens and raw error messages are excluded. The trace ID is
+validated at each response boundary and stays attached to each request when a
+connection is shared. Discovery endpoints report only observed host work; they
+do not invent extension execution. DOM work is included in extension execution,
+not separately instrumented. Durations are nested and must not be added together.
+Set RAW_TRACE_DURATIONS=0 to omit layer durationMs while retaining MCP elapsedMs.
+
+The writer uses asynchronous filesystem operations and at most 512 pending
+records. Overload disables new tracing and emits a fixed stderr warning; a flush
+waits at most 250 ms at MCP exit and reports incomplete diagnostics. Slow logging
+does not delay cancellation callbacks or business results. Keep the file local,
+rotate it explicitly and stop tracing when the diagnostic task ends. A trace
+outcome is not a website receipt.
 
 ## Policy and privileged capabilities
 
