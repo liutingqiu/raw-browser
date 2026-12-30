@@ -16,7 +16,9 @@ Usage:
   raw doctor [--json]
   raw profiles list [--json]
   raw profiles select --browser chrome|edge --profile-id ID [--dry-run] [--json]
-  raw setup --browser chrome|edge [--dry-run] [--json]
+  raw setup [--mode extension --browser chrome|edge | --mode direct] [--dry-run] [--json]
+  raw mcp-config --browser chrome|edge --profile-id ID --agent NAME [--format json|toml]
+                 [--client-config PATH ...] [--json]
   raw status
   raw run [options] < script.js
   raw run -e "console.log(await page.title())"
@@ -38,6 +40,10 @@ mode or an extension bridge (mode "edge-extension" / "chrome-extension").
 When several profiles are connected, list them and select the intended profile
 ID. Selection verifies its live bridge before updating current.json. Setup
 prepares an installation plan and never installs or replaces policy files.
+With no setup options, choose an existing signed-in extension profile or a
+dedicated direct test profile. mcp-config prints one server fragment per logical
+agent; it only inspects explicitly named JSON/simple TOML client files, never
+edits them or counts/kills processes. Unknown syntax is reported as inconclusive.
 `;
 
 function takeValue(args: string[], index: number, option: string): string {
@@ -49,6 +55,7 @@ function takeValue(args: string[], index: number, option: string): string {
 function onboardingOptions(input: string[], selecting: boolean) {
   let browser = "";
   let profileId = "";
+  let mode = "";
   let dryRun = false;
   const seen = new Set<string>();
   for (let index = 0; index < input.length; index++) {
@@ -58,13 +65,29 @@ function onboardingOptions(input: string[], selecting: boolean) {
     if (option === "--json") continue;
     if (option === "--dry-run") dryRun = true;
     else if (option === "--browser") { browser = takeValue(input, index, option); index++; }
+    else if (option === "--mode" && !selecting) { mode = takeValue(input, index, option); index++; }
     else if (option === "--profile-id" && selecting) { profileId = takeValue(input, index, option); index++; }
     else throw new Error("unknown onboarding option; use --help");
   }
-  if (!browser || (selecting && !profileId)) throw new Error(selecting
+  if (selecting && (!browser || !profileId)) throw new Error(selecting
     ? "usage: raw profiles select --browser chrome|edge --profile-id ID [--dry-run] [--json]"
     : "usage: raw setup --browser chrome|edge [--dry-run] [--json]");
-  return { browser, profileId, dryRun };
+  return { browser, profileId, mode, dryRun };
+}
+
+function mcpOptions(input: string[]) {
+  const values: Record<string, string> = {};
+  const clientConfigs: string[] = [];
+  for (let index = 0; index < input.length; index++) {
+    const option = input[index];
+    if (option === "--json") continue;
+    if (!["--browser", "--profile-id", "--agent", "--format", "--client-config"].includes(option)) throw new Error("unknown mcp-config option; use --help");
+    const value = takeValue(input, index, option); index++;
+    if (option === "--client-config") clientConfigs.push(value);
+    else { if (values[option] !== undefined) throw new Error("duplicate mcp-config option"); values[option] = value; }
+  }
+  if (!values["--browser"] || !values["--profile-id"] || !values["--agent"]) throw new Error("usage: raw mcp-config --browser chrome|edge --profile-id ID --agent NAME [--format json|toml] [--client-config PATH ...] [--json]");
+  return { browser: values["--browser"], profileId: values["--profile-id"], agent: values["--agent"], format: values["--format"], clientConfigs };
 }
 
 function displayCommand(command: string[]) {
@@ -128,6 +151,29 @@ function configureBrowser() {
 
 if (command === "help" || args.includes("-h") || args.includes("--help")) {
   process.stdout.write(HELP);
+} else if (command === "mcp-config") {
+  const json = args.includes("--json");
+  try {
+    const diagnostics = await import("./cli-diagnostics.ts");
+    const result = diagnostics.mcpConfigPlan(rawHome, mcpOptions(args));
+    if (json) process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+    else {
+      process.stdout.write(result.configurationText + "\n" + result.identity + "\n");
+      for (const inspection of result.inspections) {
+        process.stdout.write(inspection.path + ": " + inspection.status + "\n");
+        for (const group of inspection.equivalentDefinitions) process.stdout.write("Equivalent Raw definitions: " + group.join(", ") + "\n");
+        if (inspection.proposedNameExists) process.stdout.write("The proposed server name already exists; review it before adding another entry.\n");
+        if (inspection.equivalentToProposed.length) process.stdout.write("Existing equivalent to this fragment: " + inspection.equivalentToProposed.join(", ") + "\n");
+        process.stdout.write(inspection.nextAction + "\n");
+      }
+      process.stdout.write(result.nextAction + "\n");
+    }
+  } catch (error: any) {
+    const message = error instanceof Error ? error.message : "MCP configuration planning failed.";
+    if (json) process.stdout.write(JSON.stringify({ version: 1, ok: false, applied: false, error: { code: error?.code || "RAW_MCP_CONFIG_FAILED", message } }, null, 2) + "\n");
+    else process.stderr.write("raw: " + message + "\n");
+    process.exitCode = 2;
+  }
 } else if (command === "setup" || (command === "profiles" && args[0] === "select")) {
   const json = args.includes("--json");
   try {
@@ -149,11 +195,16 @@ if (command === "help" || args.includes("-h") || args.includes("--help")) {
       const result = await diagnostics.setupPlan(rawHome, options);
       if (json) process.stdout.write(JSON.stringify(result, null, 2) + "\n");
       else {
-        process.stdout.write("Raw setup plan (no changes): " + result.browser + "\n");
+        process.stdout.write("Raw setup plan (no changes): " + result.mode + (result.browser ? " · " + result.browser : "") + "\n");
+        if ("choices" in result) for (const choice of result.choices || []) process.stdout.write(choice.title + ": " + displayCommand(choice.command) + "\n");
+        if ("configurationProposal" in result && result.configurationProposal) process.stdout.write("Configuration proposal (apply manually after review):\n" + JSON.stringify(result.configurationProposal, null, 2) + "\n");
         for (const step of result.steps) process.stdout.write(step.id + ": " + step.status + ("path" in step ? " · " + step.path : "") + "\n  " + step.action + "\n");
         for (const issue of result.issues) process.stdout.write(issue.code + ": " + issue.message + (issue.recovery ? " " + issue.recovery : "") + "\n");
-        process.stdout.write("Preview installer: " + displayCommand(result.installerPreviewCommand) + "\n");
-        process.stdout.write("Install explicitly: " + displayCommand(result.installerCommand) + "\n" + result.nextAction + "\n");
+        if (result.installerPreviewCommand && result.installerCommand) {
+          process.stdout.write("Preview installer: " + displayCommand(result.installerPreviewCommand) + "\n");
+          process.stdout.write("Install explicitly: " + displayCommand(result.installerCommand) + "\n");
+        }
+        process.stdout.write(result.nextAction + "\n");
       }
       if (!result.ok) process.exitCode = 1;
     }

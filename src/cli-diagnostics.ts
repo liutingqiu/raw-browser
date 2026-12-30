@@ -362,8 +362,35 @@ export async function selectProfile(rawHome: string, options: { browser: string;
 }
 
 /** Produce a concrete installation plan without running the installer or writing files. */
-export async function setupPlan(rawHome: string, options: { browser: string; dryRun?: boolean }, env: NodeJS.ProcessEnv = process.env) {
-  const browser = checkedBrowser(options.browser);
+export async function setupPlan(rawHome: string, options: { browser?: string; mode?: string; dryRun?: boolean; platform?: NodeJS.Platform }, env: NodeJS.ProcessEnv = process.env) {
+  const mode = options.mode || (options.browser ? "extension" : "choose");
+  if (!["choose", "extension", "direct"].includes(mode)) throw new ProfileSelectionError("RAW_SETUP_MODE_INVALID", "--mode must be extension or direct.");
+  if (mode === "choose") return {
+    version: 1, ok: true, mode, dryRun: options.dryRun === true, readOnly: true, applied: false, browser: null,
+    choices: [
+      { mode: "extension", title: "Use an existing signed-in browser", command: ["raw", "setup", "--mode", "extension", "--browser", "chrome", "--dry-run"] },
+      { mode: "direct", title: "Use an independent test browser", command: ["raw", "setup", "--mode", "direct", "--dry-run"] },
+    ], steps: [], issues: [] as Issue[], installerCommand: null, installerPreviewCommand: null,
+    nextAction: "Choose extension or direct mode. This command made no changes.",
+  };
+  if (mode === "direct") {
+    if (options.browser) throw new ProfileSelectionError("RAW_SETUP_OPTION_INVALID", "--browser chrome|edge applies to extension mode. Direct mode uses a dedicated test profile.");
+    const issues: Issue[] = [];
+    const file = path.join(rawHome, "browser-profiles", "current.json");
+    const existing = readJson(file, issues);
+    const profile = path.join(path.resolve(rawHome), "browser-profiles", "direct-test");
+    return { version: 1, ok: issues.length === 0, mode, dryRun: options.dryRun === true, readOnly: true, applied: false, browser: null,
+      configHome: path.resolve(rawHome), configurationProposal: { path: file, value: { mode: "direct", profile }, existingPreserved: existing !== null || fs.existsSync(file) },
+      steps: [
+        { id: "dedicated-profile", status: fs.existsSync(profile) ? "present-unverified" : "planned", path: profile, action: "A separate test profile can keep its own future logins. Setup does not start it or reuse a signed-in browser." },
+        { id: "select-direct", status: existing?.mode === "direct" && existing.profile === profile ? "configured-unverified" : "manual-review", path: file, action: "Review the configuration proposal. Back up the current selection before applying it yourself; setup never overwrites it." },
+        { id: "read-only-check", status: "waiting", action: "After reviewing and applying the selection, use raw doctor --json, then explicitly start a read-only task in the dedicated profile." },
+        { id: "mcp", status: "unsupported-in-direct-mode", action: "The bundled raw-mcp uses an extension bridge. Use the raw CLI/JavaScript API for direct mode, or choose extension mode for MCP." },
+      ], issues, installerCommand: null, installerPreviewCommand: null,
+      nextAction: "Review the direct configuration proposal. No browser, installer, client configuration or selection was changed.",
+    };
+  }
+  const browser = checkedBrowser(options.browser || "");
   const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   const installer = path.join(packageRoot, "scripts", "install-edge-bridge.mjs");
   const home = path.basename(path.resolve(rawHome)) === ".raw" ? path.dirname(path.resolve(rawHome)) : env.HOME || env.USERPROFILE || os.homedir();
@@ -406,12 +433,168 @@ export async function setupPlan(rawHome: string, options: { browser: string; dry
     { id: "extension", status: fs.existsSync(path.join(plan.extensionPath, "manifest.json")) ? "bundled" : "missing", path: plan.extensionPath, action: "Open " + browser + "://extensions, enable developer mode and load this unpacked extension in the intended profile." },
     { id: "connect-profile", status: connected.length ? "registered-unverified" : "waiting", action: "Reconnect from the extension popup, then run raw doctor and raw profiles list." },
     { id: "select-profile", status: current.browser === browser && connected.some((profile) => profile.selected) ? "configured-unverified" : "waiting", action: "Run raw profiles select --browser " + browser + " --profile-id ID --dry-run, then repeat without --dry-run." },
+    { id: "mcp-config", status: "manual-review", action: "Run raw mcp-config --browser " + browser + " --profile-id ID --agent NAME. Supply --client-config PATH to inspect only that client for duplicate Raw definitions before adding one entry for this logical agent." },
     { id: "permissions", status: policyStatus, action: policyStatus === "default-allow" ? "No policy file is configured; the existing default allows origins. Review per-origin permissions for this browser profile." : "Review per-origin permissions for this real browser profile." },
   ];
-  const installerCommand = [process.execPath, installer, "--browser", browser, "--home", home];
-  return { version: 1, ok: issues.length === 0, dryRun: options.dryRun === true, readOnly: true, applied: false, browser,
+  const installerCommand = [process.execPath, installer, "--browser", browser];
+  if ((options.platform || process.platform) !== "win32") installerCommand.push("--home", home);
+  return { version: 1, ok: issues.length === 0, mode, dryRun: options.dryRun === true, readOnly: true, applied: false, browser,
     configHome: path.resolve(rawHome), installationHome: plan.rawHome, steps, issues,
     profiles: connected.map(({ browser: kind, profileId, port }) => ({ browser: kind, profileId, port })),
     installerCommand, installerPreviewCommand: [...installerCommand, "--dry-run"],
     nextAction: "Setup only prepares a plan. Review the installer preview, then run the displayed installer explicitly to install or repair the bridge." };
+}
+
+type ClientServer = { name: string; command?: string; args?: string[]; env?: Record<string, string>; enabled?: boolean; cwd?: string };
+type ClientParse = { entries: ClientServer[]; complete: boolean };
+
+function jsonClientConfig(text: string): ClientParse {
+  const value: unknown = JSON.parse(text);
+  if (!object(value)) return { entries: [], complete: false };
+  const maps = [value.mcpServers, value.mcp_servers].filter((entry) => entry !== undefined);
+  if (!maps.length || maps.some((entry) => !object(entry))) return { entries: [], complete: false };
+  const entries: ClientServer[] = [];
+  let complete = true;
+  for (const servers of maps) for (const [name, raw] of Object.entries(servers as JsonObject)) {
+    if (!object(raw) || typeof raw.command !== "string" || (raw.args !== undefined && (!Array.isArray(raw.args) || raw.args.some((arg: unknown) => typeof arg !== "string"))) ||
+        (raw.env !== undefined && (!object(raw.env) || Object.values(raw.env).some((entry) => typeof entry !== "string"))) ||
+        (raw.enabled !== undefined && typeof raw.enabled !== "boolean") || (raw.disabled !== undefined && typeof raw.disabled !== "boolean") ||
+        (raw.cwd !== undefined && typeof raw.cwd !== 'string')) { complete = false; continue; }
+    entries.push({ name, command: raw.command, args: raw.args || [], env: raw.env || {}, enabled: raw.enabled !== false && raw.disabled !== true, cwd: raw.cwd });
+  }
+  // JSON.parse discards repeated members. Refuse a definitive result when keys
+  // repeat, even in an unrelated object, rather than overlook an overwritten server.
+  const frames: Set<string>[] = [];
+  const token = /"(?:[^"\\]|\\.)*"|[{}\[\]:,]/g;
+  let match: RegExpExecArray | null;
+  while ((match = token.exec(text))) {
+    if (match[0] === "{") frames.push(new Set());
+    else if (match[0] === "}") frames.pop();
+    else if (match[0].startsWith('"') && /^\s*:/.test(text.slice(token.lastIndex))) {
+      const key = JSON.parse(match[0]); const frame = frames.at(-1);
+      if (frame?.has(key)) complete = false;
+      frame?.add(key);
+    }
+  }
+  return { entries, complete };
+}
+
+function tomlClientConfig(text: string): ClientParse {
+  const entries: ClientServer[] = [];
+  let current: ClientServer | undefined;
+  let environment = false;
+  let complete = true;
+  const sections = new Set<string>();
+  const fields = new Set<string>();
+  const scalar = (value: string): unknown => /^'[^']*'$/.test(value) ? value.slice(1, -1) : JSON.parse(value);
+  for (const source of text.split(/\r?\n/)) {
+    const line = source.trim();
+    if (!line || line.startsWith('#')) continue;
+    if (line.startsWith('[')) {
+      const section = /^\[mcp_servers\.([A-Za-z0-9_-]+)(\.env)?\]$/.exec(line);
+      // Other table grammars (quoted/dotted names, arrays of tables, etc.) are
+      // outside this deliberately limited parser; never claim a full judgment.
+      if (!section) { complete = false; current = undefined; continue; }
+      if (sections.has(line)) complete = false;
+      sections.add(line); environment = Boolean(section[2]);
+      current = entries.find((entry) => entry.name === section[1]);
+      if (!current) { current = { name: section[1], env: {}, args: [], enabled: true }; entries.push(current); }
+      continue;
+    }
+    if (!current) {
+      // Permit simple unrelated root settings, but not unknown/multiline syntax.
+      const setting = /^([A-Za-z0-9_-]+)\s*=\s*(.*)$/.exec(line);
+      if (!setting || setting[1] === 'mcp_servers') complete = false;
+      else { try { scalar(setting[2]); } catch { complete = false; } }
+      continue;
+    }
+    const field = /^([A-Za-z0-9_-]+)\s*=\s*(.*)$/.exec(line);
+    if (!field) { complete = false; continue; }
+    const key = current.name + '/' + environment + '/' + field[1];
+    if (fields.has(key)) complete = false;
+    fields.add(key);
+    try {
+      const value = scalar(field[2]);
+      if (environment) { if (typeof value !== 'string') throw new Error(); current.env![field[1]] = value; }
+      else if (field[1] === 'command' && typeof value === 'string') current.command = value;
+      else if (field[1] === 'args' && Array.isArray(value) && value.every((entry) => typeof entry === 'string')) current.args = value;
+      else if (field[1] === 'cwd' && typeof value === 'string') current.cwd = value;
+      else if (field[1] === 'enabled' && typeof value === 'boolean') current.enabled = value;
+      else if (field[1] === 'disabled' && typeof value === 'boolean') current.enabled = !value;
+      else if (!['startup_timeout_sec', 'tool_timeout_sec'].includes(field[1]) || typeof value !== 'number') complete = false;
+    } catch { complete = false; }
+  }
+  return { entries, complete: complete && sections.size > 0 && entries.every((entry) => typeof entry.command === 'string') };
+}
+
+function commandIdentity(entry: ClientServer) {
+  const basename = (name: string) => path.win32.basename(path.posix.basename(name)).toLowerCase().replace(/\.(exe|cmd)$/i, '');
+  const command = basename(entry.command || '');
+  const args = entry.args || [];
+  const script = args.filter((arg) => arg !== '--no-warnings')[0];
+  const builtin = command === 'raw-mcp' || (['node', 'nodejs'].includes(command) && script !== undefined && basename(script) === 'raw-browser-mcp.mjs');
+  const named = /^raw(?:$|[-_])/i.test(entry.name);
+  if (!builtin && !named) return null;
+  // Never expose arbitrary command arguments or environment values: clients may
+  // keep credentials there. Different targets are not exact duplicates.
+  const env = entry.env || {};
+  const target = [env.RAW_HOME || '<inherited>', env.RAW_BRIDGE_BROWSER || env.RAW_BROWSER_BRIDGE || '<inherited>', env.RAW_BROWSER_ACCOUNT || '<inherited>', env.RAW_BROWSER_PORT || '', env.RAW_BRIDGE_CONFIG || ''];
+  const normalizedCommand = ['node', 'nodejs'].includes(command) ? 'node' : entry.command;
+  return { builtin, signature: JSON.stringify([[normalizedCommand, args.filter((arg) => arg !== '--no-warnings'), entry.cwd || ''], ...target,
+    env.RAW_CLI || '', env.RAW_NODE || '', env.RAW_MCP_SUBPROCESS || '0']),
+    browser: ['chrome', 'edge'].includes(env.RAW_BRIDGE_BROWSER) ? env.RAW_BRIDGE_BROWSER : null, profileConfigured: Boolean(env.RAW_BROWSER_ACCOUNT) };
+}
+
+/** Inspect only explicitly named client files. Never count, stop or remove processes. */
+export function inspectMcpClients(files: string[], proposed?: ClientServer) {
+  if (files.length > 16) throw new ProfileSelectionError('RAW_MCP_CONFIG_LIMIT', 'Inspect at most 16 explicitly named client configuration files at once.');
+  return files.map((requested) => {
+    const file = path.resolve(requested);
+    try {
+      const stat = fs.statSync(file);
+      if (!stat.isFile() || stat.size > MAX_CONFIG_BYTES) throw new Error();
+      const text = fs.readFileSync(file, 'utf8').replace(/^\ufeff/, '');
+      const parsed = path.extname(file).toLowerCase() === '.json' ? jsonClientConfig(text)
+        : path.extname(file).toLowerCase() === '.toml' ? tomlClientConfig(text) : { entries: [], complete: false };
+      const raw = parsed.entries.map((entry) => ({ entry, identity: commandIdentity(entry) })).filter((item) => item.identity);
+      const groups = new Map<string, string[]>();
+      for (const { entry, identity } of raw) {
+        if (entry.enabled === false) continue;
+        const group = groups.get(identity!.signature) || []; group.push(entry.name); groups.set(identity!.signature, group);
+      }
+      return { path: file, status: parsed.complete ? 'inspected' : 'cannot-determine',
+        rawDefinitions: raw.map(({ entry, identity }) => ({ name: entry.name, enabled: entry.enabled !== false, recognizedCommand: identity!.builtin, browser: identity!.browser, profileConfigured: identity!.profileConfigured })),
+        equivalentDefinitions: parsed.complete ? [...groups.values()].filter((names) => names.length > 1) : [],
+        multipleRawDefinitions: raw.filter(({ entry }) => entry.enabled !== false).length > 1,
+        proposedNameExists: parsed.complete && proposed ? parsed.entries.some((entry) => entry.name === proposed.name) : null,
+        equivalentToProposed: parsed.complete && proposed ? raw.filter(({ entry, identity }) => entry.enabled !== false && identity!.signature === commandIdentity(proposed)?.signature).map(({ entry }) => entry.name) : [],
+        nextAction: parsed.complete ? 'Review definitions by logical agent and target. Multiple agents can intentionally have separate entries; no file or process was changed.'
+          : 'Only JSON mcpServers/mcp_servers and simple TOML mcp_servers tables are supported. Unknown or duplicate syntax prevents a complete judgment; inspect this file manually.' };
+    } catch {
+      return { path: file, status: 'cannot-determine', rawDefinitions: [], equivalentDefinitions: [], multipleRawDefinitions: false, proposedNameExists: null, equivalentToProposed: [],
+        nextAction: 'Cannot safely parse this bounded regular configuration file. Its contents were not changed or included in this report.' };
+    }
+  });
+}
+
+/** Generate a fragment; the server name never becomes the agent session identity. */
+export function mcpConfigPlan(rawHome: string, options: { browser: string; profileId: string; agent: string; format?: string; clientConfigs?: string[] }) {
+  const browser = checkedBrowser(options.browser);
+  if (!/^[a-zA-Z0-9._:-]{1,128}$/.test(options.profileId)) throw new ProfileSelectionError('RAW_PROFILE_ID_INVALID', '--profile-id must be a stable local identifier, not an account email.');
+  if (!/^[a-zA-Z0-9_-]{1,48}$/.test(options.agent)) throw new ProfileSelectionError('RAW_AGENT_NAME_INVALID', '--agent must contain 1–48 letters, numbers, underscores or hyphens.');
+  const format = options.format || 'json';
+  if (!['json', 'toml'].includes(format)) throw new ProfileSelectionError('RAW_MCP_FORMAT_INVALID', '--format must be json or toml.');
+  const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const name = 'raw-' + options.agent;
+  const definition = { command: process.execPath, args: [path.join(packageRoot, 'mcp', 'raw-browser-mcp.mjs')], env: {
+    RAW_HOME: path.resolve(rawHome), RAW_BRIDGE_BROWSER: browser, RAW_BROWSER_ACCOUNT: options.profileId,
+    RAW_BROWSER_PORT: '', RAW_BRIDGE_CONFIG: '', RAW_CLI: '', RAW_MCP_SUBPROCESS: '0',
+  } };
+  const config = { mcpServers: { [name]: definition } };
+  const toml = '[mcp_servers.' + name + ']\ncommand = ' + JSON.stringify(definition.command) + '\nargs = ' + JSON.stringify(definition.args) +
+    '\n\n[mcp_servers.' + name + '.env]\n' + Object.entries(definition.env).map(([key, value]) => key + ' = ' + JSON.stringify(value)).join('\n') + '\n';
+  return { version: 1, ok: true, readOnly: true, applied: false, browser, profileId: options.profileId, logicalAgent: options.agent, serverName: name,
+    identity: 'Each logical agent needs one MCP connection. Start a separate process per agent; its immutable session UUID is generated at startup and is never copied from this name.',
+    format, config, configurationText: format === 'toml' ? toml : JSON.stringify(config, null, 2) + '\n', inspections: inspectMcpClients(options.clientConfigs || [], { name, ...definition }),
+    nextAction: 'Review this fragment, verify the selected profile with raw doctor, then add exactly one definition for this logical agent to the intended client yourself. No files or services were changed.' };
 }

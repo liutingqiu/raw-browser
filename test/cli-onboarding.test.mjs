@@ -6,7 +6,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { selectProfile, setupPlan } from "../src/cli-diagnostics.ts";
+import { selectProfile, setupPlan, mcpConfigPlan, inspectMcpClients } from "../src/cli-diagnostics.ts";
 
 const cli = fileURLToPath(new URL("../src/browser-cli.ts", import.meta.url));
 const healthy = { hostLive: true, nativeConnected: true, extensionHello: true, profileResolved: true, protocolCompatible: true, ready: true, debuggerReady: null };
@@ -232,7 +232,8 @@ test("Onboarding: compiled CLI resolves its shipped bridge and installer modules
   const world = makeWorld(t); await bridge(t, world);
   const before = snapshot(world.rawHome);
   const compiledCli = fileURLToPath(new URL("../dist/browser-cli.js", import.meta.url));
-  for (const args of [[...selectArgs, "--dry-run", "--json"], ["setup", "--browser", "chrome", "--dry-run", "--json"]]) {
+  for (const args of [[...selectArgs, "--dry-run", "--json"], ["setup", "--browser", "chrome", "--dry-run", "--json"],
+    ["setup", "--mode", "direct", "--json"], ["mcp-config", "--browser", "chrome", "--profile-id", "profile-1", "--agent", "compiled", "--json"]]) {
     const result = await run(world, args, compiledCli);
     assert.equal(result.code, 0, result.stderr + result.stdout);
     const data = JSON.parse(result.stdout);
@@ -240,4 +241,117 @@ test("Onboarding: compiled CLI resolves its shipped bridge and installer modules
     assert.doesNotMatch(result.stdout + result.stderr, /secret-|private-account/);
   }
   assert.deepEqual(snapshot(world.rawHome), before);
+});
+
+test("Onboarding: setup offers existing-login and independent-test modes without launching or changing configuration", async (t) => {
+  const world = makeWorld(t);
+  write(world, 'browser-profiles/current.json', { mode: 'chrome-extension', account: 'keep-this-profile' });
+  const before = snapshot(world.home);
+  const choose = await run(world, ['setup', '--json']);
+  assert.equal(choose.code, 0, choose.stderr);
+  const choices = JSON.parse(choose.stdout);
+  assert.equal(choices.mode, 'choose');
+  assert.deepEqual(choices.choices.map((entry) => entry.mode), ['extension', 'direct']);
+  for (const args of [['setup', '--mode', 'direct', '--json'], ['setup', '--mode', 'direct', '--dry-run', '--json']]) {
+    const result = await run(world, args);
+    assert.equal(result.code, 0, result.stderr);
+    const data = JSON.parse(result.stdout);
+    assert.equal(data.mode, 'direct'); assert.equal(data.applied, false); assert.equal(data.readOnly, true);
+    assert.equal(data.installerCommand, null);
+    assert.deepEqual(data.configurationProposal.value, { mode: 'direct', profile: path.join(world.rawHome, 'browser-profiles/direct-test') });
+    assert.equal(data.configurationProposal.existingPreserved, true);
+    assert.ok(data.steps.some((step) => step.id === 'mcp' && step.status === 'unsupported-in-direct-mode'));
+  }
+  const help = await run(world, ['mcp-config', '--help']);
+  assert.equal(help.code, 0); assert.match(help.stdout, /--mode direct/); assert.match(help.stdout, /--client-config/);
+  assert.deepEqual(snapshot(world.home), before);
+});
+
+test("Onboarding: Windows installation command omits unsupported --home while POSIX keeps an isolated override", async (t) => {
+  const world = makeWorld(t);
+  for (const platform of ['win32', 'linux', 'darwin']) {
+    const plan = await setupPlan(world.rawHome, { browser: 'chrome', platform }, world.env);
+    assert.equal(plan.installerCommand.includes('--home'), platform !== 'win32');
+    assert.equal(plan.installerPreviewCommand.at(-1), '--dry-run');
+  }
+});
+
+const mcpSelection = { browser: 'chrome', profileId: 'profile-1', agent: 'research' };
+
+test("Onboarding: per-agent JSON/TOML MCP fragments pin the target, contain no reusable session identity or credentials, and write nothing", async (t) => {
+  const world = makeWorld(t); await bridge(t, world);
+  const before = snapshot(world.home);
+  for (const format of ['json', 'toml']) {
+    const result = await run(world, ['mcp-config', '--browser', 'chrome', '--profile-id', 'profile-1', '--agent', 'research', '--format', format, '--json']);
+    assert.equal(result.code, 0, result.stderr);
+    const data = JSON.parse(result.stdout);
+    const definition = data.config.mcpServers['raw-research'];
+    assert.equal(data.applied, false); assert.equal(data.readOnly, true); assert.deepEqual(data.inspections, []);
+    assert.equal(definition.command, process.execPath);
+    assert.equal(definition.args[0], fileURLToPath(new URL('../mcp/raw-browser-mcp.mjs', import.meta.url)));
+    assert.equal(definition.env.RAW_BRIDGE_BROWSER, 'chrome'); assert.equal(definition.env.RAW_BROWSER_ACCOUNT, 'profile-1');
+    assert.equal(definition.env.RAW_HOME, world.rawHome); assert.equal(definition.env.RAW_BROWSER_PORT, '');
+    assert.equal(Object.keys(definition.env).some((key) => /TOKEN|SESSION|OWNER_LABEL/.test(key)), false);
+    assert.doesNotMatch(result.stdout + result.stderr, /secret-|private-account/);
+    if (format === 'json') assert.deepEqual(JSON.parse(data.configurationText), data.config);
+    else assert.match(data.configurationText, /\[mcp_servers.raw-research.env\]/);
+  }
+  assert.notEqual(mcpConfigPlan(world.rawHome, mcpSelection).serverName,
+    mcpConfigPlan(world.rawHome, { ...mcpSelection, agent: 'forms' }).serverName);
+  for (const options of [{ ...mcpSelection, profileId: 'private@example.test' }, { ...mcpSelection, agent: '../bad' }, { ...mcpSelection, format: 'yaml' }]) {
+    assert.throws(() => mcpConfigPlan(world.rawHome, options));
+  }
+  assert.deepEqual(snapshot(world.home), before);
+});
+
+test("Onboarding: explicit JSON client inspection finds equivalent Raw commands without confusing profiles, disabled entries or non-Raw tools", async (t) => {
+  const world = makeWorld(t);
+  const definition = mcpConfigPlan(world.rawHome, mcpSelection).config.mcpServers['raw-research'];
+  const file = path.join(world.home, 'client.json');
+  const servers = {
+    'raw-research': definition,
+    otherName: { ...definition, command: 'node' },
+    'raw-other-profile': { ...definition, env: { ...definition.env, RAW_BROWSER_ACCOUNT: 'profile-2', SECRET_TOKEN: 'private-client-token' } },
+    'raw-disabled': { ...definition, disabled: true },
+    unrelated: { command: 'echo', args: ['private-argument-value'] },
+  };
+  fs.writeFileSync(file, JSON.stringify({ mcpServers: servers }));
+  const before = snapshot(world.home);
+  const result = await run(world, ['mcp-config', '--browser', 'chrome', '--profile-id', 'profile-1', '--agent', 'research', '--client-config', file, '--json']);
+  assert.equal(result.code, 0, result.stderr);
+  const inspection = JSON.parse(result.stdout).inspections[0];
+  assert.equal(inspection.status, 'inspected'); assert.equal(inspection.multipleRawDefinitions, true);
+  assert.deepEqual(inspection.equivalentDefinitions, [['raw-research', 'otherName']]);
+  assert.equal(inspection.proposedNameExists, true);
+  assert.deepEqual(inspection.equivalentToProposed, ['raw-research', 'otherName']);
+  assert.equal(inspection.rawDefinitions.length, 4); assert.equal(inspection.rawDefinitions.find((entry) => entry.name === 'raw-disabled').enabled, false);
+  assert.doesNotMatch(result.stdout, /private-client-token|private-argument-value|SECRET_TOKEN/);
+  assert.deepEqual(snapshot(world.home), before);
+});
+
+test("Onboarding: simple TOML round-trips generated fragments; unknown, malformed or duplicate syntax is inconclusive and preserved", async (t) => {
+  const world = makeWorld(t);
+  const definition = mcpConfigPlan(world.rawHome, { ...mcpSelection, format: 'toml' }).configurationText;
+  const toml = path.join(world.home, 'client.toml');
+  fs.writeFileSync(toml, definition + '\n' + definition.replaceAll('raw-research', 'raw-copy'));
+  let inspection = inspectMcpClients([toml])[0];
+  assert.equal(inspection.status, 'inspected'); assert.deepEqual(inspection.equivalentDefinitions, [['raw-research', 'raw-copy']]);
+  for (const [name, contents] of [
+    ['bad.toml', '[mcp_servers.raw]\ncommand = "node"\nargs = [\n"script.mjs"\n]'],
+    ['repeated.toml', definition + '\n' + definition],
+    ['repeated.json', '{"mcpServers":{"raw":{"command":"raw-mcp"},"raw":{"command":"echo"}}}'],
+    ['unknown.yaml', 'mcpServers:\n  raw: private-secret-content'],
+    ['invalid.json', '{private-secret-content'],
+    ['unknown.json', '{"servers":{}}'],
+  ]) {
+    const file = path.join(world.home, name); fs.writeFileSync(file, contents);
+    inspection = inspectMcpClients([file])[0];
+    assert.equal(inspection.status, 'cannot-determine', name);
+    assert.deepEqual(inspection.equivalentDefinitions, [], name);
+    assert.doesNotMatch(JSON.stringify(inspection), /private-secret-content/);
+    assert.equal(fs.readFileSync(file, 'utf8'), contents);
+  }
+  const missing = inspectMcpClients([path.join(world.home, 'missing.json')])[0];
+  assert.equal(missing.status, 'cannot-determine');
+  assert.throws(() => inspectMcpClients(Array(17).fill(toml)), { code: 'RAW_MCP_CONFIG_LIMIT' });
 });
