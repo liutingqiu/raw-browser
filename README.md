@@ -324,9 +324,12 @@ ownership-checked.
 ### Code as action
 
 `raw_run` takes a JavaScript snippet bound to this agent's tab:
-`page.goto/click/fill/press/scroll/select/text/html/eval/snapshot/screenshot/waitFor`,
-plus `sleep` and `console`. One call can fill a form, submit it and read the
-result, instead of a dozen round trips.
+the bundled in-process bridge shares maintained page operations including strict
+scoped locators, `snapshotData`, file upload, `readTable`, `scrollContainer`,
+explicit `frame` scope, attributed `waitForDownload`, `perform` receipts and
+tab-scoped `pause` / `controlState` / `resume`, plus `sleep` and `console`.
+See [API contracts and transport limits](docs/API.md). The task panel is deferred.
+Source support does not mean an already running extension has been upgraded.
 
 ### Origin permissions
 

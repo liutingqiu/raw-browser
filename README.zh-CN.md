@@ -293,8 +293,12 @@ Agent 之间可以配合，但是只读：显式传别的 Agent 的 `tabId` 可�
 ### 用代码驱动
 
 `raw_run` 接收一段绑定在当前 Agent 标签页上的 JavaScript：
-`page.goto/click/fill/press/scroll/select/text/html/eval/snapshot/screenshot/waitFor`，
-外加 `sleep` 和 `console`。一次调用就能填表、提交、读结果，而不是来回十几趟。
+除常用输入和读取外，内置桥接可使用 `snapshotData`、严格容器定位、
+`setInputFiles`、`readTable`、`scrollContainer`、明确的 `frame` 范围、
+带归属与文件校验的 `waitForDownload`、`perform` 结果核验，以及
+`pause → controlState({observe:true}) → resume` 单页手动接管。
+外加 `sleep` 和 `console`。具体参数、返回值及传输限制见 [API](docs/API.md)。
+第五项任务面板暂未实现；本地源码能力不代表当前运行的扩展已经升级。
 
 ### 站点授权
 

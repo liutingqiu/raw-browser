@@ -166,6 +166,26 @@ pause/disconnect the extension and regard sent actions as potentially complete.
 Resume with a new snapshot. Shutdown releases leases; renaming does not transfer
 claims and agent cleanup must not close human tabs.
 
+## Recovery during a shared page workflow
+
+Use the bundled in-process MCP for portable operations. Check [API coverage](API.md)
+before switching to subprocess mode or a custom adapter. Never fall back to a
+different tab, frame, profile or transport to make a rejected action succeed.
+
+| Signal | Safe recovery |
+| --- | --- |
+| SNAPSHOT_STALE or LOCATOR_AMBIGUOUS | Re-observe the intended document and narrow the root or selector. A different reader can advance the snapshot version. |
+| FRAME_ACTION_UNSUPPORTED | Injected trusted frame clicks have no fallback; ask the user to interact and inspect the result. |
+| CONTROL_PAUSED | Leave the paused scope alone. Use the owner's private token to observe after manual work, then explicitly resume with a fresh observation. |
+| CONTROL_STATE_UNKNOWN | A transition may have committed; query controlState before deciding whether to retry. Never log the token. |
+| Unattributed, ambiguous or unconfirmed download | Inspect task-specific file and event evidence. Never adopt the newest file by timestamp or automatically trigger another export. |
+| perform reports unknown | Inspect the relevant resource. An accepted action or even a matching pre-existing condition is not proof of a new receipt. |
+
+A scoped pause stops subsequent controlled operations, not an already issued
+input. An observation expires after 60 seconds, is deliberately incomplete and
+can be invalidated by navigation or changes. Resume never replays actions.
+Check that no other pause remains; refresh references before acting again.
+
 ## Validation boundaries
 
 Unit/mock tests establish deterministic target, cancellation, lease and failure

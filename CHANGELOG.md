@@ -5,6 +5,16 @@ follow Semantic Versioning.
 
 ## [Unreleased]
 
+- Share tab-bound page operations with the bundled MCP script runner, including
+  strict/scoped locators, versioned snapshot refs, bounded table/container reads,
+  file upload and immutable frame selection.
+- Verify download provenance, file freshness and byte counts; return structured
+  action/postcondition evidence without replaying submissions.
+- Add tab-scoped manual pause, bounded observation and explicit resume, with
+  session persistence and uncertain-effect reporting.
+- Cancel callback-scoped RPC after an operation ends; bound navigation callbacks
+  and reject absent navigation rather than reporting a successful timed wait.
+
 ## [0.9.2] - 2026-12-08
 
 ### Changed
