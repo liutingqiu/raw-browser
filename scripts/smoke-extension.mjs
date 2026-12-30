@@ -12,6 +12,7 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { inflateSync } from "node:zlib";
 import { mcpClient } from "../test-support/mcp-client.mjs";
+import { exerciseRealInstallTransaction } from "../test-support/extension-install-transaction.mjs";
 
 if (process.platform !== 'linux') throw new Error('This isolated extension smoke currently requires Linux/Xvfb.');
 const host = process.env.RAW_TEST_HOST;
@@ -23,6 +24,9 @@ for (const file of ['mcp/raw-browser-mcp.mjs', 'scripts/raw-bridge.mjs', 'dist/p
 }
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'raw-extension-e2e-'));
 const rawHome = path.join(root, 'raw'); fs.mkdirSync(rawHome, { mode: 0o700 });
+const stableHost = path.join(rawHome, 'edge-bridge/current/raw-chrome-bridge');
+fs.mkdirSync(path.dirname(stableHost), { recursive: true, mode: 0o700 });
+fs.copyFileSync(host, stableHost); fs.chmodSync(stableHost, 0o700);
 const traceFile = path.join(rawHome, 'private-trace.jsonl');
 const extension = path.join(root, 'extension'); fs.cpSync(path.join(packageRoot, 'edge-bridge/extension'), extension, { recursive: true });
 const manifest = JSON.parse(fs.readFileSync(path.join(extension, 'manifest.json'), 'utf8'));
@@ -137,7 +141,7 @@ try {
     fs.writeFileSync(path.join(defaultProfile, 'Preferences'), JSON.stringify({ download: { default_directory: downloadDir, prompt_for_download: false } }));
     const nativeDir = path.join(home, '.config/google-chrome/NativeMessagingHosts'); fs.mkdirSync(nativeDir, { recursive: true });
     const launcher = path.join(home, 'raw-test-native');
-    fs.writeFileSync(launcher, '#!/bin/sh\nexport RAW_HOME=' + quote(rawHome) + '\nexport RAW_BRIDGE_BROWSER=chrome\nexec ' + quote(path.resolve(host)) + ' "$@"\n', { mode: 0o700 });
+    fs.writeFileSync(launcher, '#!/bin/sh\nexport RAW_HOME=' + quote(rawHome) + '\nexport RAW_BRIDGE_BROWSER=chrome\nexec ' + quote(stableHost) + ' "$@"\n', { mode: 0o700 });
     const nativeManifest = JSON.stringify({
       name: 'com.raw.edge_bridge', description: 'Isolated Raw acceptance host', path: launcher, type: 'stdio',
       allowed_origins: ['chrome-extension://' + extensionId + '/'],
@@ -333,10 +337,55 @@ try {
     assert.equal(finalTabs[i].some((tab) => tab.id === humans[i].id && tab.url === url + '/human'), true, 'pre-existing human fixture tab remains open');
     assert.equal(finalTabs[i].some((tab) => owned.slice(i * 2, i * 2 + 2).map(String).includes(String(tab.id))), false, 'explicitly closed task tabs are absent');
   }
+  await Promise.all(clients.map((client) => client.close()));
+  const maintenanceProfile = sessions[0];
+  const fetchHealth = async (session) => {
+    const response = await fetch('http://127.0.0.1:' + session.port + '/raw/health', {
+      headers: { 'X-Raw-Bridge-Token': token }, signal: AbortSignal.timeout(1000),
+    });
+    assert.equal(response.status, 200); return await response.json();
+  };
+  const maintenanceBaseline = await waitFor(async () => {
+    const state = await fetchHealth(maintenanceProfile);
+    return state.inflightOperations === 0 ? state : null;
+  }, 'idle native host before real maintenance');
+  assert.ok(maintenanceBaseline.capabilities.includes('host-maintenance-retire-v1'));
+  assert.ok(maintenanceBaseline.capabilities.includes('maintenance-reconnect-hold-v1'));
+  const stableHash = crypto.createHash('sha256').update(fs.readFileSync(stableHost)).digest('hex');
+  assert.equal(maintenanceBaseline.hostArtifactSha256, stableHash);
+  const maintenancePopup = await extensionPage(0);
+  const holdMs = 5000, holdStarted = Date.now();
+  const retirement = await fetch('http://127.0.0.1:' + maintenanceProfile.port + '/raw/maintenance/retire', {
+    method: 'POST', headers: { 'X-Raw-Bridge-Token': token, 'X-Raw-Bridge-Epoch': maintenanceBaseline.bridgeEpoch, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ profileId: maintenanceProfile.profileId, holdMs }), signal: AbortSignal.timeout(2000),
+  });
+  assert.equal(retirement.status, 202, await retirement.clone().text());
+  assert.equal((await retirement.json()).code, 'HOST_RETIRING');
+  try {
+    await waitFor(async () => !(await maintenancePopup.evaluate('chrome.runtime.sendMessage({type:"raw-status"})')).nativeConnected, 'retired native port disconnects');
+    const held = await maintenancePopup.evaluate('chrome.runtime.sendMessage({type:"raw-status"})');
+    assert.equal(held.code, 'HOST_MAINTENANCE'); assert.equal(held.maintenance, true);
+    await maintenancePopup.evaluate('chrome.runtime.sendMessage({type:"raw-reconnect"})');
+    while (Date.now() < holdStarted + 1500) {
+      const state = await maintenancePopup.evaluate('chrome.runtime.sendMessage({type:"raw-status"})');
+      assert.equal(state.nativeConnected, false, 'manual reconnect cannot load an executable during the maintenance hold');
+      await delay(100);
+    }
+    await waitFor(async () => (await maintenancePopup.evaluate('chrome.runtime.sendMessage({type:"raw-status"})')).hostReady === true, 'bounded maintenance hold reconnects automatically', 12000);
+  } finally { await maintenancePopup.close(); }
+  sessions = JSON.parse(fs.readFileSync(path.join(rawHome, 'chrome-sessions.json'), 'utf8')).sessions;
+  const reconnected = sessions.find((session) => session.profileId === maintenanceProfile.profileId);
+  assert.ok(reconnected);
+  const reconnectedHealth = await fetchHealth(reconnected);
+  assert.notEqual(reconnectedHealth.bridgeEpoch, maintenanceBaseline.bridgeEpoch);
+  assert.equal(reconnectedHealth.hostArtifactSha256, stableHash);
+  assert.equal(reconnectedHealth.profileId, maintenanceBaseline.profileId);
+  assert.equal((await tabState(reconnected)).some((tab) => tab.id === humans[0].id && tab.url === url + '/human'), true, 'retiring a native host preserves human tabs');
+  await exerciseRealInstallTransaction({ root, rawHome, packageRoot, host, stableHost, token, profileOrder, homes, extensionId });
   console.log(JSON.stringify({ ok: true, chain: 'MCP -> HTTP/WS -> native host -> MV3 -> local fixture', profiles: 2, agents: 4,
     package: process.env.RAW_TEST_PACKAGE_ROOT ? 'unpacked' : 'checkout', screenshot,
     recipes: ['research/scratch/release/close', 'form/trusted click/receipt/screenshot/download', 'parallel agents/pause/human takeover/resume snapshot'],
-    checks: ['hello readiness', 'same-label isolation', 'parallel trusted click/receipt', 'background tab unchanged', 'focus emulation restored', 'private metadata trace', 'foreign-write rejection', 'disconnect survivor', 'paused writes refused', 'human tabs preserved', 'confirmed closure'] }));
+    checks: ['hello readiness', 'same-label isolation', 'parallel trusted click/receipt', 'background tab unchanged', 'focus emulation restored', 'private metadata trace', 'foreign-write rejection', 'disconnect survivor', 'paused writes refused', 'human tabs preserved', 'confirmed closure', 'maintenance hold/ACK/reconnect', 'real installer upgrade/rollback'] }));
 } finally {
   await Promise.allSettled(clients.map((client) => client.close()));
   await Promise.allSettled(browsers.map(stop)); await stop(displayServer);

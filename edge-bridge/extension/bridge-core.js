@@ -509,6 +509,7 @@
     const tabLeases = new Map(); // tabId -> Map(clientId, lease token)
     const focusEmulation = new Map(); // latest successful explicit state on our debugger attachment
     const debuggerGenerations = new Map(); // retired commands settle before this tab can attach again
+    const browserOperations = new Set(); // Includes browser APIs still pending after cancellation.
     const LEGACY_CLIENT = "legacy";
 
     function clientKey(value) {
@@ -549,7 +550,7 @@
 
     async function browserRead(signal, action) {
       throwIfCancelled(signal);
-      const result = await waitWithSignal(Promise.resolve(action()), signal);
+      const result = await waitWithSignal(trackBrowserOperation(action), signal);
       throwIfCancelled(signal);
       return result;
     }
@@ -559,9 +560,16 @@
       // can stop follow-up work but cannot undo the browser's pending mutation.
       throwIfCancelled(signal);
       effects.dispatched = true;
-      const result = await waitWithSignal(Promise.resolve(action()), signal);
+      const result = await waitWithSignal(trackBrowserOperation(action), signal);
       throwIfCancelled(signal);
       return result;
+    }
+
+    function trackBrowserOperation(action) {
+      const pending = Promise.resolve(action());
+      browserOperations.add(pending);
+      pending.then(() => browserOperations.delete(pending), () => browserOperations.delete(pending));
+      return pending;
     }
 
     function withTabQueue(tabId, action, signal) {
@@ -1554,6 +1562,8 @@
       releaseAllClients,
       attachedClientIds,
       controlSnapshot,
+      maintenanceIdle: () => browserOperations.size === 0 && tabQueues.size === 0 &&
+        [...debuggerGenerations.values()].every((generation) => generation.pending.size === 0 && generation.state === "active"),
       discoverClientIds: () => subscriptionClientIds("discover"),
       autoAttachClientIds: () => subscriptionClientIds("autoAttach"),
       downloadClientIds: () => subscriptionClientIds("downloads"),

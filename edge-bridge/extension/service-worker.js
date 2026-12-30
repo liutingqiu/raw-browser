@@ -1,5 +1,6 @@
 const HOST = "com.raw.edge_bridge";
 const KEEPALIVE_ALARM = "raw-bridge-keepalive";
+const MAINTENANCE_STORAGE_KEY = "rawMaintenanceHold";
 importScripts("bridge-core.js");
 
 let nativePort;
@@ -18,6 +19,36 @@ const bridge = RawEdgeBridgeCore.createBridgeExecutor(chrome);
 const controlReferences = new Map();
 const nativeRequests = new Map();
 let nextControlReference = 0;
+let maintenanceHold;
+let maintenanceTimer;
+let maintenanceWrites = Promise.resolve();
+let browserEventOperations = 0;
+let bootstrapReady = false;
+let bootstrapInFlight;
+
+function maintenanceRemaining() {
+  return maintenanceHold ? Math.max(0, maintenanceHold.holdUntil - Date.now()) : 0;
+}
+
+function saveMaintenanceHold(value) {
+  const operation = maintenanceWrites.catch(() => {}).then(() => chrome.storage.session.set({ [MAINTENANCE_STORAGE_KEY]: value }));
+  maintenanceWrites = operation;
+  return withDeadline(operation, 750, "maintenance storage timed out");
+}
+
+function armMaintenanceExpiry() {
+  clearTimeout(maintenanceTimer);
+  maintenanceTimer = undefined;
+  const remaining = maintenanceRemaining();
+  if (!remaining) { maintenanceHold = undefined; return; }
+  maintenanceTimer = setTimeout(() => {
+    maintenanceHold = undefined;
+    maintenanceTimer = undefined;
+    void saveMaintenanceHold(null).catch(() => {});
+    connectionCode = nativePort ? hostReady ? "READY" : "AWAITING_HOST" : "CONNECTING";
+    connect();
+  }, remaining);
+}
 
 /** Local display references never reveal native client ids or page metadata. */
 function controlStatus() {
@@ -103,7 +134,7 @@ function dropPort(port) {
   hostReady = null;
   hostCapabilities = [];
   hostEpoch = "";
-  connectionCode = paused ? "PAUSED" : "HOST_DISCONNECTED";
+  connectionCode = paused ? "PAUSED" : maintenanceRemaining() ? "HOST_MAINTENANCE" : "HOST_DISCONNECTED";
   for (const [id, request] of nativeRequests) {
     if (request.port !== port) continue;
     nativeRequests.delete(id);
@@ -120,7 +151,8 @@ function dropPort(port) {
 }
 
 function scheduleReconnect() {
-  if (paused || reconnectTimer) return;
+  if (!bootstrapReady || paused || reconnectTimer) return;
+  if (maintenanceRemaining()) { armMaintenanceExpiry(); return; }
   const delay = reconnectDelay;
   // Exponential backoff: a missing or crashing host used to be relaunched
   // once per second forever.
@@ -132,7 +164,8 @@ function scheduleReconnect() {
 }
 
 function connect() {
-  if (paused || nativePort) return;
+  if (!bootstrapReady || paused || nativePort) return;
+  if (maintenanceRemaining()) { connectionCode = "HOST_MAINTENANCE"; armMaintenanceExpiry(); return; }
   clearTimeout(reconnectTimer);
   reconnectTimer = undefined;
   let port;
@@ -171,7 +204,7 @@ function connect() {
         protocolVersion: "1",
         userAgent: navigator.userAgent,
         profileId: identity.profileId,
-        capabilities: ["client-lifecycle-v1"],
+        capabilities: ["client-lifecycle-v1", ...(chrome.storage.session ? ["maintenance-reconnect-hold-v1"] : [])],
       }, port);
       if (helloSent) connectionCode = "AWAITING_HOST";
     })
@@ -194,12 +227,48 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 async function handleNativeMessage(message, sourcePort = nativePort) {
   if (sourcePort !== nativePort) return;
   if (message?.kind === "helloAck") {
-    hostCapabilities = Array.isArray(message.capabilities) ? message.capabilities.filter((value) => value === "client-lifecycle-v1") : [];
+    hostCapabilities = Array.isArray(message.capabilities) ? message.capabilities.filter((value) =>
+      ["client-lifecycle-v1", "host-maintenance-retire-v1", "maintenance-reconnect-hold-v1"].includes(value)) : [];
     const profileMatches = Boolean(identity.profileId) && message.profileId === identity.profileId;
     hostEpoch = typeof message.bridgeEpoch === "string" ? message.bridgeEpoch : "";
     hostReady = message.ready === true && message.protocolVersion === "1" && profileMatches && Boolean(hostEpoch) && hostCapabilities.includes("client-lifecycle-v1");
     connectionCode = !profileMatches ? "PROFILE_MISMATCH" : hostReady ? "READY"
       : message.protocolVersion !== "1" ? "PROTOCOL_UNSUPPORTED" : !hostCapabilities.includes("client-lifecycle-v1") ? "CAPABILITY_UNSUPPORTED" : !hostEpoch ? "HOST_IDENTITY_UNRESOLVED" : "PROFILE_UNRESOLVED";
+    return;
+  }
+  if (message?.kind === "maintenanceRelease") {
+    if (maintenanceHold?.requestId !== message.requestId || message.bridgeEpoch !== hostEpoch || message.profileId !== identity.profileId) return;
+    maintenanceHold = undefined;
+    clearTimeout(maintenanceTimer); maintenanceTimer = undefined;
+    void saveMaintenanceHold(null).catch(() => {});
+    connectionCode = hostReady ? "READY" : "AWAITING_HOST";
+    return;
+  }
+  if (message?.kind === "maintenanceHold") {
+    const valid = hostReady === true && message.bridgeEpoch === hostEpoch && message.profileId === identity.profileId &&
+      typeof message.requestId === "string" && /^[0-9a-f]{32}$/i.test(message.requestId) &&
+      Number.isInteger(message.holdMs) && message.holdMs >= 1 && message.holdMs <= 10_000 && Boolean(chrome.storage.session);
+    const receipt = (ok, code) => post({ kind: "maintenanceHoldAck", requestId: message.requestId,
+      bridgeEpoch: hostEpoch, profileId: identity.profileId, ok, ...(code ? { code } : {}) }, sourcePort);
+    if (!valid) { receipt(false, "MAINTENANCE_HOLD_FAILED"); return; }
+    if (maintenanceRemaining() || nativeRequests.size || browserEventOperations || !bridge.maintenanceIdle()) { receipt(false, "INSTALL_BUSY"); return; }
+    const hold = { requestId: message.requestId, bridgeEpoch: hostEpoch, profileId: identity.profileId, holdUntil: Date.now() + message.holdMs };
+    maintenanceHold = hold; // Fence before the first asynchronous storage operation.
+    connectionCode = "HOST_MAINTENANCE";
+    clearTimeout(reconnectTimer); reconnectTimer = undefined;
+    armMaintenanceExpiry();
+    try {
+      await saveMaintenanceHold(hold);
+      if (sourcePort !== nativePort || maintenanceHold !== hold || !maintenanceRemaining()) throw new Error("hold expired");
+      receipt(true);
+    } catch {
+      if (maintenanceHold === hold) {
+        maintenanceHold = undefined; clearTimeout(maintenanceTimer); maintenanceTimer = undefined;
+        connectionCode = hostReady ? "READY" : "AWAITING_HOST";
+        void saveMaintenanceHold(null).catch(() => {});
+      }
+      receipt(false, "MAINTENANCE_HOLD_FAILED");
+    }
     return;
   }
   if (message?.kind === "cancel" && typeof message.requestId === "string") {
@@ -208,6 +277,7 @@ async function handleNativeMessage(message, sourcePort = nativePort) {
     return;
   }
   if (message?.kind !== "request" || typeof message.requestId !== "string") return;
+  if (maintenanceRemaining()) { post({ kind: "response", requestId: message.requestId, ok: false, error: "HOST_MAINTENANCE: installation is in progress" }, sourcePort); return; }
   // Duplicates cannot replace a live controller or cause two responses for one id.
   if (nativeRequests.has(message.requestId)) return;
   const controller = new AbortController();
@@ -317,6 +387,8 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 });
 
 chrome.tabs.onCreated.addListener(async (tab) => {
+  if (maintenanceRemaining()) return;
+  browserEventOperations++;
   try {
     if (bridge.shouldEmitTargetEvents()) {
       post({ kind: "browserEvent", clientIds: bridge.discoverClientIds(), method: "Target.targetCreated", params: { targetInfo: RawEdgeBridgeCore.targetInfo(tab) } });
@@ -343,7 +415,7 @@ chrome.tabs.onCreated.addListener(async (tab) => {
     }
   } catch (error) {
     post({ kind: "bridgeWarning", message: String(error?.message ?? error) });
-  }
+  } finally { browserEventOperations--; }
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
@@ -407,6 +479,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       debuggerReady: null,
       capabilities: [...hostCapabilities],
       bridgeEpoch: hostEpoch,
+      maintenance: maintenanceRemaining() > 0,
       code: paused ? "PAUSED" : connectionCode,
       profileId: identity.profileId,
       profileAlias: identity.alias,
@@ -436,17 +509,35 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     reconnectTimer = undefined;
     connectionCode = "PAUSED";
     if (nativePort) dropPort(nativePort);
-  } else connect();
+  } else if (bootstrapReady) connect();
+  else void bootstrap();
   withDeadline(chrome.storage.local.set({ paused }), 2500, "pause storage timed out")
     .then(() => sendResponse({ ok: true, paused }))
     .catch(() => sendResponse({ ok: false, paused, code: "STORAGE_UNAVAILABLE" }));
   return true;
 });
 
-async function bootstrap() {
+function bootstrap() {
+  if (bootstrapInFlight) return bootstrapInFlight;
+  bootstrapInFlight = restoreBootstrap().finally(() => { bootstrapInFlight = undefined; });
+  return bootstrapInFlight;
+}
+
+async function restoreBootstrap() {
+  bootstrapReady = false;
   try {
     const state = await withDeadline(chrome.storage.local.get({ paused: false }), 2500, "pause storage timed out");
     paused = state.paused === true;
+    if (chrome.storage.session) {
+      const stored = await withDeadline(chrome.storage.session.get(MAINTENANCE_STORAGE_KEY), 750, "maintenance storage timed out");
+      const hold = stored[MAINTENANCE_STORAGE_KEY];
+      if (hold && Number.isFinite(hold.holdUntil) && hold.holdUntil > Date.now() && hold.holdUntil <= Date.now() + 10_000 &&
+        hold.profileId === (await profileIdentity()).profileId) {
+        maintenanceHold = hold;
+        armMaintenanceExpiry();
+      }
+    }
+    bootstrapReady = true;
     connectionCode = paused ? "PAUSED" : "CONNECTING";
     if (!paused) connect();
     else await profileIdentity();

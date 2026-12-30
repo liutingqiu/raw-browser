@@ -21,6 +21,7 @@ function world(withWorker = false, options = {}) {
     { id: 21, windowId: 1, url: "https://two.invalid/", title: "two", active: false },
   ];
   const calls = { attach: [], detach: [], commands: [], ports: [], fetches: [] };
+  const sessionState = {};
   const chrome = {
     tabs: {
       query: async () => tabs.map((tab) => ({ ...tab })),
@@ -61,6 +62,10 @@ function world(withWorker = false, options = {}) {
       },
     },
   };
+  if (options.session) chrome.storage.session = {
+    get: options.sessionGet || (async () => ({ ...sessionState })),
+    set: options.sessionSet || (async (value) => { Object.assign(sessionState, plain(value)); }),
+  };
   const context = vm.createContext({
     chrome,
     navigator: { userAgent: "Mock Chrome" },
@@ -76,7 +81,7 @@ function world(withWorker = false, options = {}) {
     vm.runInContext(workerSource, context);
     bridge = vm.runInContext("bridge", context);
   } else bridge = context.RawEdgeBridgeCore.createBridgeExecutor(chrome);
-  return { chrome, calls, context, bridge, tabs };
+  return { chrome, calls, context, bridge, tabs, sessionState };
 }
 
 const browser = (bridge, clientId, method, params = {}, extra = {}) =>
@@ -481,4 +486,107 @@ test("Worker trace echo validates the id, includes only opt-in duration, and als
     assert.equal((await invoke("trace-invalid-" + index, { traceId: invalid, traceTimings: true })).rawTrace, undefined);
   }
   assert.equal((await invoke("trace-none", {})).rawTrace, undefined);
+});
+
+async function maintenanceReady(state) {
+  await turn(); await turn();
+  const port = state.calls.ports[0];
+  await state.context.handleNativeMessage({ kind: 'helloAck', ready: true, protocolVersion: '1', bridgeEpoch: 'test-epoch',
+    profileId: 'test-profile', capabilities: ['client-lifecycle-v1', 'host-maintenance-retire-v1', 'maintenance-reconnect-hold-v1'] }, port);
+  return port;
+}
+const holdMessage = (holdMs = 200) => ({ kind: 'maintenanceHold', requestId: 'a'.repeat(32),
+  bridgeEpoch: 'test-epoch', profileId: 'test-profile', holdMs });
+
+test('Worker maintenance: persists hold before ACK, fences actions and all reconnect paths, then automatically reconnects', async () => {
+  let releaseStorage; const writes = [];
+  const state = world(true, { session: true, sessionSet: async (value) => { writes.push(plain(value));
+    if (value.rawMaintenanceHold) await new Promise((resolve) => { releaseStorage = resolve; }); } });
+  const port = await maintenanceReady(state);
+  assert.ok(port.messages.find((message) => message.kind === 'hello').capabilities.includes('maintenance-reconnect-hold-v1'));
+  const preparing = state.context.handleNativeMessage(holdMessage(), port); await turn();
+  assert.equal(port.messages.some((message) => message.kind === 'maintenanceHoldAck'), false);
+  assert.equal(writes[0].rawMaintenanceHold.profileId, 'test-profile');
+  await state.context.handleNativeMessage({ kind: 'request', requestId: 'blocked', op: 'listTabs' }, port);
+  assert.match(port.messages.find((message) => message.requestId === 'blocked').error, /HOST_MAINTENANCE/);
+  releaseStorage(); await preparing;
+  assert.equal(port.messages.find((message) => message.kind === 'maintenanceHoldAck').ok, true);
+  await port.onDisconnect.emit();
+  await state.chrome.alarms.onAlarm.emit({ name: 'raw-bridge-keepalive' });
+  await messageOf(state.chrome, { type: 'raw-reconnect' });
+  assert.equal(state.calls.ports.length, 1);
+  assert.equal((await statusOf(state.chrome)).code, 'HOST_MAINTENANCE');
+  await new Promise((resolve) => setTimeout(resolve, 240));
+  assert.equal(state.calls.ports.length, 2);
+  assert.equal(writes.at(-1).rawMaintenanceHold, null);
+});
+
+test('Worker maintenance: startup storage restoration gates alarm, startup and popup reconnect before a persisted hold is read', async () => {
+  let readSession;
+  const state = world(true, { session: true, sessionGet: () => new Promise((resolve) => { readSession = resolve; }) });
+  await turn();
+  await state.chrome.alarms.onAlarm.emit({ name: 'raw-bridge-keepalive' });
+  void state.chrome.runtime.onStartup.emit();
+  await messageOf(state.chrome, { type: 'raw-reconnect' });
+  assert.equal(state.calls.ports.length, 0, 'no native executable can load before stored hold is known');
+  readSession({ rawMaintenanceHold: { requestId: 'a'.repeat(32), profileId: 'test-profile', bridgeEpoch: 'old-epoch', holdUntil: Date.now() + 120 } });
+  await turn(); await turn();
+  assert.equal(state.calls.ports.length, 0);
+  await state.chrome.alarms.onAlarm.emit({ name: 'raw-bridge-keepalive' });
+  assert.equal(state.calls.ports.length, 0);
+  await new Promise((resolve) => setTimeout(resolve, 160));
+  assert.equal(state.calls.ports.length, 1);
+});
+
+test('Worker maintenance: storage failure fails closed and a later reconnect retries bootstrap', async () => {
+  let denied = true;
+  const state = world(true, { session: true, sessionGet: async () => { if (denied) throw new Error('storage denied'); return {}; } });
+  await turn(); await turn();
+  assert.equal(state.calls.ports.length, 0);
+  assert.equal((await statusOf(state.chrome)).code, 'STORAGE_UNAVAILABLE');
+  await state.chrome.alarms.onAlarm.emit({ name: 'raw-bridge-keepalive' });
+  assert.equal(state.calls.ports.length, 0);
+  denied = false; await messageOf(state.chrome, { type: 'raw-reconnect' }); await turn(); await turn();
+  assert.equal(state.calls.ports.length, 1);
+});
+
+test('Worker maintenance: bad identity and cancelled underlying browser mutations cannot receive an idle hold ACK', async () => {
+  const state = world(true, { session: true }); const port = await maintenanceReady(state);
+  for (const extra of [{ bridgeEpoch: 'wrong' }, { profileId: 'wrong' }, { holdMs: 10001 }]) {
+    await state.context.handleNativeMessage({ ...holdMessage(), ...extra }, port);
+    assert.equal(port.messages.at(-1).ok, false);
+  }
+  let finish; state.chrome.tabs.create = () => new Promise((resolve) => { finish = resolve; });
+  const action = state.context.handleNativeMessage({ kind: 'request', requestId: 'cancelled', op: 'createTab', payload: { url: 'about:blank' } }, port);
+  await turn(); await state.context.handleNativeMessage({ kind: 'cancel', requestId: 'cancelled' }, port); await action;
+  assert.equal(state.bridge.maintenanceIdle(), false);
+  await state.context.handleNativeMessage(holdMessage(), port);
+  assert.equal(port.messages.at(-1).code, 'INSTALL_BUSY');
+  finish({ id: 99, url: 'about:blank' }); await turn();
+  await state.context.handleNativeMessage(holdMessage(), port);
+  assert.equal(port.messages.at(-1).ok, true);
+  await state.context.handleNativeMessage({ ...holdMessage(), kind: 'maintenanceRelease' }, port);
+  assert.equal((await statusOf(state.chrome)).maintenance, false);
+});
+
+test('Worker maintenance: an expired slow hold cannot clear a newer acknowledged persisted hold', async () => {
+  let releaseFirst; const persisted = {}; const writes = [];
+  const state = world(true, { session: true, sessionSet: async (value) => {
+    writes.push(plain(value));
+    if (writes.length === 1) await new Promise((resolve) => { releaseFirst = resolve; });
+    Object.assign(persisted, plain(value));
+  } });
+  const port = await maintenanceReady(state);
+  const oldHold = state.context.handleNativeMessage(holdMessage(1), port);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const nextMessage = { ...holdMessage(10000), requestId: 'b'.repeat(32) };
+  const nextHold = state.context.handleNativeMessage(nextMessage, port); await turn();
+  releaseFirst(); await Promise.all([oldHold, nextHold]); await turn();
+  assert.equal(port.messages.find((message) => message.kind === 'maintenanceHoldAck' && message.requestId === nextMessage.requestId).ok, true);
+  assert.equal(persisted.rawMaintenanceHold.requestId, nextMessage.requestId, 'a late old catch must not enqueue a clear after the new hold');
+  const restarted = world(true, { session: true, sessionGet: async () => plain(persisted) });
+  await turn(); await turn();
+  await restarted.chrome.alarms.onAlarm.emit({ name: 'raw-bridge-keepalive' });
+  assert.equal(restarted.calls.ports.length, 0, 'worker restart still observes the newer acknowledged hold');
+  await state.context.handleNativeMessage({ ...nextMessage, kind: 'maintenanceRelease' }, port);
 });

@@ -86,7 +86,7 @@ test("Native host: per-socket identity, addressed events, disconnect cleanup and
     const legacyAck = nativeMessages.find((message) => message.kind === 'helloAck');
     assert.equal(legacyAck.ready, false);
     assert.equal(legacyAck.code, 'CAPABILITY_UNSUPPORTED');
-    assert.deepEqual(legacyAck.capabilities, []);
+    assert.deepEqual(legacyAck.capabilities, ['host-maintenance-retire-v1']);
     const legacy = await socket(port, token, '/devtools/browser/raw-chrome'); sockets.push(legacy.ws);
     legacy.ws.send(JSON.stringify({ id: 900, method: 'Target.setDiscoverTargets', params: { discover: true } }));
     const unsupported = await until(() => legacy.received.find((message) => message.id === 900));
@@ -97,7 +97,7 @@ test("Native host: per-socket identity, addressed events, disconnect cleanup and
     legacy.ws.close();
     child.stdin.write(frame({ kind: 'hello', profileId: 'test-profile', protocolVersion: '1', capabilities: ['client-lifecycle-v1'], version: 'test' }));
     const acknowledgement = await until(() => nativeMessages.find((message) => message.kind === 'helloAck' && message.ready));
-    assert.deepEqual(acknowledgement.capabilities, ['client-lifecycle-v1']);
+    assert.deepEqual(acknowledgement.capabilities, ['host-maintenance-retire-v1', 'client-lifecycle-v1']);
     assert.ok(acknowledgement.bridgeEpoch);
     const a = await socket(port, token, '/devtools/browser/raw-chrome'); sockets.push(a.ws);
     const b = await socket(port, token, '/devtools/browser/raw-chrome'); sockets.push(b.ws);

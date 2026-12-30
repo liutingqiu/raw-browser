@@ -98,6 +98,10 @@ if (!await WaitForPortAsync(port, TimeSpan.FromSeconds(10)))
 }
 
 var native = new NativeChannel(Console.OpenStandardInput(), Console.OpenStandardOutput(), browserKind, Log, bridgeEpoch);
+// Cache the running artifact before an installer can replace its pathname.
+// Release hosts are single-file executables; the installer compares this hash
+// with the staged executable, even when the package version has not changed.
+var hostArtifactSha256 = RunningArtifactSha256();
 var builder = WebApplication.CreateSlimBuilder(args);
 builder.Logging.ClearProviders();
 builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
@@ -114,7 +118,12 @@ app.Use(async (context, next) =>
         trace.WriteHeaders(context.Response.Headers);
         return Task.CompletedTask;
     });
-    await next();
+    try { await next(); }
+    catch (InvalidOperationException error) when (error.Message.StartsWith("HOST_MAINTENANCE:", StringComparison.Ordinal))
+    {
+        context.Response.StatusCode = 503;
+        await context.Response.WriteAsJsonAsync(new { code = "HOST_MAINTENANCE", message = error.Message });
+    }
 });
 
 // Only loopback names are accepted, which blocks DNS-rebinding style access.
@@ -160,6 +169,7 @@ app.MapGet("/json/version", (HttpContext context) =>
         ["Raw-Extension-Protocol"] = state.ExtensionProtocol ?? "",
         ["Raw-Bridge-Epoch"] = bridgeEpoch,
         ["Raw-Ready"] = state.Ready,
+        ["Raw-Maintenance"] = state.Maintenance,
         ["Raw-Capabilities"] = state.Capabilities,
         ["Raw-Profile-Id"] = state.ProfileId ?? "",
         ["Raw-Account"] = state.AccountEmail ?? "",
@@ -183,16 +193,53 @@ app.MapGet("/raw/health", (HttpContext context) =>
         ["profileResolved"] = !string.IsNullOrWhiteSpace(state.ProfileId),
         ["protocolCompatible"] = state.ProtocolCompatible,
         ["ready"] = state.Ready,
+        ["maintenance"] = state.Maintenance,
+        ["inflightOperations"] = state.InflightOperations,
         ["capabilities"] = state.Capabilities,
         ["debuggerReady"] = null, // Per-tab, and only known after an actual probe.
         ["bridgeEpoch"] = bridgeEpoch,
         ["profileId"] = state.ProfileId ?? "",
         ["hostVersion"] = Version,
+        ["hostArtifactSha256"] = hostArtifactSha256,
+        ["browser"] = browserKind,
+        ["processId"] = Environment.ProcessId,
         ["extensionVersion"] = state.ExtensionVersion ?? "",
-        ["code"] = state.Ready ? "READY" : !state.HelloReceived ? "EXTENSION_NOT_CONNECTED"
+        ["code"] = state.Maintenance ? "HOST_MAINTENANCE" : state.Ready ? "READY" : !state.HelloReceived ? "EXTENSION_NOT_CONNECTED"
             : !state.ProtocolCompatible ? "PROTOCOL_UNSUPPORTED" : !state.ClientLifecycleCompatible ? "CAPABILITY_UNSUPPORTED" : "PROFILE_UNRESOLVED",
     };
     return Results.Json(health, statusCode: state.Ready ? 200 : 503);
+});
+
+// Installation can retire exactly this authenticated native-port lifetime.
+// Browser processes, tabs and sibling profile hosts are never terminated.
+app.MapPost("/raw/maintenance/retire", async (HttpContext context) =>
+{
+    var suppliedToken = context.Request.Headers["X-Raw-Bridge-Token"].ToString();
+    if (suppliedToken.Length == 0 || !FixedEquals(suppliedToken, token!)) return Results.Unauthorized();
+    var suppliedEpoch = context.Request.Headers["X-Raw-Bridge-Epoch"].ToString();
+    if (suppliedEpoch.Length == 0) return Results.Json(new { code = "EXPECTED_EPOCH_REQUIRED" }, statusCode: 400);
+    if (suppliedEpoch != bridgeEpoch) return Results.Json(new { code = "BRIDGE_RESTARTED" }, statusCode: 409);
+    JsonObject? body;
+    try { body = await context.Request.ReadFromJsonAsync<JsonObject>(cancellationToken: context.RequestAborted); }
+    catch (Exception error) when (error is JsonException or BadHttpRequestException or NotSupportedException)
+    { return Results.Json(new { code = "INVALID_MAINTENANCE_REQUEST" }, statusCode: 400); }
+    if (body?["profileId"] is not JsonValue profile || !profile.TryGetValue<string>(out var expectedProfile) || string.IsNullOrWhiteSpace(expectedProfile))
+        return Results.Json(new { code = "PROFILE_REQUIRED" }, statusCode: 400);
+    var holdMs = 10_000;
+    if (body["holdMs"] is not null && (body["holdMs"] is not JsonValue value || !value.TryGetValue<int>(out holdMs) || holdMs is < 1 or > 10_000))
+        return Results.Json(new { code = "INVALID_HOLD_DURATION" }, statusCode: 400);
+    var decision = await native.PrepareMaintenanceAsync(expectedProfile, holdMs, context.RequestAborted);
+    if (!decision.Accepted) return Results.Json(new { code = decision.Code }, statusCode: decision.StatusCode);
+    // OnCompleted runs after the acknowledgement has been flushed. If its
+    // client goes away, still retire rather than leaving a fenced host alive.
+    var aborted = context.RequestAborted.Register(native.CompleteMaintenanceRetirement);
+    context.Response.OnCompleted(() =>
+    {
+        aborted.Dispose();
+        native.CompleteMaintenanceRetirement();
+        return Task.CompletedTask;
+    });
+    return Results.Json(new { code = "HOST_RETIRING", bridgeEpoch, profileId = expectedProfile, holdMs }, statusCode: 202);
 });
 
 app.MapGet("/json/protocol", (HttpContext context) =>
@@ -316,6 +363,18 @@ static bool FixedEquals(string left, string right)
     var a = Encoding.UTF8.GetBytes(left);
     var b = Encoding.UTF8.GetBytes(right);
     return a.Length == b.Length && CryptographicOperations.FixedTimeEquals(a, b);
+}
+
+static string RunningArtifactSha256()
+{
+    try
+    {
+        // Linux permits replacement of a running pathname; /proc/self/exe
+        // still names this process's original inode after such a replacement.
+        using var stream = File.OpenRead(OperatingSystem.IsLinux() ? "/proc/self/exe" : Environment.ProcessPath!);
+        return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+    }
+    catch { return ""; } // Missing evidence cannot satisfy installer activation.
 }
 
 static string ParseNewTabUrl(string? queryString)
@@ -791,8 +850,13 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
     readonly ConcurrentDictionary<Guid, SocketRegistration> browserSockets = new();
     readonly SemaphoreSlim outputLock = new(1, 1);
     readonly CancellationTokenSource nativeLifetime = new();
+    readonly object operationGate = new();
+    int activeOperations;
+    bool maintenance;
+    string? maintenanceRequestId;
+    TaskCompletionSource<JsonObject>? maintenanceAck;
     int nativeClosed;
-    sealed record ExtensionIdentity(string? Version, string? UserAgent, string? Protocol, string? ProfileId, string? Email, bool ClientLifecycle);
+    sealed record ExtensionIdentity(string? Version, string? UserAgent, string? Protocol, string? ProfileId, string? Email, bool ClientLifecycle, bool MaintenanceHold);
     ExtensionIdentity? extensionIdentity;
     ExtensionIdentity? Identity => Volatile.Read(ref extensionIdentity);
     public string? ExtensionVersion => Identity?.Version;
@@ -805,22 +869,115 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
     public bool NativeConnected => Volatile.Read(ref nativeClosed) == 0;
     public bool ProtocolCompatible => ExtensionProtocol == "1";
     public bool ClientLifecycleCompatible => Identity is { Protocol: "1", ClientLifecycle: true };
-    public JsonArray Capabilities => ClientLifecycleCompatible ? new JsonArray("client-lifecycle-v1") : new JsonArray();
-    public bool Ready => NativeConnected && ClientLifecycleCompatible && !string.IsNullOrWhiteSpace(ProfileId);
+    public bool MaintenanceHoldCompatible => Identity is { Protocol: "1", MaintenanceHold: true };
+    public bool Maintenance { get { lock (operationGate) return maintenance; } }
+    static JsonArray DescribeCapabilities(bool lifecycle, bool hold)
+    {
+        var result = new JsonArray("host-maintenance-retire-v1");
+        if (lifecycle) result.Add("client-lifecycle-v1");
+        if (hold) result.Add("maintenance-reconnect-hold-v1");
+        return result;
+    }
+    public JsonArray Capabilities => DescribeCapabilities(ClientLifecycleCompatible, MaintenanceHoldCompatible);
+    public bool Ready => !Maintenance && NativeConnected && ClientLifecycleCompatible && !string.IsNullOrWhiteSpace(ProfileId);
 
     public sealed record StatusSnapshot(string? ExtensionVersion, string? ExtensionUserAgent, string? ExtensionProtocol,
         string? ProfileId, string? AccountEmail, bool HelloReceived, bool NativeConnected, bool ProtocolCompatible,
-        bool ClientLifecycleCompatible, bool Ready, JsonArray Capabilities);
+        bool ClientLifecycleCompatible, bool Ready, bool Maintenance, int InflightOperations, JsonArray Capabilities);
     public StatusSnapshot Describe()
     {
         var identity = Identity;
         var connected = NativeConnected;
         var protocol = identity?.Protocol == "1";
         var lifecycle = protocol && identity?.ClientLifecycle == true;
+        bool retiring; int active;
+        lock (operationGate) { retiring = maintenance; active = activeOperations; }
         return new StatusSnapshot(identity?.Version, identity?.UserAgent, identity?.Protocol, identity?.ProfileId,
             identity?.Email, identity is not null, connected, protocol, lifecycle,
-            connected && lifecycle && !string.IsNullOrWhiteSpace(identity?.ProfileId),
-            lifecycle ? new JsonArray("client-lifecycle-v1") : new JsonArray());
+            !retiring && connected && lifecycle && !string.IsNullOrWhiteSpace(identity?.ProfileId), retiring, active,
+            DescribeCapabilities(lifecycle, protocol && identity?.MaintenanceHold == true));
+    }
+
+    sealed class OperationLease(NativeChannel owner) : IDisposable
+    {
+        public void Dispose() { lock (owner.operationGate) owner.activeOperations--; }
+    }
+
+    IDisposable AdmitOperation()
+    {
+        lock (operationGate)
+        {
+            if (maintenance) throw new InvalidOperationException("HOST_MAINTENANCE: this host is retiring; reconnect after installation completes");
+            if (!NativeConnected) throw new IOException("extension native channel closed");
+            activeOperations++;
+            return new OperationLease(this);
+        }
+    }
+
+    public sealed record MaintenanceDecision(bool Accepted, int StatusCode, string Code);
+    public async Task<MaintenanceDecision> PrepareMaintenanceAsync(string expectedProfileId, int holdMs, CancellationToken cancellationToken = default)
+    {
+        TaskCompletionSource<JsonObject> ack;
+        string requestId;
+        lock (operationGate)
+        {
+            if (string.IsNullOrWhiteSpace(ProfileId)) return new(false, 503, "PROFILE_UNRESOLVED");
+            if (ProfileId != expectedProfileId) return new(false, 409, "PROFILE_MISMATCH");
+            if (!MaintenanceHoldCompatible) return new(false, 409, "MAINTENANCE_UNSUPPORTED");
+            if (maintenance) return new(false, 409, "INSTALL_BUSY");
+            if (!NativeConnected) return new(false, 503, "NATIVE_CHANNEL_CLOSED");
+            if (activeOperations != 0) return new(false, 409, "INSTALL_BUSY");
+            // Admission and the empty check share this lock. No browser action
+            // can slip into the gap while the extension installs its hold.
+            maintenance = true;
+            maintenanceRequestId = requestId = Guid.NewGuid().ToString("N");
+            maintenanceAck = ack = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+        var accepted = false;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(Math.Min(1500, holdMs));
+        try
+        {
+            await SendNativeAsync(new JsonObject {
+                ["kind"] = "maintenanceHold", ["requestId"] = requestId, ["bridgeEpoch"] = bridgeEpoch,
+                ["profileId"] = expectedProfileId, ["holdMs"] = holdMs,
+            }, deadline.Token);
+            var receipt = await ack.Task.WaitAsync(deadline.Token);
+            if (receipt["ok"]?.GetValue<bool>() != true)
+                return new(false, receipt["code"]?.GetValue<string>() == "INSTALL_BUSY" ? 409 : 503,
+                    receipt["code"]?.GetValue<string>() == "INSTALL_BUSY" ? "INSTALL_BUSY" : "MAINTENANCE_HOLD_FAILED");
+            deadline.Token.ThrowIfCancellationRequested();
+            // Keep the gate closed until the HTTP acknowledgement has left.
+            accepted = true;
+            return new(true, 202, "HOST_RETIRING");
+        }
+        catch (Exception error) when (error is OperationCanceledException or IOException or InvalidOperationException)
+        { return new(false, 503, "MAINTENANCE_HOLD_FAILED"); }
+        finally
+        {
+            if (ack.Task.IsFaulted) _ = ack.Task.Exception;
+            if (!accepted)
+            {
+                using var grace = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+                try { await SendNativeAsync(new JsonObject {
+                    ["kind"] = "maintenanceRelease", ["requestId"] = requestId,
+                    ["bridgeEpoch"] = bridgeEpoch, ["profileId"] = expectedProfileId,
+                }, grace.Token); } catch { }
+                lock (operationGate)
+                {
+                    if (maintenanceRequestId == requestId) { maintenance = false; maintenanceRequestId = null; maintenanceAck = null; }
+                }
+            }
+        }
+    }
+
+    public void CompleteMaintenanceRetirement()
+    {
+        lock (operationGate)
+        {
+            if (!maintenance || maintenanceAck?.Task.IsCompletedSuccessfully != true || maintenanceAck.Task.Result["ok"]?.GetValue<bool>() != true) return;
+        }
+        RetireTransport("HOST_MAINTENANCE: authenticated installer retired this native host");
     }
 
     public Guid AddPageSocket(string tabId, WebSocket socket) => Add(pageSockets, new SocketRegistration(tabId, socket));
@@ -924,9 +1081,16 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
             }
         }
         pendingTraces.Clear();
+        lock (operationGate) maintenanceAck?.TrySetException(error);
     }
 
     public async Task<JsonNode?> RequestAsync(string op, JsonObject payload, int timeoutMs = 30_000, CancellationToken cancellationToken = default)
+    {
+        using var operation = AdmitOperation();
+        return await RequestCoreAsync(op, payload, timeoutMs, cancellationToken);
+    }
+
+    async Task<JsonNode?> RequestCoreAsync(string op, JsonObject payload, int timeoutMs = 30_000, CancellationToken cancellationToken = default)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(Math.Max(1, timeoutMs));
@@ -985,6 +1149,7 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
 
     public async Task<JsonNode?> BrowserRequestAsync(string method, JsonNode parameters, string? tabId = null, int timeoutMs = 60_000, CancellationToken cancellationToken = default, string? clientId = null)
     {
+        using var operation = AdmitOperation();
         if (!string.IsNullOrEmpty(clientId) && !ClientLifecycleCompatible &&
             method is "Target.setDiscoverTargets" or "Target.setAutoAttach" or "Target.attachToTarget" or "Target.detachFromTarget")
             throw new InvalidOperationException("CAPABILITY_UNSUPPORTED: update the extension and native host together for isolated client sessions");
@@ -997,7 +1162,7 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
         if (!string.IsNullOrEmpty(clientId)) payload["clientId"] = clientId;
         try
         {
-            return await RequestAsync("browserCdp", payload, timeoutMs, cancellationToken);
+            return await RequestCoreAsync("browserCdp", payload, timeoutMs, cancellationToken);
         }
         catch (InvalidOperationException error) when (error.Message.Contains("unsupported bridge operation: browserCdp", StringComparison.Ordinal)) {
             return await LegacyBrowserRequestAsync(method, parameters, tabId, cancellationToken);
@@ -1010,17 +1175,17 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
         switch (method)
         {
             case "Target.createTarget": {
-                var tab = await RequestAsync("createTab", new JsonObject {
+                var tab = await RequestCoreAsync("createTab", new JsonObject {
                     ["url"] = args["url"]?.GetValue<string>() ?? "about:blank",
                     ["active"] = args["background"]?.GetValue<bool>() != true,
                 }, cancellationToken: cancellationToken);
                 return new JsonObject { ["targetId"] = tab?["id"]?.DeepClone() };
             }
             case "Target.closeTarget":
-                await RequestAsync("closeTab", new JsonObject { ["tabId"] = args["targetId"]?.DeepClone() ?? tabId }, cancellationToken: cancellationToken);
+                await RequestCoreAsync("closeTab", new JsonObject { ["tabId"] = args["targetId"]?.DeepClone() ?? tabId }, cancellationToken: cancellationToken);
                 return new JsonObject { ["success"] = true };
             case "Target.activateTarget":
-                await RequestAsync("activateTab", new JsonObject { ["tabId"] = args["targetId"]?.DeepClone() ?? tabId }, cancellationToken: cancellationToken);
+                await RequestCoreAsync("activateTab", new JsonObject { ["tabId"] = args["targetId"]?.DeepClone() ?? tabId }, cancellationToken: cancellationToken);
                 return new JsonObject();
             case "Target.attachToTarget": {
                 var targetId = args["targetId"]?.GetValue<string>() ?? tabId ?? throw new InvalidOperationException("Target.attachToTarget requires targetId");
@@ -1040,7 +1205,7 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
             case "Browser.getVersion":
                 return new JsonObject { ["product"] = "RawBridge/legacy-extension", ["protocolVersion"] = "1.3" };
             case "Target.getTargets": {
-                var tabs = await RequestAsync("listTabs", new JsonObject(), cancellationToken: cancellationToken);
+                var tabs = await RequestCoreAsync("listTabs", new JsonObject(), cancellationToken: cancellationToken);
                 var infos = new JsonArray();
                 foreach (var tab in tabs?.AsArray() ?? [])
                 {
@@ -1057,7 +1222,7 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
             }
             case "Target.getTargetInfo": {
                 var wanted = args["targetId"]?.GetValue<string>() ?? tabId;
-                var tabs = await RequestAsync("listTabs", new JsonObject(), cancellationToken: cancellationToken);
+                var tabs = await RequestCoreAsync("listTabs", new JsonObject(), cancellationToken: cancellationToken);
                 var tab = tabs?.AsArray().FirstOrDefault(item => item?["id"]?.GetValue<string>() == wanted)
                     ?? throw new InvalidOperationException($"No tab with id: {wanted}");
                 return new JsonObject { ["targetInfo"] = new JsonObject {
@@ -1071,12 +1236,12 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
             default: {
                 var selected = tabId;
                 if (string.IsNullOrEmpty(selected)) {
-                    var tabs = await RequestAsync("listTabs", new JsonObject(), cancellationToken: cancellationToken);
+                    var tabs = await RequestCoreAsync("listTabs", new JsonObject(), cancellationToken: cancellationToken);
                     selected = tabs?.AsArray().FirstOrDefault(tab => tab?["active"]?.GetValue<bool>() == true)?["id"]?.GetValue<string>()
                         ?? tabs?.AsArray().FirstOrDefault()?["id"]?.GetValue<string>();
                 }
                 if (string.IsNullOrEmpty(selected)) throw new InvalidOperationException("browser has no tab target available for this CDP command");
-                return await RequestAsync("cdp", new JsonObject {
+                return await RequestCoreAsync("cdp", new JsonObject {
                     ["tabId"] = selected,
                     ["method"] = method,
                     ["params"] = parameters.DeepClone(),
@@ -1120,6 +1285,8 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
                         var extensionProtocol = message["protocolVersion"]?.GetValue<string>();
                         var clientLifecycle = message["capabilities"] is JsonArray capabilities &&
                             capabilities.Any(capability => capability is JsonValue value && value.TryGetValue<string>(out var name) && name == "client-lifecycle-v1");
+                        var maintenanceHold = message["capabilities"] is JsonArray holdCapabilities &&
+                            holdCapabilities.Any(capability => capability is JsonValue value && value.TryGetValue<string>(out var name) && name == "maintenance-reconnect-hold-v1");
                         var profileId = message["profileId"]?.GetValue<string>();
                         var accountEmail = message["email"]?.GetValue<string>();
                         if (string.IsNullOrEmpty(accountEmail) &&
@@ -1129,7 +1296,7 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
                             if (!string.IsNullOrEmpty(accountEmail)) message["email"] = accountEmail;
                         }
                         Volatile.Write(ref extensionIdentity, new ExtensionIdentity(extensionVersion, extensionUserAgent,
-                            extensionProtocol, profileId, accountEmail, clientLifecycle));
+                            extensionProtocol, profileId, accountEmail, clientLifecycle, maintenanceHold));
                         message["bridgeEpoch"] = bridgeEpoch;
                         log($"extension hello version={ExtensionVersion} protocol={ExtensionProtocol} profileResolved={!string.IsNullOrEmpty(ProfileId)}");
                         if (!string.IsNullOrEmpty(ExtensionProtocol) && ExtensionProtocol != "1")
@@ -1145,6 +1312,17 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
                             ["code"] = Ready ? "READY" : !ProtocolCompatible ? "PROTOCOL_UNSUPPORTED"
                                 : !ClientLifecycleCompatible ? "CAPABILITY_UNSUPPORTED" : "PROFILE_UNRESOLVED",
                         });
+                    }
+                    else if (kind == "maintenanceHoldAck")
+                    {
+                        lock (operationGate)
+                        {
+                            if (message["requestId"]?.GetValue<string>() == maintenanceRequestId &&
+                                message["bridgeEpoch"]?.GetValue<string>() == bridgeEpoch &&
+                                message["profileId"]?.GetValue<string>() == ProfileId &&
+                                message["ok"] is JsonValue ok && ok.TryGetValue<bool>(out _))
+                                maintenanceAck?.TrySetResult(message);
+                        }
                     }
                     else if (kind == "response")
                     {
@@ -1211,10 +1389,10 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
         }
     }
 
-    void RetireTransport()
+    void RetireTransport(string reason = "NATIVE_TRANSPORT_RETIRED: native write was interrupted; reconnect before sending another command")
     {
         if (Interlocked.Exchange(ref transportRetired, 1) != 0) return;
-        FailAllPending(new IOException("NATIVE_TRANSPORT_RETIRED: native write was interrupted; reconnect before sending another command"));
+        FailAllPending(new IOException(reason));
         foreach (var registration in pageSockets.Values.Concat(browserSockets.Values))
         {
             registration.Outbox.Writer.TryComplete();
