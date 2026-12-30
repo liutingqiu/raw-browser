@@ -225,6 +225,16 @@ function startMockBridge(token) {
       const reply = (result) => {
         if (!socket.destroyed) socket.write(wsFrame(JSON.stringify({ id, result })));
       };
+      if (method === "Raw.click") {
+        const tab = tabs.get(pageTabId) ?? [...tabs.values()][0];
+        if (!tab._vm.ctx.__mai || tab._vm.ctx.__rawHelpersVer !== params.helpersVersion) {
+          if (!params.helpersSource) return reply({ helpersRequired: true });
+          stats.helpersInjections++;
+          tab._vm.installHelpers(params.helpersVersion);
+        }
+        stats.evalCalls++;
+        return reply({ clicked: params.selector, at: { x: 42, y: 24 } });
+      }
       if (method === "Runtime.evaluate") {
         stats.evalCalls++;
         if (stats.evalErrors.length) {
@@ -1263,18 +1273,14 @@ test("Review/P1-3: visit closes temp tab even when aborted, goto cancels waitFor
         socket.write(wsFrame(JSON.stringify({ id, result: { result: { value: "ok" } } })));
         return;
       }
-      if (method === "Input.dispatchMouseEvent") {
-        if (params.type === "mousePressed") {
-          clickDownCount++;
-          socket.write(wsFrame(JSON.stringify({ id, result: {} })));
-          return;
-        }
-        if (params.type === "mouseReleased" && dropNextClickRelease) {
+      if (method === "Raw.click") {
+        clickDownCount++;
+        if (dropNextClickRelease) {
           dropNextClickRelease = false;
           socket.destroy();
           return;
         }
-        socket.write(wsFrame(JSON.stringify({ id, result: {} })));
+        socket.write(wsFrame(JSON.stringify({ id, result: { clicked: params.selector, at: { x: 10, y: 20 } } })));
       }
     });
   });

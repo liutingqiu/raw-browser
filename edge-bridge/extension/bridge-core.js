@@ -507,6 +507,7 @@
     const tabQueues = new Map();
     const clients = new Map();
     const tabLeases = new Map(); // tabId -> Map(clientId, lease token)
+    const focusEmulation = new Map(); // latest successful explicit state on our debugger attachment
     const LEGACY_CLIENT = "legacy";
 
     function clientKey(value) {
@@ -725,6 +726,7 @@
       clearTabOverlayState(tabId);
       await hideGlow(tabId);
       await chromeApi.debugger.detach({ tabId });
+      focusEmulation.delete(tabId);
     }
 
     async function releaseLease(lease) {
@@ -889,21 +891,35 @@
         // Subsequent commands: non-blocking coalesced refresh off the critical path.
         scheduleOverlayRefresh(tabId);
       }
-      void paintAgentPointer(tabId, payload);
       if (!clientIsActive(client)) throw new Error("client was released before command dispatch");
       assertClientSession(tabId, client.id);
-
       const timeoutMs = typeof payload.timeoutMs === "number" ? payload.timeoutMs : 30_000;
+      if (method === "Raw.click" || method === "Emulation.setFocusEmulationEnabled" || method.startsWith("Input.")) {
+        return await withTabQueue(tabId, async () => {
+          if (!clientIsActive(client)) throw new Error("client was released before input dispatch");
+          assertClientSession(tabId, client.id);
+          if (method === "Raw.click") return await clickInBackground(tabId, client, payload.params ?? {}, timeoutMs);
+          void paintAgentPointer(tabId, payload);
+          const result = await sendDebuggerCommand(tabId, method, payload.params ?? {}, timeoutMs);
+          if (method === "Emulation.setFocusEmulationEnabled") focusEmulation.set(tabId, payload.params?.enabled === true);
+          return result;
+        });
+      }
+      void paintAgentPointer(tabId, payload);
+      return await sendDebuggerCommand(tabId, method, payload.params ?? {}, timeoutMs);
+    }
+
+    async function sendDebuggerCommand(tabId, method, params, timeoutMs) {
       return await new Promise((resolve, reject) => {
         let settled = false;
         const timer = setTimeout(() => {
           if (!settled) {
             settled = true;
-            reject(new Error(`CDP ${payload.method} timed out on tab ${tabId} after ${timeoutMs}ms (tab may be sleeping or unresponsive)`));
+            reject(new Error(`CDP ${method} timed out on tab ${tabId} after ${timeoutMs}ms (tab may be sleeping or unresponsive)`));
           }
         }, timeoutMs);
 
-        chromeApi.debugger.sendCommand({ tabId }, payload.method, payload.params ?? {})
+        chromeApi.debugger.sendCommand({ tabId }, method, params)
           .then((res) => {
             if (!settled) {
               settled = true;
@@ -919,6 +935,61 @@
             }
           });
       });
+    }
+
+    async function clickInBackground(tabId, client, params, timeoutMs) {
+      if (typeof params.selector !== "string" || typeof params.helpersVersion !== "string"
+        || (params.helpersSource !== undefined && typeof params.helpersSource !== "string")) {
+        throw new Error("Raw.click requires selector, helpersVersion and optional helpersSource strings");
+      }
+      const previous = focusEmulation.get(tabId) === true;
+      let result;
+      let failure;
+      let inputAttempted = false;
+      try {
+        await sendDebuggerCommand(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true }, timeoutMs);
+        // Input acknowledgements alone do not mean the renderer has applied
+        // focus emulation. Resolve coordinates in that renderer before down.
+        const expression = `(() => {
+          const ready = () => typeof window.__mai !== 'undefined' && globalThis.__rawHelpersVer === ${JSON.stringify(params.helpersVersion)};
+          if (!ready()) { ${params.helpersSource ?? ""}; }
+          if (!ready()) return { helpersRequired: true };
+          const el = window.__mai.find(${JSON.stringify(params.selector)});
+          if (!el) throw new Error('element not found: ' + ${JSON.stringify(params.selector)});
+          const r = window.__mai.rect(el);
+          return { x: Math.round(r.x), y: Math.round(r.y) };
+        })()`;
+        const evaluated = await sendDebuggerCommand(tabId, "Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true, userGesture: true }, timeoutMs);
+        if (evaluated?.exceptionDetails) throw new Error(evaluated.exceptionDetails.exception?.description ?? evaluated.exceptionDetails.text ?? "click coordinates could not be resolved");
+        const point = evaluated?.result?.value;
+        if (point?.helpersRequired === true) result = { helpersRequired: true };
+        else {
+          if (!Number.isFinite(point?.x) || !Number.isFinite(point?.y)) throw new Error("click coordinates could not be resolved");
+          if (!clientIsActive(client)) throw new Error("client was released before click input");
+          assertClientSession(tabId, client.id);
+          // Once down is accepted, finish its matching up even if the client
+          // disconnects. Leaving a held button behind would affect later input.
+          for (const type of ["mousePressed", "mouseReleased"]) {
+            const event = { type, x: point.x, y: point.y, button: "left", buttons: type === "mousePressed" ? 1 : 0, clickCount: 1 };
+            void paintAgentPointer(tabId, { method: "Input.dispatchMouseEvent", params: event });
+            inputAttempted = true;
+            await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", event, timeoutMs);
+          }
+          result = { clicked: params.selector, at: point };
+        }
+      } catch (error) { failure = error; }
+      try {
+        await sendDebuggerCommand(tabId, "Emulation.setFocusEmulationEnabled", { enabled: previous }, timeoutMs);
+      } catch (error) {
+        throw new Error(`${failure ? String(failure.message ?? failure) + '; ' : ''}FOCUS_RESTORE_FAILED: ${String(error.message ?? error)}; SIDE_EFFECT_UNKNOWN: inspect the page before retrying`);
+      }
+      if (failure) {
+        if (inputAttempted && !String(failure.message ?? failure).includes("SIDE_EFFECT_UNKNOWN")) {
+          throw new Error(`${String(failure.message ?? failure)}; SIDE_EFFECT_UNKNOWN: inspect the page before retrying`);
+        }
+        throw failure;
+      }
+      return result;
     }
 
     async function activate(value) {
@@ -1300,10 +1371,25 @@
     function noteDetached(value) {
         const tabId = tabIdFrom(value);
         attachedTabs.delete(tabId);
+        focusEmulation.delete(tabId);
         tabLeases.delete(tabId);
         for (const client of clients.values()) client.leases.delete(tabId);
         clearTabOverlayState(tabId);
         void hideGlow(tabId);
+    }
+
+    function controlSnapshot() {
+      const controlling = new Map();
+      let tabCount = 0;
+      for (const tabId of tabLeases.keys()) {
+        const ids = attachedClientIds(tabId);
+        if (ids.length) tabCount++;
+        for (const id of ids) {
+          if (!controlling.has(id)) controlling.set(id, []);
+          controlling.get(id).push(tabId);
+        }
+      }
+      return { clientCount: controlling.size, tabCount, clients: [...controlling].map(([id, tabIds]) => ({ id, tabIds })) };
     }
 
     return {
@@ -1312,6 +1398,7 @@
       releaseClient,
       releaseAllClients,
       attachedClientIds,
+      controlSnapshot,
       discoverClientIds: () => subscriptionClientIds("discover"),
       autoAttachClientIds: () => subscriptionClientIds("autoAttach"),
       downloadClientIds: () => subscriptionClientIds("downloads"),

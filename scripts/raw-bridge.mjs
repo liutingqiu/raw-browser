@@ -1136,30 +1136,20 @@ export function createBridgeClient({
     async click(ctx, tabId, selector) {
       const id = await resolveTab(tabId, ctx);
       return await withPage(id, async (channel) => {
-        const point = await evalWithHelpers(
-          channel,
-          `(() => { const el = window.__mai.find(${JSON.stringify(selector)}); if (!el) return null;
-            const r = window.__mai.rect(el);
-            return { x: Math.round(r.x), y: Math.round(r.y) }; })()`,
-          ctx,
-        );
-        if (!point) throw new Error(`element not found: ${selector}`);
-        for (const type of ["mousePressed", "mouseReleased"]) {
-          await channel.send(
-            "Input.dispatchMouseEvent",
-            {
-              type,
-              x: point.x,
-              y: point.y,
-              button: "left",
-              buttons: type === "mousePressed" ? 1 : 0,
-              clickCount: 1,
-            },
-            ctx.timeoutMs,
-            ctx.signal,
-          );
+        const click = () => channel.send("Raw.click", {
+          selector, helpersVersion: PAGE_HELPERS_VERSION,
+          ...(channel.helpersInstalled ? {} : { helpersSource: getHelpersSource() }),
+        }, ctx.timeoutMs, ctx.signal);
+        let result = await click();
+        // The extension returns this sentinel before any input dispatch when
+        // navigation dropped the locator engine; only that case is replayable.
+        if (result?.helpersRequired === true) { channel.helpersInstalled = false; result = await click(); }
+        if (result?.helpersRequired === true) throw new Error("page helpers could not be installed for click");
+        if (result?.clicked !== selector || !Number.isFinite(result?.at?.x) || !Number.isFinite(result?.at?.y)) {
+          throw new Error("Raw.click returned an invalid result; update the Raw host and extension together");
         }
-        return { clicked: selector, at: point };
+        channel.helpersInstalled = true;
+        return result;
       }, ctx);
     },
 
