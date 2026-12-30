@@ -547,6 +547,23 @@
       });
     }
 
+    async function browserRead(signal, action) {
+      throwIfCancelled(signal);
+      const result = await waitWithSignal(Promise.resolve(action()), signal);
+      throwIfCancelled(signal);
+      return result;
+    }
+
+    async function browserWrite(signal, effects, action) {
+      // The check and API dispatch share one turn. Once dispatched, cancellation
+      // can stop follow-up work but cannot undo the browser's pending mutation.
+      throwIfCancelled(signal);
+      effects.dispatched = true;
+      const result = await waitWithSignal(Promise.resolve(action()), signal);
+      throwIfCancelled(signal);
+      return result;
+    }
+
     function withTabQueue(tabId, action, signal) {
       const previous = tabQueues.get(tabId) ?? Promise.resolve();
       let started = false;
@@ -893,11 +910,11 @@
       return (await chromeApi.tabs.query({})).map(serializableTab);
     }
 
-    async function tabFor(params = {}, required = true) {
+    async function tabFor(params = {}, required = true, signal) {
       const raw = params.tabId ?? params.targetId ?? params.sessionId;
-      if (raw !== undefined && raw !== null && raw !== "") return await chromeApi.tabs.get(tabIdFrom(raw));
-      const [active] = await chromeApi.tabs.query({ active: true, lastFocusedWindow: true });
-      const fallback = active ?? (await chromeApi.tabs.query({}))[0];
+      if (raw !== undefined && raw !== null && raw !== "") return await browserRead(signal, () => chromeApi.tabs.get(tabIdFrom(raw)));
+      const [active] = await browserRead(signal, () => chromeApi.tabs.query({ active: true, lastFocusedWindow: true }));
+      const fallback = active ?? (await browserRead(signal, () => chromeApi.tabs.query({})))[0];
       if (!fallback && required) throw new Error("Edge has no tab target available for this CDP command");
       return fallback;
     }
@@ -1112,10 +1129,10 @@
       return result;
     }
 
-    async function activate(value) {
-      const tab = await chromeApi.tabs.get(tabIdFrom(value));
-      await chromeApi.tabs.update(tab.id, { active: true });
-      await chromeApi.windows.update(tab.windowId, { focused: true });
+    async function activate(value, signal, effects) {
+      const tab = await browserRead(signal, () => chromeApi.tabs.get(tabIdFrom(value)));
+      await browserWrite(signal, effects, () => chromeApi.tabs.update(tab.id, { active: true }));
+      await browserWrite(signal, effects, () => chromeApi.windows.update(tab.windowId, { focused: true }));
     }
 
     /** cookies carry a lot of noise; keep the fields a caller can act on */
@@ -1135,7 +1152,7 @@
       };
     }
 
-    async function browserCommand(payload, signal) {
+    async function browserCommand(payload, signal, effects) {
       throwIfCancelled(signal);
       const client = clientFor(payload.clientId);
       if (payload.sessionId) assertClientSession(payload.sessionId, client.id);
@@ -1143,18 +1160,18 @@
       const params = payload.params ?? {};
       switch (method) {
         case "Target.getTargets": {
-          const tabs = await chromeApi.tabs.query({});
+          const tabs = await browserRead(signal, () => chromeApi.tabs.query({}));
           return { targetInfos: tabs.map((tab) => ({ ...targetInfo(tab), attached: attachedClientIds(tab.id).includes(client.id) })) };
         }
         case "Target.getTargetInfo": {
-          const tab = await tabFor(params);
+          const tab = await tabFor(params, true, signal);
           return { targetInfo: { ...targetInfo(tab), attached: attachedClientIds(tab.id).includes(client.id) } };
         }
         case "Target.createTarget": {
           if (params.browserContextId) {
             throw new Error("isolated browser contexts are unavailable in extension mode");
           }
-          const tab = await chromeApi.tabs.create({ url: params.url || "about:blank", active: params.background !== true });
+          const tab = await browserWrite(signal, effects, () => chromeApi.tabs.create({ url: params.url || "about:blank", active: params.background !== true }));
           return { targetId: String(tab.id) };
         }
         case "Target.closeTarget": {
@@ -1162,25 +1179,26 @@
           if (explicit === undefined || explicit === null || explicit === "") {
             throw new Error("Target.closeTarget requires targetId");
           }
-          const tab = await chromeApi.tabs.get(tabIdFrom(explicit));
-          await chromeApi.tabs.remove(tab.id);
+          const tab = await browserRead(signal, () => chromeApi.tabs.get(tabIdFrom(explicit)));
+          await browserWrite(signal, effects, () => chromeApi.tabs.remove(tab.id));
           noteDetached(tab.id);
           return { success: true };
         }
         case "Target.activateTarget": {
-          const tab = await tabFor(params);
-          await activate(tab.id);
+          const tab = await tabFor(params, true, signal);
+          await activate(tab.id, signal, effects);
           return {};
         }
         case "Target.attachToTarget": {
-          const tab = await tabFor(params);
+          const tab = await tabFor(params, true, signal);
           if (!clientIsActive(client)) throw new Error("client was released");
           await ensureAttached(tab.id, client.id, "explicit", signal);
           return { sessionId: sessionIdFor(tab.id) };
         }
         case "Target.detachFromTarget": {
-          const tab = await tabFor(params);
+          const tab = await tabFor(params, true, signal);
           assertClientSession(tab.id, client.id);
+          throwIfCancelled(signal);
           await detach(tab.id, client.id);
           return {};
         }
@@ -1218,23 +1236,23 @@
           };
         }
         case "Browser.getWindowForTarget": {
-          const tab = await tabFor(params);
-          const win = await chromeApi.windows.get(tab.windowId);
+          const tab = await tabFor(params, true, signal);
+          const win = await browserRead(signal, () => chromeApi.windows.get(tab.windowId));
           return { windowId: win.id, bounds: windowBounds(win) };
         }
         case "Browser.getWindowBounds": {
-          const win = await chromeApi.windows.get(Number(params.windowId));
+          const win = await browserRead(signal, () => chromeApi.windows.get(Number(params.windowId)));
           return { bounds: windowBounds(win) };
         }
         case "Browser.setWindowBounds": {
           const bounds = params.bounds ?? {};
-          await chromeApi.windows.update(Number(params.windowId), {
+          await browserWrite(signal, effects, () => chromeApi.windows.update(Number(params.windowId), {
             left: bounds.left,
             top: bounds.top,
             width: bounds.width,
             height: bounds.height,
             state: bounds.windowState,
-          });
+          }));
           return {};
         }
         case "Browser.setDownloadBehavior":
@@ -1244,10 +1262,10 @@
           client.downloads = params.eventsEnabled === true;
           return { supported: false };
         case "Browser.cancelDownload":
-          await chromeApi.downloads.cancel(Number(params.guid));
+          await browserWrite(signal, effects, () => chromeApi.downloads.cancel(Number(params.guid)));
           return {};
         case "Raw.restoreClosedTab": {
-          const restored = await chromeApi.sessions.restore(params.sessionId);
+          const restored = await browserWrite(signal, effects, () => chromeApi.sessions.restore(params.sessionId));
           if (restored?.tab) return { tab: serializableTab(restored.tab) };
           if (restored?.window) {
             return {
@@ -1268,7 +1286,7 @@
          * reasonix-browser-bridge (MIT) so a single bridge covers both.
          * ---------------------------------------------------------------- */
         case "Raw.proxyGet": {
-          const settings = await chromeApi.proxy.settings.get(params.incognito === true ? { incognito: true } : {});
+          const settings = await browserRead(signal, () => chromeApi.proxy.settings.get(params.incognito === true ? { incognito: true } : {}));
           return { value: settings.value, levelOfControl: settings.levelOfControl };
         }
         case "Raw.proxySet": {
@@ -1278,13 +1296,13 @@
               "Raw.proxySet needs a proxy value object, e.g. { mode: 'direct' } or { mode: 'fixed_servers', rules: { singleProxy: { host, port } } }",
             );
           }
-          await chromeApi.proxy.settings.set({ value, scope: params.scope ?? "regular" });
-          const applied = await chromeApi.proxy.settings.get({});
+          await browserWrite(signal, effects, () => chromeApi.proxy.settings.set({ value, scope: params.scope ?? "regular" }));
+          const applied = await browserRead(signal, () => chromeApi.proxy.settings.get({}));
           return { ok: true, value: applied.value };
         }
         case "Raw.proxyClear": {
-          await chromeApi.proxy.settings.clear({ scope: params.scope ?? "regular" });
-          const applied = await chromeApi.proxy.settings.get({});
+          await browserWrite(signal, effects, () => chromeApi.proxy.settings.clear({ scope: params.scope ?? "regular" }));
+          const applied = await browserRead(signal, () => chromeApi.proxy.settings.get({}));
           return { ok: true, value: applied.value };
         }
         case "Raw.notify": {
@@ -1292,18 +1310,18 @@
           // icon the manifest actually declares instead of a fixed path
           const declared = chromeApi.runtime.getManifest().icons ?? {};
           const icon = declared["128"] ?? declared["48"] ?? declared["32"] ?? declared["16"] ?? "icons/icon128.png";
-          const id = await chromeApi.notifications.create({
+          const id = await browserWrite(signal, effects, () => chromeApi.notifications.create({
             type: "basic",
             iconUrl: chromeApi.runtime.getURL(icon),
             title: String(params.title ?? "raw"),
             message: String(params.message ?? ""),
             silent: params.silent === true,
-          });
+          }));
           return { id };
         }
         case "Raw.historySearch": {
           const query = Object.assign({ text: "", maxResults: 100 }, params.query ?? {});
-          const items = await chromeApi.history.search(query);
+          const items = await browserRead(signal, () => chromeApi.history.search(query));
           return items.map((item) => ({
             url: item.url,
             title: item.title,
@@ -1312,9 +1330,9 @@
           }));
         }
         case "Raw.bookmarksList":
-          return await chromeApi.bookmarks.getTree();
+          return await browserRead(signal, () => chromeApi.bookmarks.getTree());
         case "Raw.managementList": {
-          const items = await chromeApi.management.getAll();
+          const items = await browserRead(signal, () => chromeApi.management.getAll());
           return items.map((item) => ({
             id: item.id,
             name: item.name,
@@ -1332,28 +1350,28 @@
             throw new Error("Raw.clearBrowsingData requires at least one explicit dataTypes flag; it clears nothing by default");
           }
           const options = params.options ?? {};
-          await chromeApi.browsingData.remove(options, requested);
+          await browserWrite(signal, effects, () => chromeApi.browsingData.remove(options, requested));
           return { ok: true, cleared, options };
         }
         case "Raw.cookiesAll":
-          return (await chromeApi.cookies.getAll(params.details ?? {})).map(cookieView);
+          return (await browserRead(signal, () => chromeApi.cookies.getAll(params.details ?? {}))).map(cookieView);
         case "Raw.cookiesGet":
-          return cookieView(await chromeApi.cookies.get(params.details ?? {}));
+          return cookieView(await browserRead(signal, () => chromeApi.cookies.get(params.details ?? {})));
         case "Raw.cookiesSet": {
           const details = params.details ?? {};
           if (!details.url || !details.name) throw new Error("Raw.cookiesSet needs at least { url, name }");
-          return cookieView(await chromeApi.cookies.set(details));
+          return cookieView(await browserWrite(signal, effects, () => chromeApi.cookies.set(details)));
         }
         case "Raw.cookiesRemove": {
           const details = params.details ?? {};
           if (!details.url || !details.name) throw new Error("Raw.cookiesRemove needs { url, name }");
-          return await chromeApi.cookies.remove(details);
+          return await browserWrite(signal, effects, () => chromeApi.cookies.remove(details));
         }
         case "Raw.findGroup": {
           const title = String(params.title ?? "");
           if (!title) throw new Error("Raw.findGroup needs title");
           const windowId = Number.isInteger(params.windowId) ? params.windowId : undefined;
-          const groups = await chromeApi.tabGroups.query({ title });
+          const groups = await browserRead(signal, () => chromeApi.tabGroups.query({ title }));
           const match = groups.find((group) => windowId === undefined || group.windowId === windowId);
           return { groupId: match ? match.id : null };
         }
@@ -1361,35 +1379,35 @@
           const tabIds = (Array.isArray(params.tabIds) ? params.tabIds : []).map((id) => tabIdFrom(id));
           if (tabIds.length === 0) throw new Error("Raw.groupTabs needs tabIds");
           const existing = Number.isInteger(params.groupId) && params.groupId > 0 ? params.groupId : undefined;
-          const groupId = await chromeApi.tabs.group(existing ? { tabIds, groupId: existing } : { tabIds });
+          const groupId = await browserWrite(signal, effects, () => chromeApi.tabs.group(existing ? { tabIds, groupId: existing } : { tabIds }));
           const update = {};
           if (params.title !== undefined) update.title = String(params.title);
           if (params.color !== undefined) update.color = String(params.color);
-          if (Object.keys(update).length > 0) await chromeApi.tabGroups.update(groupId, update);
+          if (Object.keys(update).length > 0) await browserWrite(signal, effects, () => chromeApi.tabGroups.update(groupId, update));
           return { groupId };
         }
         case "Raw.ungroupTabs": {
           const tabIds = (Array.isArray(params.tabIds) ? params.tabIds : []).map((id) => tabIdFrom(id));
           if (tabIds.length === 0) throw new Error("Raw.ungroupTabs needs tabIds");
-          await chromeApi.tabs.ungroup(tabIds);
+          await browserWrite(signal, effects, () => chromeApi.tabs.ungroup(tabIds));
           return { ok: true, tabIds };
         }
         case "Raw.updateTab": {
-          const tab = await tabFor(params);
+          const tab = await tabFor(params, true, signal);
           const update = params.update ?? {};
           if (Object.keys(update).length === 0) {
             throw new Error("Raw.updateTab needs an update object, e.g. { pinned: true } or { muted: true }");
           }
-          return serializableTab(await chromeApi.tabs.update(tab.id, update));
+          return serializableTab(await browserWrite(signal, effects, () => chromeApi.tabs.update(tab.id, update)));
         }
         case "Raw.download": {
           const options = params.options ?? {};
           if (!options.url) throw new Error("Raw.download needs { url }");
-          return { id: await chromeApi.downloads.download(options) };
+          return { id: await browserWrite(signal, effects, () => chromeApi.downloads.download(options)) };
         }
         case "Raw.cancelDownload": {
           if (params.id === undefined || params.id === null) throw new Error("Raw.cancelDownload needs a download id");
-          await chromeApi.downloads.cancel(params.id);
+          await browserWrite(signal, effects, () => chromeApi.downloads.cancel(params.id));
           return { ok: true, id: params.id };
         }
         case "Raw.setExtensionEnabled": {
@@ -1398,12 +1416,12 @@
             throw new Error("refusing to disable the Raw Browser Bridge itself");
           }
           const enabled = params.enabled !== false;
-          await chromeApi.management.setEnabled(params.id, enabled);
+          await browserWrite(signal, effects, () => chromeApi.management.setEnabled(params.id, enabled));
           return { ok: true, id: params.id, enabled };
         }
         case "Raw.frames": {
-          const tab = await tabFor(params);
-          const frames = await chromeApi.webNavigation.getAllFrames({ tabId: tab.id });
+          const tab = await tabFor(params, true, signal);
+          const frames = await browserRead(signal, () => chromeApi.webNavigation.getAllFrames({ tabId: tab.id }));
           return (frames ?? []).map((frame) => ({
             frameId: frame.frameId,
             parentFrameId: frame.parentFrameId,
@@ -1412,19 +1430,19 @@
           }));
         }
         case "Raw.insertCSS": {
-          const tab = await tabFor(params);
-          await chromeApi.scripting.insertCSS({
+          const tab = await tabFor(params, true, signal);
+          await browserWrite(signal, effects, () => chromeApi.scripting.insertCSS({
             target: { tabId: tab.id, allFrames: params.allFrames === true },
             css: String(params.css ?? ""),
-          });
+          }));
           return { ok: true, tabId: tab.id };
         }
         case "Raw.removeCSS": {
-          const tab = await tabFor(params);
-          await chromeApi.scripting.removeCSS({
+          const tab = await tabFor(params, true, signal);
+          await browserWrite(signal, effects, () => chromeApi.scripting.removeCSS({
             target: { tabId: tab.id, allFrames: params.allFrames === true },
             css: String(params.css ?? ""),
-          });
+          }));
           return { ok: true, tabId: tab.id };
         }
         case "Browser.close":
@@ -1435,8 +1453,8 @@
           if (params.confirm !== true) {
             throw new Error("Raw.closeBrowser requires { confirm: true }");
           }
-          const windows = await chromeApi.windows.getAll({ windowTypes: ["normal"] });
-          for (const win of windows) await chromeApi.windows.remove(win.id);
+          const windows = await browserRead(signal, () => chromeApi.windows.getAll({ windowTypes: ["normal"] }));
+          for (const win of windows) await browserWrite(signal, effects, () => chromeApi.windows.remove(win.id));
           attachedTabs.clear();
           tabLeases.clear();
           for (const owner of clients.values()) owner.leases.clear();
@@ -1459,32 +1477,46 @@
 
     async function execute(request, { signal } = {}) {
       throwIfCancelled(signal);
+      const effects = { dispatched: false };
+      try {
+        const result = await executeRequest(request, signal, effects);
+        throwIfCancelled(signal);
+        return result;
+      } catch (error) {
+        if (effects.dispatched && !String(error?.message ?? error).includes("SIDE_EFFECT_UNKNOWN")) {
+          throw new Error(`${String(error?.message ?? error)}; SIDE_EFFECT_UNKNOWN: a browser operation was dispatched; inspect its state before retrying`);
+        }
+        throw error;
+      }
+    }
+
+    async function executeRequest(request, signal, effects) {
       const payload = request.payload ?? {};
       if (request.op === "releaseClient") return await releaseClient(payload.clientId);
       clientFor(payload.clientId);
       switch (request.op) {
         case "listTabs":
-          return await listTabs();
+          return await browserRead(signal, () => listTabs());
         case "createTab":
-          return serializableTab(await chromeApi.tabs.create({ url: payload.url || "about:blank", active: payload.active !== false }));
+          return serializableTab(await browserWrite(signal, effects, () => chromeApi.tabs.create({ url: payload.url || "about:blank", active: payload.active !== false })));
         case "closeTab": {
           const tabId = tabIdFrom(payload.tabId);
-          await chromeApi.tabs.remove(tabId);
+          await browserWrite(signal, effects, () => chromeApi.tabs.remove(tabId));
           noteDetached(tabId);
           return {};
         }
         case "activateTab":
-          await activate(payload.tabId);
+          await activate(payload.tabId, signal, effects);
           return {};
         case "restoreClosedTab":
-          return await browserCommand({ method: "Raw.restoreClosedTab", params: payload, clientId: payload.clientId }, signal);
+          return await browserCommand({ method: "Raw.restoreClosedTab", params: payload, clientId: payload.clientId }, signal, effects);
         case "detachTab":
           await detach(payload.tabId, payload.clientId);
           return {};
         case "cdp":
           return await sendTabCommand(payload, signal);
         case "browserCdp":
-          return await browserCommand(payload, signal);
+          return await browserCommand(payload, signal, effects);
         default:
           throw new Error(`unsupported bridge operation: ${request.op}`);
       }
