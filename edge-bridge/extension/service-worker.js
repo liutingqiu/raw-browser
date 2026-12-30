@@ -15,6 +15,24 @@ let hostCapabilities = [];
 let hostEpoch = "";
 let connectionCode = "STARTING";
 const bridge = RawEdgeBridgeCore.createBridgeExecutor(chrome);
+const controlReferences = new Map();
+let nextControlReference = 0;
+
+/** Local display references never reveal native client ids or page metadata. */
+function controlStatus() {
+  try {
+    const snapshot = bridge.controlSnapshot();
+    const active = new Set(snapshot.clients.map((client) => client.id));
+    for (const id of controlReferences.keys()) if (!active.has(id)) controlReferences.delete(id);
+    const clients = snapshot.clients.map((client) => {
+      if (!controlReferences.has(client.id)) controlReferences.set(client.id, "c" + (++nextControlReference).toString(36));
+      return { sessionId: controlReferences.get(client.id), tabCount: client.tabIds.length };
+    });
+    return { available: true, clientCount: snapshot.clientCount, tabCount: snapshot.tabCount, clients };
+  } catch {
+    return { available: false };
+  }
+}
 
 function withDeadline(promise, ms, message) {
   let timer;
@@ -86,6 +104,7 @@ function dropPort(port) {
   hostEpoch = "";
   connectionCode = paused ? "PAUSED" : "HOST_DISCONNECTED";
   // The departed host owned every client id from this native-port lifetime.
+  controlReferences.clear();
   void bridge.releaseAllClients().catch(() => {});
   try {
     port.disconnect();
@@ -364,6 +383,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       code: paused ? "PAUSED" : connectionCode,
       profileId: identity.profileId,
       profileAlias: identity.alias,
+      controls: controlStatus(),
       paused,
       version: chrome.runtime.getManifest().version,
       protocolVersion: "1",

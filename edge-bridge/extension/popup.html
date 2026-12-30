@@ -5,11 +5,17 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Raw connection</title>
   <style>
-    body { font: 13px system-ui, sans-serif; margin: 16px; width: 300px; color: #1f2328; }
+    body { font: 13px system-ui, sans-serif; margin: 16px; width: 300px; max-height: 560px; overflow-y: auto; color: #1f2328; }
     h1 { font-size: 15px; margin: 0 0 12px; }
     #status { font-weight: 600; margin: 0 0 6px; }
     #identity { color: #59636e; overflow-wrap: anywhere; margin: 0 0 8px; }
     #detail { line-height: 1.5; margin: 0 0 12px; white-space: pre-wrap; }
+    #controls { border-top: 1px solid #d0d7de; margin-top: 14px; padding-top: 12px; }
+    h2 { font-size: 13px; margin: 0 0 6px; }
+    #controls-summary { margin: 0 0 6px; font-weight: 600; }
+    #controls-list { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; margin: 0 0 6px; }
+    #controls-hint, #takeover-note { color: #59636e; font-size: 12px; line-height: 1.5; margin: 6px 0; }
+    #controls-list:empty { display: none; }
     #notice, #alias-error { color: #9a3412; line-height: 1.5; }
     #notice:empty, #alias-error:empty, #alias-result:empty { display: none; }
     #alias-form { margin-top: 16px; padding-top: 12px; border-top: 1px solid #d0d7de; }
@@ -26,9 +32,9 @@
     footer { color: #59636e; line-height: 1.5; margin-top: 12px; }
     @media (prefers-color-scheme: dark) {
       body { color: #e6edf3; background: #161b22; }
-      #identity, #alias-hint, footer { color: #a0abb7; }
+      #identity, #alias-hint, #controls-hint, #takeover-note, footer { color: #a0abb7; }
       button, #alias { color: inherit; background: #21262d; border-color: #59636e; }
-      #alias-form { border-color: #59636e; }
+      #alias-form, #controls { border-color: #59636e; }
       button:hover { background: #30363d; }
       #notice, #alias-error { color: #f0b27a; }
       #alias-result { color: #7ee787; }
@@ -36,17 +42,24 @@
   </style>
 </head>
 <body aria-busy="true">
-  <h1>Raw Browser Bridge</h1>
+  <h1 id="title">Raw Browser Bridge</h1>
   <p id="status" role="status" aria-live="polite">Checking connection…</p>
   <p id="identity"></p>
   <p id="detail"></p>
   <p id="notice" role="alert"></p>
   <div class="actions">
-    <button id="toggle" type="button" disabled>Reconnect</button>
+    <button id="toggle" type="button" disabled>Resume connection</button>
     <button id="retry" type="button" disabled>Check again</button>
   </div>
+  <p id="takeover-note">Pause to release Raw control in this profile and take over manually. Tabs stay open. Already dispatched actions may have taken effect; inspect before retrying.</p>
+  <section id="controls" aria-labelledby="controls-heading">
+    <h2 id="controls-heading">Current control</h2>
+    <p id="controls-summary" role="status" aria-live="polite">Checking control…</p>
+    <p id="controls-list"></p>
+    <p id="controls-hint">Counts show attached control connections. One agent may use several connections. Agent names are not available from this protocol.</p>
+  </section>
   <form id="alias-form">
-    <label for="alias">Profile alias</label>
+    <label id="alias-label" for="alias">Profile alias</label>
     <div class="alias-fields">
       <input id="alias" type="text" maxlength="64" autocomplete="off" spellcheck="false" aria-describedby="alias-hint alias-error">
       <button id="alias-save" type="submit" disabled>Save</button>
@@ -55,7 +68,7 @@
     <p id="alias-error" role="alert"></p>
     <p id="alias-result" role="status" aria-live="polite"></p>
   </form>
-  <footer>Only this browser profile is affected. Disconnect releases Raw control; it leaves your tabs open.</footer>
+  <footer id="scope-note">Only this browser profile is affected. Resuming allows Raw to connect again; it does not restart an earlier task.</footer>
   <script src="popup.js"></script>
 </body>
 </html>

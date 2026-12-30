@@ -312,3 +312,65 @@ test("Worker alias persistence failures retain the previous alias and the queue 
   assert.equal(calls.ports.length, 0);
   assert.deepEqual(calls.fetches, []);
 });
+
+test("Worker control status counts attached connections and distinct tabs without disclosing client ids or page data", async () => {
+  const { chrome, bridge, calls, tabs, context } = world(true);
+  await turn(); await turn();
+  const clientA = "agent-a-with-private-token-https://secret.invalid/path";
+  const clientB = "agent-b-cookie=private";
+  await browser(bridge, clientA, "Target.attachToTarget", {targetId:"11"});
+  await browser(bridge, clientA, "Target.attachToTarget", {targetId:"21"});
+  await browser(bridge, clientB, "Target.attachToTarget", {targetId:"11"});
+  await browser(bridge, "discovery-only", "Target.setDiscoverTargets", {discover:true});
+  const controls = plain((await statusOf(chrome)).controls);
+  assert.equal(controls.available, true);
+  assert.equal(controls.clientCount, 2);
+  assert.equal(controls.tabCount, 2, "a shared tab is counted once");
+  assert.deepEqual(controls.clients.map((client)=>client.tabCount).sort(), [1,2]);
+  for (const client of controls.clients) {
+    assert.match(client.sessionId, /^c[0-9a-z]+$/);
+    assert.deepEqual(Object.keys(client).sort(), ["sessionId", "tabCount"]);
+  }
+  assert.equal(new Set(controls.clients.map((client)=>client.sessionId)).size, 2);
+  assert.doesNotMatch(JSON.stringify(controls), /private|secret|cookie|token|https|one.invalid|two.invalid|discovery-only/);
+  assert.deepEqual(plain((await statusOf(chrome)).controls), controls, "polling keeps local session references stable");
+  const sharedSession = controls.clients.find((client)=>client.tabCount === 1).sessionId;
+  await bridge.releaseClient(clientA);
+  assert.deepEqual(plain((await statusOf(chrome)).controls), {available:true,clientCount:1,tabCount:1,clients:[{sessionId:sharedSession,tabCount:1}]});
+  const originalTabs = plain(tabs);
+  const oldPort = calls.ports[0];
+  assert.equal((await messageOf(chrome, {type:"raw-disconnect"})).ok, true);
+  await turn(); await turn();
+  assert.deepEqual(plain((await statusOf(chrome)).controls), {available:true,clientCount:0,tabCount:0,clients:[]});
+  assert.deepEqual(plain(tabs), originalTabs, "pause releases control without closing tabs");
+  assert.equal(bridge.isAttached(11), false);
+  assert.equal(bridge.isAttached(21), false);
+  await context.handleNativeMessage({kind:"request",requestId:"after-pause",op:"cdp",payload:{clientId:clientB,tabId:11,method:"Page.enable"}}, oldPort);
+  assert.deepEqual(plain((await statusOf(chrome)).controls).clients, [], "old native port cannot regain control");
+  await messageOf(chrome, {type:"raw-reconnect"});
+  await browser(bridge, clientB, "Target.attachToTarget", {targetId:"11"});
+  const resumed = plain((await statusOf(chrome)).controls);
+  assert.equal(resumed.clientCount, 1);
+  assert.notEqual(resumed.clients[0].sessionId, sharedSession, "a new native lifetime gets a new local reference");
+  assert.deepEqual(calls.fetches, []);
+  await bridge.releaseAllClients();
+});
+
+test("Worker pause prevents pending attachment from starting a command and preserves the browser tabs", async () => {
+  const { chrome, bridge, calls, tabs } = world(true);
+  await turn(); await turn();
+  const started = Promise.withResolvers();
+  const released = Promise.withResolvers();
+  chrome.debugger.attach = async ({tabId}) => {calls.attach.push(tabId);started.resolve();await released.promise;};
+  const running = bridge.execute({op:"cdp",payload:{clientId:"pending-client",tabId:11,method:"Page.enable"}});
+  const rejected = assert.rejects(running, /released while attaching/);
+  await started.promise;
+  assert.deepEqual(plain((await statusOf(chrome)).controls), {available:true,clientCount:0,tabCount:0,clients:[]});
+  const before = plain(tabs);
+  await messageOf(chrome, {type:"raw-disconnect"});
+  released.resolve(); await rejected;
+  assert.deepEqual(calls.commands, [], "the released pending attachment never dispatches its command");
+  assert.deepEqual(plain(tabs), before);
+  assert.deepEqual(plain((await statusOf(chrome)).controls), {available:true,clientCount:0,tabCount:0,clients:[]});
+  assert.deepEqual(calls.fetches, []);
+});
