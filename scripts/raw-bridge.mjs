@@ -163,7 +163,7 @@ export function validateBridgeTarget(target, version) {
     throw targetError("PROFILE_MISMATCH", "the connected bridge does not identify the selected account");
   }
   // Older hosts have no epoch field. Identity checks still apply to those hosts.
-  if (target.bridgeEpoch && actualEpoch && target.bridgeEpoch !== actualEpoch) {
+  if (target.bridgeEpoch && target.bridgeEpoch !== actualEpoch) {
     throw targetError("BRIDGE_RESTARTED", "the selected bridge restarted; resolve its target again before retrying");
   }
   return Object.freeze({
@@ -1489,7 +1489,12 @@ async function runCli() {
   });
 
   try {
-    const result = await client.execute([command, ...args]);
+    // MCP subprocess mode carries its already resolved target through a private
+    // environment field, keeping tokens out of argv and preventing config drift.
+    const target = process.env.RAW_MCP_TARGET_JSON ? JSON.parse(process.env.RAW_MCP_TARGET_JSON) : undefined;
+    if (target && (!Number.isInteger(target.port) || typeof target.token !== "string" ||
+        !["edge", "chrome"].includes(target.browser))) throw new Error("invalid pinned MCP target");
+    const result = await client.execute([command, ...args], target ? { target } : {});
     console.log(JSON.stringify(result, null, 2));
     await client.close();
     process.exit(0);

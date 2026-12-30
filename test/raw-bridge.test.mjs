@@ -353,7 +353,19 @@ test('legacy single hosts work without profile, readiness, or epoch fields', asy
 
 test('old hosts with a verified profile need no new readiness or epoch fields', async (t) => {
   const fixture = await targetFixture(t);
-  fixture.sessions([{ bridgeEpoch: 'known-epoch' }]);
+  fixture.sessions([{}]);
   const result = await fixture.client({ RAW_BROWSER_ACCOUNT: 'profile-a' }).run(['new', 'about:blank']);
   assert.equal(result.ok, true, result.text);
+});
+
+
+test('a previously observed epoch cannot disappear during target validation', async (t) => {
+  const fixture = await targetFixture(t, { epoch: 'known-epoch' });
+  fixture.sessions([{}]);
+  const client = fixture.client();
+  const target = await client.resolveTarget();
+  delete fixture.hello['Raw-Bridge-Epoch'];
+  const result = await client.run(['new', 'about:blank'], { target });
+  assert.equal(result.value.code, 'BRIDGE_RESTARTED');
+  assert.equal(fixture.requests.some((entry) => entry.url.startsWith('/json/new')), false);
 });

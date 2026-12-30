@@ -9,6 +9,8 @@
  * Transport: newline-delimited JSON-RPC 2.0 over stdio. Nothing but protocol
  * messages is written to stdout; diagnostics go to stderr.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
+import { runIsolatedPageScript } from "./page-script.mjs";
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -34,6 +36,7 @@ import {
 } from "../scripts/tab-owners.mjs";
 import {
   accessFor,
+  assertPermissionsHealthy,
   approveOrigin,
   defaultPermissionsPath,
   originFor,
@@ -69,11 +72,12 @@ const USE_IN_PROCESS_BRIDGE = process.env.RAW_MCP_SUBPROCESS !== "1" && isBuilti
 const NODE = process.env.RAW_NODE || process.execPath;
 const detectedBrowser = (process.env.RAW_BRIDGE_BROWSER || process.env.RAW_BROWSER_BRIDGE || "").toLowerCase();
 let browser = detectedBrowser === "chrome" ? "chrome" : "edge";
-let currentTabId = null;
+const callContexts = new AsyncLocalStorage();
+const targetStates = new Map();
 const inFlight = new Map();
 // Only live requests are retained: queued cancellation needs no unbounded tombstones.
 const requests = new Map();
-const bridgeClient = USE_IN_PROCESS_BRIDGE
+const bridgeClient = isBuiltinCli(RAW_CLI)
   ? createBridgeClient({ browser, env: process.env, timeoutMs: DEFAULT_TIMEOUT, background: true })
   : null;
 
@@ -413,7 +417,7 @@ const tools = [
 ];
 
 function bridgeArgs() {
-  return browser === "chrome" ? ["--chrome"] : [];
+  return selectedBrowser() === "chrome" ? ["--chrome"] : [];
 }
 
 function registerCancel(requestId, cancelFn) {
@@ -439,7 +443,8 @@ function runRawSubprocess(argv, timeoutMs = DEFAULT_TIMEOUT, requestId, external
     }
     const child = spawn(NODE, [RAW_CLI, ...bridgeArgs(), ...argv], {
       windowsHide: true,
-      env: { ...process.env, RAW_BRIDGE_BROWSER: browser, RAW_OWNER_LABEL: ownerLabel, RAW_TAB_BACKGROUND: "1" },
+      env: { ...process.env, RAW_BRIDGE_BROWSER: selectedBrowser(), RAW_OWNER_LABEL: ownerLabel, RAW_TAB_BACKGROUND: "1",
+        ...(isBuiltinCli(RAW_CLI) ? { RAW_MCP_TARGET_JSON: JSON.stringify(callContexts.getStore()?.target) } : {}) },
     });
     const killChild = () => {
       try { child.kill(); } catch { /* already gone */ }
@@ -491,7 +496,8 @@ async function runRaw(argv, timeoutMs = DEFAULT_TIMEOUT, requestId, externalSign
   if (externalSignal) externalSignal.addEventListener("abort", abort, { once: true });
   try {
     return await bridgeClient.run(argv, {
-      browser,
+      browser: selectedBrowser(),
+      target: callContexts.getStore()?.target,
       timeoutMs,
       signal: controller.signal,
       background: true,
@@ -512,30 +518,52 @@ function succeeded(result) {
   return result.ok || (result.value && typeof result.value === "object" && !result.value.error);
 }
 
-/** Each MCP process is one agent; the label is what the page banner shows. */
-/** Chrome and Edge tabs share nothing, and each non-default profile port gets its own registry. */
-function activeBridgePort() {
-  try {
-    return resolveBridgeConfig({ browser, env: process.env }).port;
-  } catch {
-    const explicit = process.env.RAW_BROWSER_PORT;
-    if (explicit !== undefined && String(explicit).trim() !== "") {
-      const port = Number(explicit);
-      if (Number.isInteger(port) && port >= 1 && port <= 65535) return port;
-    }
-    return null;
-  }
-}
-
+/** A registry is valid only for one profile and host lifetime. */
 function registryFile() {
-  if (process.env.RAW_TAB_OWNERS_FILE) return process.env.RAW_TAB_OWNERS_FILE;
-  const dir = path.dirname(defaultRegistryPath());
-  const defaultPort = browser === "chrome" ? 9334 : 9333;
-  const port = activeBridgePort();
-  if (port && port !== defaultPort) {
-    return path.join(dir, `tab-owners-${browser}-${port}.json`);
+  const { target } = callContexts.getStore();
+  const override = process.env.RAW_TAB_OWNERS_FILE;
+  const dir = path.dirname(override || defaultRegistryPath());
+  if (target.profileId || target.bridgeEpoch) {
+    const identity = crypto.createHash("sha256").update(targetKey(target)).digest("hex").slice(0, 24);
+    return override ? override + '.' + identity + '.json'
+      : path.join(dir, 'tab-owners-' + target.browser + '-' + identity + '.json');
   }
-  return path.join(dir, `tab-owners-${browser}.json`);
+  if (override) return override;
+  const defaultPort = target.browser === "chrome" ? 9334 : 9333;
+  const suffix = target.port && target.port !== defaultPort ? '-' + target.port : '';
+  return path.join(dir, 'tab-owners-' + target.browser + suffix + '.json');
+}
+function targetKey(target) {
+  return JSON.stringify([target.browser, target.port ?? "", target.profileId ?? "", target.bridgeEpoch ?? ""]);
+}
+function sessionState() { return callContexts.getStore().state; }
+function selectedBrowser() { return callContexts.getStore()?.target.browser ?? browser; }
+async function prepareCallContext(name, args, requestId) {
+  const wanted = name === "raw_use" && ["edge", "chrome"].includes(String(args.browser).toLowerCase())
+    ? String(args.browser).toLowerCase() : browser;
+  let target;
+  if (bridgeClient && name !== "raw_approve") {
+    const controller = new AbortController();
+    const unregister = registerCancel(requestId, () => controller.abort());
+    try {
+      target = await bridgeClient.resolveTarget({ browser: wanted, signal: controller.signal });
+    } finally { unregister(); }
+  } else {
+    // External CLI adapters own their routing. Keep the compatibility namespace.
+    const rawHome = process.env.RAW_HOME || path.join(os.homedir(), ".raw");
+    const configPath = process.env.RAW_BRIDGE_CONFIG || path.join(rawHome, wanted + '-bridge.json');
+    target = Object.freeze(name !== "raw_approve" && fs.existsSync(configPath) ? resolveBridgeConfig({ browser: wanted, env: process.env })
+      : { browser: wanted, port: Number(process.env.RAW_BROWSER_PORT) || null });
+  }
+  const key = targetKey(target);
+  let state = targetStates.get(key);
+  if (!state) {
+    state = { currentTabId: null, sessionTabs: new Set(),
+      currentGroup: process.env.RAW_TAB_GROUP ? sanitizeLabel(process.env.RAW_TAB_GROUP) : "",
+      tabGroupCache: new Map(), groupIdByName: new Map() };
+    targetStates.set(key, state);
+  }
+  return { target, key, state };
 }
 const PROCESS_DEFAULT_OWNER = sanitizeLabel(`agent-${process.pid}-${crypto.randomBytes(2).toString("hex")}`);
 const SESSION_ID = crypto.randomUUID();
@@ -543,11 +571,6 @@ const DEFAULT_OWNER = process.env.RAW_OWNER_LABEL
   ? sanitizeLabel(process.env.RAW_OWNER_LABEL)
   : PROCESS_DEFAULT_OWNER;
 let ownerLabel = process.env.RAW_OWNER_LABEL ? sanitizeLabel(process.env.RAW_OWNER_LABEL) : "";
-/** Tabs claimed by this MCP process, so renaming never touches another process's tabs. */
-const sessionTabs = new Set();
-/** The task group new tabs join; the model can name one per task. */
-let currentGroup = process.env.RAW_TAB_GROUP ? sanitizeLabel(process.env.RAW_TAB_GROUP) : "";
-
 function ensureOwner() {
   if (!ownerLabel) ownerLabel = DEFAULT_OWNER;
   return ownerLabel;
@@ -577,7 +600,7 @@ function ownershipNote(tabId) {
 function targetTab(explicit) {
   if (explicit !== undefined && explicit !== null && explicit !== "") return String(explicit);
   const owned = ownedTabs();
-  if (currentTabId && owned.includes(currentTabId)) return currentTabId;
+  if (sessionState().currentTabId && owned.includes(sessionState().currentTabId)) return sessionState().currentTabId;
   if (owned.length > 0) return owned[0];
   throw new Error(
     `you have no claimed tab; call raw_claim { "label": "your-agent-name" } to open one, ` +
@@ -661,88 +684,47 @@ async function runPageScript(code, tabId, timeoutMs = 120_000, requestId) {
   const boundedTimeout = Math.max(100, Math.min(Number(timeoutMs) || 120_000, 600_000));
   const deadline = Date.now() + boundedTimeout;
   const controller = new AbortController();
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, boundedTimeout);
   const unregister = registerCancel(requestId, () => controller.abort());
-
-  const guard = () => {
-    if (timedOut || Date.now() > deadline) throw new Error(`raw_run exceeded ${boundedTimeout}ms`);
-    if (controller.signal.aborted) throw new Error("raw_run cancelled");
-  };
-  const bridge = async (argv, ms = DEFAULT_TIMEOUT) => {
-    guard();
-    const remaining = Math.max(50, deadline - Date.now());
-    const result = await runRaw(argv, Math.min(ms, remaining), requestId, controller.signal);
-    if (timedOut) throw new Error(`raw_run exceeded ${boundedTimeout}ms`);
+  const context = callContexts.getStore();
+  let mayHaveEffects = false;
+  const bridge = async (argv, signal, ms = DEFAULT_TIMEOUT) => {
+    if (controller.signal.aborted || signal.aborted) throw new Error("raw_run cancelled before dispatch");
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error("raw_run exceeded " + boundedTimeout + "ms");
+    if (!["url", "title", "text", "html", "snapshot", "screenshot"].includes(argv[0])) mayHaveEffects = true;
+    const result = await runRaw(argv, Math.min(ms, remaining), requestId, signal);
     if (!result.ok) throw new Error(asText(result.value ?? result.text));
     return result.value;
   };
-  const page = {
-    tabId,
-    url: () => bridge(["url", tabId]),
-    title: () => bridge(["title", tabId]),
-    text: (selector) => bridge(selector ? ["text", tabId, String(selector)] : ["text", tabId]),
-    html: (selector) => bridge(selector ? ["html", tabId, String(selector)] : ["html", tabId]),
-    eval: (expression) => bridge(["eval", tabId, String(expression)]),
-    snapshot: () => bridge(["snapshot", tabId]),
-    goto: (url) => {
+  const methods = {
+    url: (_, signal) => bridge(["url", tabId], signal),
+    title: (_, signal) => bridge(["title", tabId], signal),
+    text: ([selector], signal) => bridge(selector ? ["text", tabId, String(selector)] : ["text", tabId], signal),
+    html: ([selector], signal) => bridge(selector ? ["html", tabId, String(selector)] : ["html", tabId], signal),
+    eval: ([expression], signal) => bridge(["eval", tabId, String(expression)], signal),
+    snapshot: (_, signal) => bridge(["snapshot", tabId], signal),
+    goto: ([url], signal) => {
       checkOrigin(url);
-      return bridge(["goto", tabId, String(url)], 90_000);
+      return bridge(["goto", tabId, String(url)], signal, 90_000);
     },
-    click: (selector) => bridge(["click", tabId, String(selector)]),
-    fill: (selector, value) => bridge(["fill", tabId, String(selector), String(value)]),
-    press: (key) => bridge(["press", tabId, String(key)]),
-    scroll: (dy = 800) => bridge(["scroll", tabId, String(dy)]),
-    select: (selector, value) => bridge(["select", tabId, String(selector), String(value)]),
-    screenshot: (out) => bridge(out ? ["screenshot", tabId, String(out)] : ["screenshot", tabId]),
-    waitFor: (selector, opts) => waitForSelector(tabId, selector, { ...(opts ?? {}), requestId, signal: controller.signal }),
+    click: ([selector], signal) => bridge(["click", tabId, String(selector)], signal),
+    fill: ([selector, value], signal) => bridge(["fill", tabId, String(selector), String(value)], signal),
+    press: ([key], signal) => bridge(["press", tabId, String(key)], signal),
+    scroll: ([dy = 800], signal) => bridge(["scroll", tabId, String(dy)], signal),
+    select: ([selector, value], signal) => bridge(["select", tabId, String(selector), String(value)], signal),
+    screenshot: ([out], signal) => bridge(out ? ["screenshot", tabId, String(out)] : ["screenshot", tabId], signal),
+    waitFor: ([selector, opts], signal) => waitForSelector(tabId, selector,
+      { ...(opts ?? {}), timeoutMs: Math.min(Number(opts?.timeoutMs) || 15_000, Math.max(1, deadline - Date.now())), requestId, signal }),
   };
-  const logs = [];
-  const format = (value) => (typeof value === "string" ? value : JSON.stringify(value));
-  const consoleProxy = {
-    log: (...args) => logs.push(args.map(format).join(" ")),
-    info: (...args) => logs.push(args.map(format).join(" ")),
-    warn: (...args) => logs.push(args.map(format).join(" ")),
-    error: (...args) => logs.push(args.map(format).join(" ")),
-  };
-  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-  const fn = new AsyncFunction("page", "sleep", "console", code);
-  const sleep = (ms) =>
-    new Promise((resolve, reject) => {
-      const waitMs = Math.max(0, Number(ms) || 0);
-      if (controller.signal.aborted) {
-        reject(new Error(timedOut ? `raw_run exceeded ${boundedTimeout}ms` : "raw_run cancelled"));
-        return;
-      }
-      const onAbort = () => {
-        clearTimeout(t);
-        reject(new Error(timedOut ? `raw_run exceeded ${boundedTimeout}ms` : "raw_run cancelled"));
-      };
-      const t = setTimeout(() => {
-        controller.signal.removeEventListener("abort", onAbort);
-        resolve();
-      }, waitMs);
-      controller.signal.addEventListener("abort", onAbort, { once: true });
-    });
-  try {
-    const value = await Promise.race([
-      fn(page, sleep, consoleProxy),
-      new Promise((_, reject) => {
-        controller.signal.addEventListener(
-          "abort",
-          () => reject(new Error(timedOut ? `raw_run exceeded ${boundedTimeout}ms` : "raw_run cancelled")),
-          { once: true },
-        );
-      }),
-    ]);
-    return { logs, value };
-  } finally {
-    clearTimeout(timer);
-    unregister();
+  for (const [name, method] of Object.entries(methods)) {
+    methods[name] = (args, signal) => callContexts.run(context, () => method(args, signal));
   }
+  try {
+    return await runIsolatedPageScript(code, { tabId, methods, timeoutMs: boundedTimeout, signal: controller.signal });
+  } catch (error) {
+    if (mayHaveEffects) error.message += "\nSIDE_EFFECT_UNKNOWN: earlier actions may have taken effect; inspect the page before retrying. Cancellation does not undo website actions.";
+    throw error;
+  } finally { unregister(); }
 }
 
 const PERMISSIONS_FILE = process.env.RAW_PERMISSIONS_FILE || defaultPermissionsPath();
@@ -779,8 +761,6 @@ async function stampOwner(tabId, label, requestId) {
  * against external Chrome UI or cross-session changes.
  */
 const GROUP_CACHE_TTL_MS = Number(process.env.RAW_MCP_GROUP_CACHE_TTL_MS ?? 5_000);
-const tabGroupCache = new Map(); // tabId -> { groupName, groupId, windowId, at }
-const groupIdByName = new Map(); // `${windowId}|${groupName}` -> { groupId, windowId, groupName, at }
 
 function groupWindowKey(windowId, groupName) {
   return `${windowId}|${groupName}`;
@@ -788,10 +768,10 @@ function groupWindowKey(windowId, groupName) {
 
 function getCachedTabGroup(tabId) {
   const id = String(tabId);
-  const entry = tabGroupCache.get(id);
+  const entry = sessionState().tabGroupCache.get(id);
   if (!entry) return null;
   if (Date.now() - entry.at >= GROUP_CACHE_TTL_MS) {
-    tabGroupCache.delete(id);
+    sessionState().tabGroupCache.delete(id);
     return null;
   }
   return entry;
@@ -800,19 +780,19 @@ function getCachedTabGroup(tabId) {
 function getCachedGroupId(windowId, groupName) {
   if (!Number.isFinite(Number(windowId)) || !groupName) return null;
   const key = groupWindowKey(Number(windowId), groupName);
-  const entry = groupIdByName.get(key);
+  const entry = sessionState().groupIdByName.get(key);
   if (!entry) return null;
   if (Date.now() - entry.at >= GROUP_CACHE_TTL_MS) {
-    groupIdByName.delete(key);
+    sessionState().groupIdByName.delete(key);
     return null;
   }
   return entry;
 }
 
 function deleteGroupNameEntries(groupName, windowId = null) {
-  for (const [key, entry] of [...groupIdByName.entries()]) {
+  for (const [key, entry] of [...sessionState().groupIdByName.entries()]) {
     if (entry.groupName === groupName && (windowId === null || entry.windowId === windowId)) {
-      groupIdByName.delete(key);
+      sessionState().groupIdByName.delete(key);
     }
   }
 }
@@ -823,31 +803,26 @@ function recordTabGroup(tabId, groupName, groupId, windowId = null) {
   if (!Number.isInteger(gid) || gid <= 0) return;
   const winId = Number.isFinite(Number(windowId)) ? Number(windowId) : null;
   const now = Date.now();
-  tabGroupCache.set(id, { groupName, groupId: gid, windowId: winId, at: now });
+  sessionState().tabGroupCache.set(id, { groupName, groupId: gid, windowId: winId, at: now });
   if (groupName && winId !== null) {
-    groupIdByName.set(groupWindowKey(winId, groupName), { groupId: gid, windowId: winId, groupName, at: now });
+    sessionState().groupIdByName.set(groupWindowKey(winId, groupName), { groupId: gid, windowId: winId, groupName, at: now });
   }
 }
 
 function invalidateTabGroup(tabId) {
   const id = String(tabId);
-  const prev = tabGroupCache.get(id);
-  tabGroupCache.delete(id);
+  const prev = sessionState().tabGroupCache.get(id);
+  sessionState().tabGroupCache.delete(id);
   if (prev?.groupName && prev.windowId !== null) {
     let stillUsed = false;
-    for (const entry of tabGroupCache.values()) {
+    for (const entry of sessionState().tabGroupCache.values()) {
       if (entry.groupName === prev.groupName && entry.groupId === prev.groupId && entry.windowId === prev.windowId) {
         stillUsed = true;
         break;
       }
     }
-    if (!stillUsed) groupIdByName.delete(groupWindowKey(prev.windowId, prev.groupName));
+    if (!stillUsed) sessionState().groupIdByName.delete(groupWindowKey(prev.windowId, prev.groupName));
   }
-}
-
-function clearGroupCaches() {
-  tabGroupCache.clear();
-  groupIdByName.clear();
 }
 
 function syncGroupCacheFromTabs(tabs) {
@@ -862,21 +837,21 @@ function syncGroupCacheFromTabs(tabs) {
     if (Number.isInteger(gid) && gid > 0 && winId !== null) {
       activeGroupsByWindow.add(`${winId}|${gid}`);
     }
-    const cached = tabGroupCache.get(id);
+    const cached = sessionState().tabGroupCache.get(id);
     if (!cached) continue;
     if (!Number.isInteger(gid) || gid <= 0 || cached.groupId !== gid || (winId !== null && cached.windowId !== null && cached.windowId !== winId)) {
       // Tab left the group or moved to a different group/window: evict stale cache entry.
-      tabGroupCache.delete(id);
+      sessionState().tabGroupCache.delete(id);
     } else {
       cached.at = now;
     }
   }
-  for (const id of [...tabGroupCache.keys()]) {
-    if (!validIds.has(id)) tabGroupCache.delete(id);
+  for (const id of [...sessionState().tabGroupCache.keys()]) {
+    if (!validIds.has(id)) sessionState().tabGroupCache.delete(id);
   }
-  for (const [key, entry] of [...groupIdByName.entries()]) {
+  for (const [key, entry] of [...sessionState().groupIdByName.entries()]) {
     if (!activeGroupsByWindow.has(`${entry.windowId}|${entry.groupId}`)) {
-      groupIdByName.delete(key);
+      sessionState().groupIdByName.delete(key);
     }
   }
 }
@@ -930,7 +905,7 @@ async function ensureGrouped(tabId, groupName, requestId) {
       setTabGroup(id, name, { file: registryFile() });
       return { grouped: true, group: name, groupId: gid };
     }
-    groupIdByName.delete(groupWindowKey(winId, name));
+    sessionState().groupIdByName.delete(groupWindowKey(winId, name));
   }
 
   // Ask the extension for a group with this task name in the same window, so a
@@ -966,9 +941,9 @@ async function openClaimedTab(url, requestId, groupName) {
   const tabId = String(value?.id ?? value?.tabId ?? "");
   if (!tabId) return { error: asText(result.value ?? result.text) };
   claimTab(label, tabId, { file: registryFile(), sessionId: SESSION_ID });
-  sessionTabs.add(tabId);
-  currentTabId = tabId;
-  const group = await ensureGrouped(tabId, groupName || currentGroup || label, requestId);
+  sessionState().sessionTabs.add(tabId);
+  sessionState().currentTabId = tabId;
+  const group = await ensureGrouped(tabId, groupName || sessionState().currentGroup || label, requestId);
   await stampOwner(tabId, label, requestId);
   return { tabId, label, group };
 }
@@ -987,9 +962,9 @@ async function closeTrackedTab(tabId, requestId) {
   if (confirmed) {
     // A forced close releases the other session only after confirmation too.
     forgetTab(id, { file: registryFile() });
-    sessionTabs.delete(id);
+    sessionState().sessionTabs.delete(id);
     invalidateTabGroup(id);
-    if (currentTabId === id) currentTabId = ownedTabs()[0] ?? null;
+    if (sessionState().currentTabId === id) sessionState().currentTabId = ownedTabs()[0] ?? null;
     return { status: "closed", tabId: id };
   }
   const error = asText(result.value ?? result.text) || "closure was not acknowledged";
@@ -1007,9 +982,6 @@ async function callTool(name, args = {}, requestId) {
         return { text: "browser must be edge or chrome", isError: true };
       }
       browser = wanted;
-      currentTabId = null;
-      sessionTabs.clear();
-      clearGroupCaches();
       bridgeClient?.setBrowser(browser);
       const status = await runRaw(["status"], DEFAULT_TIMEOUT, requestId);
       return { text: status.text, isError: !status.ok };
@@ -1020,7 +992,7 @@ async function callTool(name, args = {}, requestId) {
       const owner = ownerLabel || "(none — call raw_claim)";
       return {
         text:
-          `${result.text}\nowner: ${owner}\ngroup: ${currentGroup || "(none)"}\n` +
+          `${result.text}\nowner: ${owner}\ngroup: ${sessionState().currentGroup || "(none)"}\n` +
           `owned tabs: ${owned.length ? owned.join(", ") : "none"}`,
         isError: !result.ok,
       };
@@ -1033,8 +1005,8 @@ async function callTool(name, args = {}, requestId) {
       syncGroupCacheFromTabs(result.value);
       const ids = result.value.map((tab) => String(tab.id));
       const validIds = new Set(ids);
-      for (const id of [...sessionTabs]) {
-        if (!validIds.has(id)) sessionTabs.delete(id);
+      for (const id of [...sessionState().sessionTabs]) {
+        if (!validIds.has(id)) sessionState().sessionTabs.delete(id);
       }
       const state = pruneRegistry(ids, { file: registryFile() });
       const annotated = result.value.map((tab) => {
@@ -1046,7 +1018,7 @@ async function callTool(name, args = {}, requestId) {
       });
       // Listing tabs is read-only: keep working on the tab we already own.
       const owned = annotated.filter((tab) => tab.owned).map((tab) => String(tab.id));
-      if (!currentTabId || !owned.includes(currentTabId)) currentTabId = owned[0] ?? null;
+      if (!sessionState().currentTabId || !owned.includes(sessionState().currentTabId)) sessionState().currentTabId = owned[0] ?? null;
       return { text: asText(annotated), isError: false };
     }
     case "raw_new": {
@@ -1055,7 +1027,7 @@ async function callTool(name, args = {}, requestId) {
       } catch (error) {
         return { text: error.message, isError: true };
       }
-      const opened = await openClaimedTab(args.url, requestId, args.group ? String(args.group) : currentGroup);
+      const opened = await openClaimedTab(args.url, requestId, args.group ? String(args.group) : sessionState().currentGroup);
       if (opened.error) return { text: opened.error, isError: true };
       return {
         text: JSON.stringify(
@@ -1082,11 +1054,11 @@ async function callTool(name, args = {}, requestId) {
         }
       } else {
         const owned = ownedTabs();
-        tabId = owned.includes(currentTabId) ? currentTabId : owned[0];
+        tabId = owned.includes(sessionState().currentTabId) ? sessionState().currentTabId : owned[0];
       }
       if (!tabId) {
         // No tab of our own yet: open one instead of navigating the human's.
-        const opened = await openClaimedTab(url, requestId, currentGroup);
+        const opened = await openClaimedTab(url, requestId, sessionState().currentGroup);
         if (opened.error) return { text: opened.error, isError: true };
         return {
           text: JSON.stringify(
@@ -1099,7 +1071,7 @@ async function callTool(name, args = {}, requestId) {
       }
       const result = await runRaw(["goto", String(tabId), url], DEFAULT_TIMEOUT, requestId);
       if (succeeded(result)) {
-        currentTabId = String(tabId);
+        sessionState().currentTabId = String(tabId);
         await stampOwner(tabId, ownerLabel || DEFAULT_OWNER, requestId);
       }
       return {
@@ -1111,12 +1083,12 @@ async function callTool(name, args = {}, requestId) {
       const previousOwner = ownerLabel;
       const label = sanitizeLabel(args.label || ownerLabel || DEFAULT_OWNER);
       const groupName = sanitizeLabel(args.group || label);
-      if (previousOwner && label !== previousOwner && sessionTabs.size > 0) {
+      if (previousOwner && label !== previousOwner && sessionState().sessionTabs.size > 0) {
         // Renaming only moves tabs claimed by this session, never another process's tabs.
         renameOwner(previousOwner, label, { file: registryFile(), sessionId: SESSION_ID });
       }
       ownerLabel = label;
-      currentGroup = groupName;
+      sessionState().currentGroup = groupName;
       let tabId;
       let group;
       if (args.tabId !== undefined && args.tabId !== null && args.tabId !== "") {
@@ -1126,7 +1098,7 @@ async function callTool(name, args = {}, requestId) {
         } catch (error) {
           return { text: `${error.message}; pass "force": true to take it over`, isError: true };
         }
-        sessionTabs.add(tabId);
+        sessionState().sessionTabs.add(tabId);
         group = await ensureGrouped(tabId, groupName, requestId);
       } else {
         try {
@@ -1139,7 +1111,7 @@ async function callTool(name, args = {}, requestId) {
         tabId = opened.tabId;
         group = opened.group;
       }
-      currentTabId = tabId;
+      sessionState().currentTabId = tabId;
       await stampOwner(tabId, label, requestId);
       return {
         text: JSON.stringify(
@@ -1157,6 +1129,7 @@ async function callTool(name, args = {}, requestId) {
       const approved = originFor(origin);
       if (!approved) return { text: `not an http(s) origin: ${origin}`, isError: true };
       try {
+        assertPermissionsHealthy(PERMISSIONS_FILE);
         if (scope === "persistent") approveOrigin(approved, { file: PERMISSIONS_FILE });
       } catch (error) {
         return { text: error.message, isError: true };
@@ -1172,9 +1145,9 @@ async function callTool(name, args = {}, requestId) {
         return { text: error.message, isError: true };
       }
       releaseTab(ownerLabel, tabId, { file: registryFile(), sessionId: SESSION_ID });
-      sessionTabs.delete(tabId);
+      sessionState().sessionTabs.delete(tabId);
       invalidateTabGroup(tabId);
-      if (currentTabId === tabId) currentTabId = ownedTabs()[0] ?? null;
+      if (sessionState().currentTabId === tabId) sessionState().currentTabId = ownedTabs()[0] ?? null;
       return {
         text: JSON.stringify({ released: tabId, ownedTabs: ownedTabs() }, null, 2),
         isError: false,
@@ -1350,7 +1323,7 @@ async function callTool(name, args = {}, requestId) {
       } catch (error) {
         return { text: error.message, isError: true };
       }
-      const opened = await openClaimedTab(url, requestId, currentGroup);
+      const opened = await openClaimedTab(url, requestId, sessionState().currentGroup);
       if (opened.error) return { text: opened.error, isError: true };
       if (scroll && (Number(scroll.scrollX) || Number(scroll.scrollY))) {
         await runRaw(
@@ -1370,7 +1343,7 @@ async function callTool(name, args = {}, requestId) {
     }
     case "raw_group": {
       const label = ensureOwner();
-      const groupName = sanitizeLabel(args.group || currentGroup || label);
+      const groupName = sanitizeLabel(args.group || sessionState().currentGroup || label);
       const owned = ownedTabs();
       const inGroup = owned.filter(
         (id) => (groupOf(id, { file: registryFile() }) ?? label) === groupName,
@@ -1435,7 +1408,7 @@ async function callTool(name, args = {}, requestId) {
               recordTabGroup(id, groupName, verifiedGroup.groupId, winId);
               setTabGroup(id, groupName, { file: registryFile() });
             }
-            currentGroup = groupName;
+            sessionState().currentGroup = groupName;
             return {
               text: JSON.stringify(
                 { grouped: true, group: groupName, tabs: targets, groupId: verifiedGroup.groupId },
@@ -1462,13 +1435,13 @@ async function callTool(name, args = {}, requestId) {
             recordTabGroup(id, groupName, gid, winId);
             setTabGroup(id, groupName, { file: registryFile() });
           }
-          currentGroup = groupName;
+          sessionState().currentGroup = groupName;
           return {
             text: JSON.stringify({ grouped: true, group: groupName, tabs: targets, groupId: gid }, null, 2),
             isError: false,
           };
         }
-        groupIdByName.delete(groupWindowKey(winId, groupName));
+        sessionState().groupIdByName.delete(groupWindowKey(winId, groupName));
       }
 
       const found = await runRaw(
@@ -1497,7 +1470,7 @@ async function callTool(name, args = {}, requestId) {
         if (finalGroupId) recordTabGroup(id, groupName, finalGroupId, winId);
         setTabGroup(id, groupName, { file: registryFile() });
       }
-      currentGroup = groupName;
+      sessionState().currentGroup = groupName;
       return {
         text: JSON.stringify(
           {
@@ -1618,13 +1591,11 @@ function replyError(id, code, message) {
  */
 const keyQueues = new Map();
 let pendingAdmission = Promise.resolve();
-let barrierDepth = 0;
-let queuedAdmissions = 0;
 let visitSeq = 0;
 
 function resolveImplicitTabId() {
   const owned = ownedTabs();
-  if (currentTabId && owned.includes(currentTabId)) return currentTabId;
+  if (sessionState().currentTabId && owned.includes(sessionState().currentTabId)) return sessionState().currentTabId;
   if (owned.length > 0) return owned[0];
   return null;
 }
@@ -1639,51 +1610,29 @@ function attachToKeyQueue(key, fn) {
 }
 
 function enqueueKey(resolveKey, fn) {
-  if (barrierDepth === 0 && queuedAdmissions === 0) {
-    const key = typeof resolveKey === "function" ? resolveKey() : resolveKey;
-    if (key === null) return enqueueExclusive(fn);
-    return attachToKeyQueue(key, fn);
-  }
-
-  queuedAdmissions += 1;
   let runPromise;
   const admitted = pendingAdmission.then(async () => {
-    try {
-      const key = typeof resolveKey === "function" ? resolveKey() : resolveKey;
-      if (key === null) {
-        while (keyQueues.size > 0) {
-          await Promise.allSettled([...keyQueues.values()]);
-        }
-        runPromise = Promise.resolve().then(fn);
-        await runPromise.catch(() => {});
-        return;
-      }
-      // Register into keyQueues before completing admission so subsequent
-      // arrivals on DIFFERENT tabs start concurrently right away.
-      runPromise = attachToKeyQueue(key, fn);
-    } finally {
-      queuedAdmissions -= 1;
+    const key = typeof resolveKey === "function" ? await resolveKey() : resolveKey;
+    if (key === null) {
+      while (keyQueues.size > 0) await Promise.allSettled([...keyQueues.values()]);
+      runPromise = Promise.resolve().then(fn);
+      await runPromise.catch(() => {});
+      return;
     }
+    // Target resolution and queue insertion share admission order. Independent
+    // tabs execute concurrently after admission; exclusive changes drain them.
+    runPromise = attachToKeyQueue(key, fn);
   });
   pendingAdmission = admitted.catch(() => {});
   return admitted.then(() => runPromise);
 }
 
 function enqueueExclusive(fn) {
-  barrierDepth += 1;
-  queuedAdmissions += 1;
   let runPromise;
   const admitted = pendingAdmission.then(async () => {
-    try {
-      while (keyQueues.size > 0) {
-        await Promise.allSettled([...keyQueues.values()]);
-      }
-      runPromise = Promise.resolve().then(fn);
-      await runPromise.catch(() => {});
-    } finally {
-      barrierDepth -= 1;
-      queuedAdmissions -= 1;
-    }
+    while (keyQueues.size > 0) await Promise.allSettled([...keyQueues.values()]);
+    runPromise = Promise.resolve().then(fn);
+    await runPromise.catch(() => {});
   });
   pendingAdmission = admitted.catch(() => {});
   return admitted.then(() => runPromise);
@@ -1718,25 +1667,26 @@ const PER_TAB_TOOLS = new Set([
   "raw_frames",
 ]);
 
-function scheduleTool(name, args, run) {
-  if (EXCLUSIVE_TOOLS.has(name)) {
-    return enqueueExclusive(run);
+function scheduleTool(name, args, run, requestId) {
+  let context;
+  const prepare = async () => {
+    if (requests.get(requestId)?.cancelled) return false;
+    context = await prepareCallContext(name, args, requestId);
+    return true;
+  };
+  const execute = () => context ? callContexts.run(context, run) : run();
+  if (EXCLUSIVE_TOOLS.has(name) ||
+      !["raw_visit", "raw_call", "raw_status", "raw_goto"].includes(name) && !PER_TAB_TOOLS.has(name)) {
+    return enqueueExclusive(async () => { await prepare(); return execute(); });
   }
-  if (name === "raw_visit") {
-    return enqueueKey(`visit:${++visitSeq}`, run);
-  }
-  if (name === "raw_call" || name === "raw_status") {
-    return enqueueKey("__browser__", run);
-  }
-  if (name === "raw_goto" || PER_TAB_TOOLS.has(name)) {
+  return enqueueKey(async () => {
+    if (!await prepare()) return '__cancelled__';
+    if (name === "raw_visit") return context.key + ':visit:' + (++visitSeq);
+    if (name === "raw_call" || name === "raw_status") return context.key + ':browser';
     const explicit = args?.tabId !== undefined && args?.tabId !== null && args?.tabId !== "" ? String(args.tabId) : "";
-    if (explicit) return enqueueKey(`tab:${explicit}`, run);
-    return enqueueKey(() => {
-      const id = resolveImplicitTabId();
-      return id ? `tab:${id}` : null;
-    }, run);
-  }
-  return enqueueExclusive(run);
+    const id = explicit || callContexts.run(context, resolveImplicitTabId);
+    return id ? context.key + ':tab:' + id : null;
+  }, execute);
 }
 
 const SERVER_INSTRUCTIONS = [
@@ -1829,7 +1779,9 @@ async function handle(message) {
     };
 
     try {
-      await scheduleTool(name, args, run);
+      await scheduleTool(name, args, run, id);
+    } catch (error) {
+      respond({ content: [{ type: "text", text: String(error?.message || error) }], isError: true });
     } finally {
       requests.delete(id);
       inFlight.delete(id);

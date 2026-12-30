@@ -1,4 +1,5 @@
 import "./_setup.mjs";
+import { mcpClient } from "../test-support/mcp-client.mjs";
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -317,42 +318,8 @@ function startMockBridge(token) {
 }
 
 function spawnMcp(home, extraEnv = {}) {
-  const child = spawn(process.execPath, [MCP_SCRIPT], {
-    stdio: ["pipe", "pipe", "pipe"],
-    env: { ...process.env, HOME: home, USERPROFILE: home, RAW_HOME: home, RAW_BRIDGE_BROWSER: "chrome", ...extraEnv },
-  });
-  const rl = readline.createInterface({ input: child.stdout });
-  let nextId = 1;
-  const pending = new Map();
-  rl.on("line", (line) => {
-    if (!line.trim()) return;
-    let msg;
-    try { msg = JSON.parse(line); } catch { return; }
-    if (msg.id && pending.has(msg.id)) {
-      const fn = pending.get(msg.id);
-      pending.delete(msg.id);
-      fn(msg);
-    }
-  });
-  const call = (method, params = {}) =>
-    new Promise((resolve) => {
-      const id = nextId++;
-      pending.set(id, resolve);
-      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
-    });
-  const tool = async (name, args = {}) => {
-    const res = await call("tools/call", { name, arguments: args });
-    return { isError: res.result?.isError, text: res.result?.content?.[0]?.text ?? "" };
-  };
-  const close = async () => {
-    try { child.stdin.end(); } catch { /* ignore */ }
-    await new Promise((r) => {
-      if (child.exitCode !== null) return r();
-      const t = setTimeout(() => { try { child.kill(); } catch { /* ignore */ } r(); }, 1000);
-      child.once("exit", () => { clearTimeout(t); r(); });
-    });
-  };
-  return { call, tool, close };
+  return mcpClient(MCP_SCRIPT, { ...process.env, HOME: home, USERPROFILE: home, RAW_HOME: home,
+    RAW_BRIDGE_BROWSER: "chrome", ...extraEnv });
 }
 
 /* ------------------------------------------------------------------ *
@@ -1461,6 +1428,7 @@ test("Review/P1-5 & P2-7: extension tabOverlayEpoch blocks stale inject across d
   let glowShowCalls = 0;
   let insertCssCalls = 0;
   let holdNextInsertCss = false;
+  const dispatchedExpressions = [];
 
   const chromeApi = {
     tabs: {
@@ -1470,7 +1438,10 @@ test("Review/P1-5 & P2-7: extension tabOverlayEpoch blocks stale inject across d
     debugger: {
       async attach() {},
       async detach() {},
-      async sendCommand(_target, method) { return { ok: true, method }; },
+      async sendCommand(_target, method, params) {
+        if (method === "Runtime.evaluate") dispatchedExpressions.push(params.expression);
+        return { ok: true, method };
+      },
     },
     scripting: {
       async insertCSS() {
@@ -1516,9 +1487,12 @@ test("Review/P1-5 & P2-7: extension tabOverlayEpoch blocks stale inject across d
   const cmdBeforeDetach = bridge.execute({ op: "cdp", payload: { tabId: 11, method: "Runtime.evaluate", params: { expression: "3" } } });
   await new Promise((r) => setTimeout(r, 20));
   const detachPromise = bridge.execute({ op: "detachTab", payload: { tabId: 11 } });
+  // Releasing a lease also cancels work that has not reached debugger.sendCommand.
+  const cancelled = assert.rejects(cmdBeforeDetach, /not attached to this client|released/);
   releaseInsertCss();
-  await Promise.all([cmdBeforeDetach, detachPromise]);
+  await Promise.all([cancelled, detachPromise]);
   assert.equal(glowShowCalls, 1, "detached tab must never receive late agentGlowShow");
+  assert.deepEqual(dispatchedExpressions, ["1", "2"], "detached command must not be sent after its lease was released");
 });
 
 test("Review/P1-6, P2-1 & P2-3: check-versions covers page-helpers.js, strict sentinel upgrades legacy tabs, and state caches isolate mutations", async () => {

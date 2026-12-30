@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import readline from "node:readline";
+import { mcpClient } from "../test-support/mcp-client.mjs";
 
 const repo = path.resolve(import.meta.dirname, "..");
 const MCP = path.join(repo, "mcp", "raw-browser-mcp.mjs");
@@ -34,59 +34,10 @@ function makeWorld(permissions) {
 }
 
 function client(world, extraEnv = {}) {
-  const child = spawn(process.execPath, [MCP], {
-    stdio: ["pipe", "pipe", "pipe"],
-    env: {
-      ...process.env,
-      HOME: world.home,
-      USERPROFILE: world.home,
-      RAW_HOME: world.home,
-      RAW_CLI: STUB,
-      STUB_TABS: world.stateFile,
-      ...world.env,
-      ...extraEnv,
-    },
+  return mcpClient(MCP, {
+    ...process.env, HOME: world.home, USERPROFILE: world.home, RAW_HOME: world.home,
+    RAW_CLI: STUB, STUB_TABS: world.stateFile, ...world.env, ...extraEnv,
   });
-  const rl = readline.createInterface({ input: child.stdout });
-  let id = 1;
-  const pending = new Map();
-  rl.on("line", (line) => {
-    if (!line.trim()) return;
-    let message;
-    try {
-      message = JSON.parse(line);
-    } catch {
-      return;
-    }
-    if (message.id && pending.has(message.id)) {
-      const resolve = pending.get(message.id);
-      pending.delete(message.id);
-      resolve(message);
-    }
-  });
-  const request = (method, params = {}, requestId = id++) => {
-    const promise = new Promise((resolve) => {
-      pending.set(requestId, resolve);
-      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: requestId, method, params })}\n`);
-    });
-    return { id: requestId, promise };
-  };
-  const call = (method, params = {}) => request(method, params).promise;
-  const cancel = (requestId) => child.stdin.write(`${JSON.stringify({
-    jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId },
-  })}\n`);
-  const tool = async (name, args = {}) => {
-    const message = await call("tools/call", { name, arguments: args });
-    const text = message.result?.content?.[0]?.text ?? "";
-    let data;
-    try {
-      data = JSON.parse(text);
-    } catch {
-      data = text;
-    }
-    return { isError: message.result?.isError, text, data };
-  };
-  return { call, request, cancel, tool, close: () => child.kill() };
 }
 
 async function boot(world, env) {
@@ -358,10 +309,11 @@ test("TabOwnership: multi-profile bridge ports isolate tab-owners registries", a
     const c2 = await p2.tool("raw_claim", { label: "agent-two", tabId: "999" });
     assert.equal(c2.isError, false, c2.text);
 
-    assert.equal(fs.existsSync(path.join(world.home, "tab-owners-chrome.json")), true);
-    assert.equal(fs.existsSync(path.join(world.home, "tab-owners-chrome-9335.json")), true);
-    const reg1 = JSON.parse(fs.readFileSync(path.join(world.home, "tab-owners-chrome.json"), "utf8"));
-    const reg2 = JSON.parse(fs.readFileSync(path.join(world.home, "tab-owners-chrome-9335.json"), "utf8"));
+    const registries = fs.readdirSync(world.home).filter((file) => /^tab-owners-chrome-[a-f0-9]{24}\.json$/.test(file));
+    assert.equal(registries.length, 2);
+    const states = registries.map((file) => JSON.parse(fs.readFileSync(path.join(world.home, file), "utf8")));
+    const reg1 = states.find((state) => state.owners[state.tabs["999"]].label === "agent-one");
+    const reg2 = states.find((state) => state.owners[state.tabs["999"]].label === "agent-two");
     assert.equal(reg1.owners[reg1.tabs["999"]].label, "agent-one");
     assert.equal(reg2.owners[reg2.tabs["999"]].label, "agent-two");
     assert.notEqual(reg1.owners[reg1.tabs["999"]].sessionId, reg2.owners[reg2.tabs["999"]].sessionId);
