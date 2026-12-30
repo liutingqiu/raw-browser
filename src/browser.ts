@@ -11,12 +11,40 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { isMainThread, parentPort, Worker } from "node:worker_threads";
 import { resolveBridgeConfig, validateBridgeTarget, type BridgeTarget, type BridgeVersion } from "../scripts/raw-bridge.mjs";
 import { truncate } from "./util.ts";
 import { BROWSER_PROFILE, DOWNLOAD_DIR, ensureDir } from "./paths.ts";
 
 export type ImagePart = { mime: string; data: string };
+
+export type PageTransport = {
+  send(method: string, params?: Record<string, unknown>, timeoutMs?: number): Promise<any>;
+  on(event: string, listener: (params: any) => void): () => void;
+  close?(): void;
+};
+
+/** Transport injection keeps MCP routing, ownership, cancellation and deadline checks in its caller. */
+export function createPageHandleForTransport(options: {
+  pageTransport: PageTransport;
+  browserTransport?: PageTransport;
+  targetId: string;
+  knownTargetIds?: Set<string>;
+  downloadDirectory?: string;
+  externalBridge?: boolean;
+  signal?: AbortSignal;
+}): PageHandle {
+  return new PageHandle(options.pageTransport, 'ws://127.0.0.1/devtools/page/' + encodeURIComponent(options.targetId),
+    options.knownTargetIds ?? new Set([options.targetId]), {
+      browserTransport: options.browserTransport,
+      downloadDirectory: options.downloadDirectory,
+      injected: true,
+      externalBridge: options.externalBridge ?? true,
+      signal: options.signal,
+    });
+}
+
 
 const EXTERNAL_BRIDGE = process.env.RAW_BROWSER_EXTERNAL_BRIDGE === "1";
 
@@ -57,7 +85,7 @@ const INITIAL_BRIDGE_TARGET = EXTERNAL_BRIDGE
   : null;
 let verifiedBridgeTarget: BridgeTarget | null = null;
 let bridgeIdentityRequest: Promise<DebuggerInfo> | null = null;
-const configuredPort = process.env.RAW_BROWSER_PORT;
+const configuredPort = process.env.RAW_BROWSER_PORT || undefined;
 const PORT = INITIAL_BRIDGE_TARGET?.port ?? (configuredPort === undefined ? 9222 : Number(configuredPort));
 if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
   throw new Error('invalid RAW_BROWSER_PORT (expected 1-65535)');
@@ -600,6 +628,9 @@ type DownloadRecord = {
   guid: string;
   url: string;
   filename: string;
+  frameId?: string;
+  targetId?: string;
+  beganAt: number;
   state: string;
   path?: string;
   bytes: number;
@@ -627,8 +658,11 @@ async function ensureBrowserCdp(): Promise<Cdp> {
   cdp.on("Browser.downloadWillBegin", (p) => {
     downloads.set(p.guid, {
       guid: p.guid,
+      beganAt: Date.now(),
       url: p.url ?? "",
       filename: p.suggestedFilename ?? "download",
+      frameId: p.frameId === undefined ? undefined : String(p.frameId),
+      targetId: p.targetId === undefined ? undefined : String(p.targetId),
       state: "inProgress",
       bytes: 0,
       done: false,
@@ -641,6 +675,7 @@ async function ensureBrowserCdp(): Promise<Cdp> {
       // real download; synthesize the record rather than losing it.
       d = {
         guid: p.guid,
+        beganAt: Date.now(),
         url: "",
         filename: p.filePath ? path.basename(p.filePath) : "download",
         state: "inProgress",
@@ -664,22 +699,67 @@ async function ensureBrowserCdp(): Promise<Cdp> {
   return cdp;
 }
 
-/** Chrome sometimes reports only the suggested name — resolve it against the download dir */
-function resolveDownloadFile(d: DownloadRecord): string {
-  if (d.path && fs.existsSync(d.path)) return d.path;
-  const direct = path.join(DOWNLOAD_DIR, d.filename);
-  if (fs.existsSync(direct)) return direct;
+/** Resolve only the named completed download, never an unrelated newest file. */
+type DownloadFileSnapshot = Map<string, string>;
+function downloadFileIdentity(file: string): string | null {
   try {
-    const newest = fs
-      .readdirSync(DOWNLOAD_DIR)
-      .map((f) => path.join(DOWNLOAD_DIR, f))
-      .map((f) => ({ f, m: fs.statSync(f).mtimeMs }))
-      .sort((a, b) => b.m - a.m)[0];
-    if (newest && Date.now() - newest.m < 120_000) return newest.f;
-  } catch {
-    /* ignore */
+    const stat = fs.statSync(file, { bigint: true });
+    return stat.isFile() ? [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":") : null;
+  } catch { return null; }
+}
+function snapshotDownloadFiles(directory: string): DownloadFileSnapshot {
+  const files: DownloadFileSnapshot = new Map();
+  try {
+    for (const entry of fs.readdirSync(directory)) {
+      const candidate = path.resolve(directory, entry);
+      const identity = downloadFileIdentity(candidate);
+      if (identity) files.set(candidate, identity);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw bridgeTargetError("DOWNLOAD_DIRECTORY_UNAVAILABLE", "the configured download directory cannot be inspected");
   }
-  return direct;
+  return files;
+}
+function resolveDownloadFile(d: DownloadRecord, directory = DOWNLOAD_DIR, initialFiles?: DownloadFileSnapshot, admittedAt = d.beganAt): string {
+  if (!d.path && (!d.filename || path.basename(d.filename) !== d.filename || d.filename === "." || d.filename === "..")) {
+    throw bridgeTargetError("DOWNLOAD_PATH_UNCONFIRMED", "the download did not provide a usable filename or path");
+  }
+  const candidates = d.path ? [d.path] : [path.join(directory, d.filename)];
+  for (const candidate of candidates) {
+    const resolved = path.resolve(candidate);
+    const previous = initialFiles?.get(resolved);
+    // A suggested name is not an exact path when the browser may have renamed
+    // a collision to "name (1)". Never return the pre-existing named file.
+    if (!d.path && previous) throw bridgeTargetError("DOWNLOAD_PATH_AMBIGUOUS", "the suggested download name already existed; an exact completed file path is required");
+    if (previous && downloadFileIdentity(resolved) === previous) continue;
+    try {
+      const stat = fs.statSync(resolved);
+      if (stat.isFile() && stat.size === d.bytes && stat.mtimeMs >= admittedAt - 5) return resolved;
+    } catch { /* a completed event can precede the final rename */ }
+  }
+  throw bridgeTargetError("DOWNLOAD_FILE_UNCONFIRMED", "the named download file is not available yet");
+}
+
+export type Locator = number | string | { selector?: number | string; root?: string; exact?: boolean; nth?: number; strict?: boolean; snapshotId?: string; ref?: number };
+export type DownloadOptions = { timeoutMs?: number; url?: string | RegExp; filename?: string | RegExp; frameId?: string };
+export type ReadTableOptions = { maxRows?: number; maxColumns?: number; maxCellChars?: number; maxChars?: number; includeHidden?: boolean };
+export type FrameSelector = string | { id?: string; url?: string | RegExp; loaderId?: string };
+export type ActionSpec = { type: "click"; selector: Locator } | { type: "fill"; selector: Locator; value: string }
+  | { type: "press"; key: string } | { type: "goto"; url: string };
+export type Expectation = { type: "text"; selector?: Locator; text: string; exact?: boolean }
+  | { type: "url"; url: string | RegExp }
+  | { type: "selector"; selector: Locator; state?: "attached" | "visible" | "hidden" | "detached" }
+  | { type: "response"; url: string | RegExp; status?: number }
+  | ({ type: "download" } & DownloadOptions);
+export type ActionReceipt = { actionAccepted: boolean | null; conditionMatched: boolean; unknown: boolean; evidence: unknown; error?: { code: string; message: string } };
+
+type PageOptions = { browserTransport?: PageTransport; downloadDirectory?: string; injected?: boolean; externalBridge?: boolean; signal?: AbortSignal };
+
+function matching(value: string, pattern?: string | RegExp): boolean {
+  if (pattern === undefined) return true;
+  if (typeof pattern === "string") return value === pattern;
+  pattern.lastIndex = 0;
+  return pattern.test(value);
 }
 
 /* ------------------------------------------------------------------ *
@@ -1009,11 +1089,16 @@ function describeDragTarget(target: DragTarget): string {
 }
 
 export class PageHandle {
-  private cdp: Cdp;
+  private cdp: PageTransport;
+  private readonly sourceTransport: PageTransport;
+  private readonly options: PageOptions;
+  private readonly operationScope = new AsyncLocalStorage<{ deadline: number; controller: AbortController }>();
+  private injectedDownloads: Map<string, DownloadRecord> | null = null;
   private wsUrl: string;
   private knownTargetIds: Set<string>;
   private installed = false;
   private dialogPolicy: DialogPolicy = "auto";
+  private dialogPolicyConfigured = false;
   private lastDialog: { type: string; message: string; at: number } | null = null;
   private netInFlight = 0;
   private lastNetworkAt = Date.now();
@@ -1025,8 +1110,14 @@ export class PageHandle {
 
   private chooser: { backendNodeId?: number; mode?: string } | null = null;
 
-  constructor(cdp: Cdp, wsUrl: string, knownTargetIds: Set<string>) {
-    this.cdp = cdp;
+  constructor(cdp: PageTransport, wsUrl: string, knownTargetIds: Set<string>, options: PageOptions = {}) {
+    this.options = options;
+    this.sourceTransport = cdp;
+    this.cdp = {
+      on: (event, listener) => cdp.on(event, listener),
+      close: () => cdp.close?.(),
+      send: (method, params = {}, timeoutMs) => this.sendToTransport(cdp, method, params, timeoutMs),
+    };
     this.wsUrl = wsUrl;
     this.knownTargetIds = knownTargetIds;
     cdp.on("Page.fileChooserOpened", (p) => {
@@ -1034,6 +1125,9 @@ export class PageHandle {
     });
     cdp.on("Page.javascriptDialogOpening", (p) => {
       this.lastDialog = { type: p.type, message: p.message, at: Date.now() };
+      // An injected handle can be created just to observe a shared tab. Merely
+      // reading it must not accept a prompt belonging to another task/user.
+      if (this.options.injected && !this.dialogPolicyConfigured) return;
       // A beforeunload prompt silently accepted loses the page's unsaved work.
       const accepted = this.dialogPolicy === "auto"
         ? p.type !== "beforeunload"
@@ -1062,6 +1156,14 @@ export class PageHandle {
     };
     cdp.on("Network.loadingFinished", done);
     cdp.on("Network.loadingFailed", done);
+  }
+
+  private async sendToTransport(transport: PageTransport, method: string, params: Record<string, unknown> = {}, timeoutMs?: number): Promise<any> {
+    const scope = this.operationScope.getStore();
+    if (this.options.signal?.aborted || scope?.controller.signal.aborted) throw bridgeTargetError("CANCELLED", "page operation was cancelled");
+    const remaining = scope ? scope.deadline - Date.now() : Infinity;
+    if (remaining <= 0) throw bridgeTargetError("DEADLINE_EXCEEDED", "page operation deadline exceeded");
+    return await transport.send(method, params, Number.isFinite(remaining) ? Math.min(timeoutMs ?? 60_000, Math.max(1, remaining)) : timeoutMs);
   }
 
   private async ensureNetwork(): Promise<void> {
@@ -1109,7 +1211,7 @@ export class PageHandle {
     if (this.installed) {
       // cheap guard: the context may have been replaced by a same-document nav
       const alive = await this.evaluate(
-        `typeof window.__mai !== 'undefined' && globalThis.__rawHelpersVer === ${JSON.stringify(PAGE_HELPERS_VERSION)}`,
+        `typeof window.__mai !== 'undefined' && window.__mai.contractVersion === 2 && globalThis.__rawHelpersVer === ${JSON.stringify(PAGE_HELPERS_VERSION)}`,
       );
       if (alive) return;
       this.installed = false;
@@ -1125,7 +1227,7 @@ export class PageHandle {
       return value;
     }
     const verLiteral = JSON.stringify(PAGE_HELPERS_VERSION);
-    const fused = `(${awaitValue ? 'async ' : ''}() => { if (typeof window.__mai === 'undefined' || globalThis.__rawHelpersVer !== ${verLiteral}) return { __rawNeedHelpers: true }; return { __rawOk: true, value: ${awaitValue ? 'await ' : ''}(${expression}) }; })()`;
+    const fused = `(${awaitValue ? 'async ' : ''}() => { if (typeof window.__mai === 'undefined' || window.__mai.contractVersion !== 2 || globalThis.__rawHelpersVer !== ${verLiteral}) return { __rawNeedHelpers: true }; return { __rawOk: true, value: ${awaitValue ? 'await ' : ''}(${expression}) }; })()`;
     const out = await this.evaluate(fused, timeoutMs);
     if (out && typeof out === "object" && out.__rawOk === true) {
       return out.value;
@@ -1137,9 +1239,9 @@ export class PageHandle {
     return out;
   }
 
-  private async elementBox(selector: number | string, forAction = true) {
+  private async elementBox(selector: Locator, forAction = true) {
     const box = await this.evaluateWithHelpers(
-      `(() => { const el = window.__mai.find(${JSON.stringify(selector)}); return el ? window.__mai.rect(el${forAction ? "" : ", false"}) : null; })()`,
+      `(() => { const el = window.__mai.resolve(${JSON.stringify(selector)}, {strict:true}); return el ? window.__mai.rect(el${forAction ? "" : ", false"}) : null; })()`,
     );
     if (!box) throw new Error(`element not found: ${String(selector)}`);
     return box as { x: number; y: number; w: number; h: number };
@@ -1265,77 +1367,64 @@ export class PageHandle {
   }
 
   close() {
-    this.cdp.close();
-    attached.delete(this.wsUrl);
-    connections.delete(this.cdp);
+    if (!this.options.injected) {
+      this.cdp.close?.();
+      attached.delete(this.wsUrl);
+      for (const connection of connections) if (connection === this.sourceTransport) connections.delete(connection);
+    }
     return "tab handle closed (the tab itself stays open)";
   }
 
   /* ---------------------------- navigation ---------------------------- */
 
-  /**
-   * Resolve on the next load or same-document navigation. The old goto waited
-   * the full 30s for a hash change or an SPA route update, neither of which
-   * fires Page.loadEventFired.
-   */
-  private waitForLoad(timeoutMs: number): { promise: Promise<void>; cancel: () => void } {
-    let finish = () => {};
-    const promise = new Promise<void>((resolve) => {
-      let done = false;
-      const offLoad = this.cdp.on("Page.loadEventFired", end);
-      const offWithin = this.cdp.on("Page.navigatedWithinDocument", end);
-      const timer = setTimeout(end, timeoutMs);
-      function end() {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        offLoad();
-        offWithin();
-        resolve();
-      }
-      finish = end;
-    });
-    return { promise, cancel: () => finish() };
-  }
-
   /** Run an action that navigates, and wait for the resulting document. */
   async waitForNavigation(action: () => Promise<unknown>, opts: { timeoutMs?: number } = {}): Promise<unknown> {
-    const waiter = this.waitForLoad(opts.timeoutMs ?? 30_000);
-    try {
-      const value = await action();
-      await waiter.promise;
-      this.installed = false;
-      return value;
-    } catch (error) {
-      waiter.cancel();
-      throw error;
-    }
+    return await this.withDeadline(opts.timeoutMs ?? 30_000, async () => {
+      const { signal } = this.operationScope.getStore()!.controller;
+      await this.cdp.send("Page.enable");
+      const mainId = (await this.cdp.send("Page.getFrameTree")).frameTree?.frame?.id;
+      if (signal.aborted) throw bridgeTargetError("CANCELLED", "navigation wait was cancelled");
+      // Ignore loads from the previous document and history events from child frames.
+      let committed = false;
+      let settle!: () => void;
+      const loaded = new Promise<void>((resolve) => { settle = resolve; });
+      const listeners: Array<() => void> = [];
+      const cleanup = () => {
+        for (const off of listeners.splice(0)) off();
+        signal.removeEventListener("abort", cleanup);
+        settle();
+      };
+      // A callback can outlive the deadline or never return at all.
+      signal.addEventListener("abort", cleanup, { once: true });
+      try {
+        listeners.push(this.cdp.on("Page.frameNavigated", ({ frame }) => {
+          if (frame && !frame.parentId) committed = true;
+        }));
+        listeners.push(this.cdp.on("Page.loadEventFired", () => { if (committed) settle(); }));
+        listeners.push(this.cdp.on("Page.navigatedWithinDocument", ({ frameId }) => {
+          if (mainId && frameId === mainId) settle();
+        }));
+        const value = await action();
+        await loaded;
+        if (signal.aborted) throw bridgeTargetError("CANCELLED", "navigation wait was cancelled");
+        this.installed = false;
+        return value;
+      } finally { cleanup(); }
+    });
   }
 
   async goto(url: string, timeoutMs = 30_000) {
     const target = normalizeUrl(url);
     this.lastNetworkAt = Date.now();
-    const waiter = this.waitForLoad(timeoutMs);
-    const r = await this.cdp.send("Page.navigate", { url: target }, timeoutMs);
-    if (r.errorText) {
-      waiter.cancel();
-      throw new Error(`navigation failed: ${r.errorText}`);
-    }
-    await waiter.promise;
-    this.installed = false;
+    await this.waitForNavigation(async () => {
+      const r = await this.cdp.send("Page.navigate", { url: target }, timeoutMs);
+      if (r.errorText) throw new Error(`navigation failed: ${r.errorText}`);
+    }, {timeoutMs});
     return this.url();
   }
 
   async reload(timeoutMs = 30_000) {
-    const waiter = this.waitForLoad(timeoutMs);
-    try {
-      await this.cdp.send("Page.reload", {});
-      await waiter.promise;
-    } catch (error) {
-      waiter.cancel();
-      throw error;
-    }
-    this.installed = false;
+    await this.waitForNavigation(() => this.cdp.send("Page.reload", {}), {timeoutMs});
     return this.url();
   }
 
@@ -1354,12 +1443,28 @@ export class PageHandle {
 
   /* ---------------------------- reading ---------------------------- */
 
+  async snapshotData(opts: { scope?: "full" | "viewport"; root?: Locator; max?: number } = {}) {
+    return this.evaluateWithHelpers(`window.__mai.snapshotData(${JSON.stringify(opts)})`);
+  }
+
+  async readTable(selector: Locator, opts: ReadTableOptions = {}) {
+    return this.evaluateWithHelpers(`window.__mai.readTable(${JSON.stringify(selector)}, ${JSON.stringify(opts)})`);
+  }
+
+  async scrollContainer(selector?: Locator, opts: { x?: number; y?: number; dx?: number; dy?: number } = {}) {
+    return this.evaluateWithHelpers(`window.__mai.scrollContainer(${JSON.stringify(selector)}, ${JSON.stringify(opts)})`);
+  }
+
+  async scrollInfo(selector?: Locator) {
+    return this.evaluateWithHelpers(`window.__mai.scrollInfo(${JSON.stringify(selector)})`);
+  }
+
   async snapshot(opts: { scope?: "full" | "viewport"; root?: string; max?: number } = {}): Promise<string> {
     return this.evaluateWithHelpers(`window.__mai.snapshot(${JSON.stringify(opts ?? {})})`);
   }
 
-  text(selector?: string): Promise<string> {
-    if (!selector) {
+  text(selector?: Locator): Promise<string> {
+    if (selector === undefined || selector === null) {
       return this.evaluate("document.body ? document.body.innerText : ''");
     }
     return this.evaluateWithHelpers(
@@ -1367,8 +1472,8 @@ export class PageHandle {
     );
   }
 
-  html(selector?: string): Promise<string> {
-    if (!selector) {
+  html(selector?: Locator): Promise<string> {
+    if (selector === undefined || selector === null) {
       return this.evaluate("document.documentElement.outerHTML");
     }
     return this.evaluateWithHelpers(
@@ -1390,28 +1495,31 @@ export class PageHandle {
   }
 
   /** element description for one locator, or null */
-  async find(selector: string | number) {
+  async find(selector: Locator) {
     return this.evaluateWithHelpers(
       `(() => { const el = window.__mai.find(${JSON.stringify(selector)}); return el ? window.__mai.describe(el) : null; })()`,
     );
   }
 
   /** element descriptions for every match of a locator */
-  async findAll(selector: string | number) {
+  async findAll(selector: Locator) {
     return this.evaluateWithHelpers(`window.__mai.findAll(${JSON.stringify(selector)}).slice(0, 50).map(window.__mai.describe)`);
   }
 
   /** how many elements a locator matches (any locator syntax) */
-  async count(selector: string | number): Promise<number> {
+  async count(selector: Locator): Promise<number> {
     return (await this.evaluateWithHelpers(`window.__mai.findAll(${JSON.stringify(selector)}).length`)) as number;
   }
 
   /* ---------------------------- input ---------------------------- */
 
   async click(
-    selector: number | string,
-    opts: { double?: boolean; button?: "left" | "right" | "middle"; modifiers?: string[] } = {},
+    selector: Locator,
+    opts: { double?: boolean; button?: "left" | "right" | "middle"; modifiers?: string[]; timeoutMs?: number; strict?: boolean } = {},
   ) {
+    if (this.options.injected && this.options.externalBridge !== false) {
+      return await this.cdp.send("Raw.click", { selector, options: opts, helpersVersion: PAGE_HELPERS_VERSION, helpersSource: INSTALL });
+    }
     const box = await this.elementBox(selector);
     const button = opts.button ?? "left";
     const buttons = BUTTON_BITS[button] ?? 1;
@@ -1443,11 +1551,11 @@ export class PageHandle {
     return `clicked ${String(selector)} at ${Math.round(box.x)},${Math.round(box.y)}`;
   }
 
-  dblclick(selector: number | string, opts: { modifiers?: string[] } = {}) {
+  dblclick(selector: Locator, opts: { modifiers?: string[] } = {}) {
     return this.click(selector, { double: true, modifiers: opts.modifiers });
   }
 
-  async hover(selector: number | string, opts: { steps?: number; delay?: number } = {}) {
+  async hover(selector: Locator, opts: { steps?: number; delay?: number } = {}) {
     const box = await this.elementBox(selector);
     await this.mouseMove(box.x, box.y, opts);
     return `hovered ${String(selector)}`;
@@ -1455,7 +1563,7 @@ export class PageHandle {
 
   private async resolveDragPoint(target: DragTarget): Promise<DragPoint> {
     if (isDragPoint(target)) return { x: Number(target.x), y: Number(target.y) };
-    const box = await this.elementBox(target as number | string);
+    const box = await this.elementBox(target as Locator);
     return { x: box.x, y: box.y };
   }
 
@@ -1564,7 +1672,7 @@ export class PageHandle {
    * which strategy actually ran, so a no-op is never mistaken for a write.
    */
   async setValue(
-    selector: number | string,
+    selector: Locator,
     value: string,
     opts: { append?: boolean; notifyChange?: boolean } = {},
   ) {
@@ -1578,13 +1686,13 @@ export class PageHandle {
     return { strategy: res.strategy, length: res.length ?? String(value).length };
   }
 
-  async fill(selector: number | string, value: string, opts: { clearFirst?: boolean } = {}) {
+  async fill(selector: Locator, value: string, opts: { clearFirst?: boolean } = {}) {
     const res = await this.setValue(selector, value, { append: opts.clearFirst === false });
     return `filled ${String(selector)} with "${String(value).slice(0, 60)}" via ${res.strategy}`;
   }
 
   /** keeps the old name working */
-  type(selector: number | string, value: string) {
+  type(selector: Locator, value: string) {
     return this.fill(selector, value);
   }
 
@@ -1627,12 +1735,12 @@ export class PageHandle {
   }
 
   async selectOption(
-    selector: number | string,
+    selector: Locator,
     value: string | { value?: string; label?: string; index?: number },
   ) {
     const wanted = typeof value === "object" && value !== null ? value : { value: String(value) };
     const res = await this.evaluateWithHelpers(`(() => {
-      const el = window.__mai.find(${JSON.stringify(selector)});
+      const el = window.__mai.find(${JSON.stringify(selector)}, {strict:true});
       if (!el || el.tagName !== 'SELECT') return { error: 'element not found or not a select' };
       const wanted = ${JSON.stringify(wanted)};
       const options = [...el.options];
@@ -1650,7 +1758,7 @@ export class PageHandle {
     return `selected "${res.value}"`;
   }
 
-  async setInputFiles(selector: number | string, files: string | string[]) {
+  async setInputFiles(selector: Locator, files: string | string[]) {
     const list = (Array.isArray(files) ? files : [files]).map((f) => path.resolve(f));
     for (const f of list) {
       if (!fs.existsSync(f)) throw new Error(`file not found: ${f}`);
@@ -1658,20 +1766,22 @@ export class PageHandle {
     await this.ensureHelpers();
     await this.cdp.send("DOM.enable").catch(() => {});
     // Resolve through the same locator engine as every other method, then
-    // turn the JS object into a DOM node. The old DOM.querySelector path only
-    // understood CSS and pulled the entire document for every upload.
+    // describe its backend node directly. DOM.requestNode depends on a
+    // frontend document mirror and can return nodeId=0 before DOM.getDocument.
     const evaluated = await this.cdp.send("Runtime.evaluate", {
-      expression: `window.__mai.find(${JSON.stringify(selector)})`,
+      expression: `window.__mai.find(${JSON.stringify(selector)}, {strict:true})`,
       returnByValue: false,
       objectGroup: "raw-file-input",
       userGesture: true,
     });
+    if (evaluated?.exceptionDetails) throw new Error(evaluated.exceptionDetails.exception?.description ?? evaluated.exceptionDetails.text ?? "file input resolution failed");
     const objectId = evaluated?.result?.objectId;
     if (!objectId) throw new Error(`element not found: ${String(selector)}`);
     try {
-      const { nodeId } = await this.cdp.send("DOM.requestNode", { objectId });
-      if (!nodeId) throw new Error(`element not found: ${String(selector)}`);
-      await this.cdp.send("DOM.setFileInputFiles", { nodeId, files: list });
+      const { node } = await this.cdp.send("DOM.describeNode", { objectId });
+      const backendNodeId = node?.backendNodeId;
+      if (!Number.isInteger(backendNodeId) || backendNodeId <= 0) throw new Error(`element not found: ${String(selector)}`);
+      await this.cdp.send("DOM.setFileInputFiles", { backendNodeId, files: list });
     } finally {
       await this.cdp.send("Runtime.releaseObject", { objectId }).catch(() => {});
     }
@@ -1680,13 +1790,19 @@ export class PageHandle {
 
   /* ---------------------------- waiting ---------------------------- */
 
-  sleep(ms: number) {
-    return new Promise((r) => setTimeout(r, ms));
+  sleep(ms: number): Promise<void> {
+    const signal = this.operationScope.getStore()?.controller.signal ?? this.options.signal;
+    if (signal?.aborted) return Promise.reject(bridgeTargetError("CANCELLED", "page operation was cancelled"));
+    return new Promise((resolve, reject) => {
+      const abort = () => { clearTimeout(timer); reject(bridgeTargetError("CANCELLED", "page operation was cancelled")); };
+      const timer = setTimeout(() => { signal?.removeEventListener("abort", abort); resolve(); }, Math.max(0, ms));
+      signal?.addEventListener("abort", abort, { once: true });
+    });
   }
 
-  async waitForSelector(selector: string, opts: { timeout?: number; state?: "attached" | "visible" | "hidden" | "detached" } = {}) {
+  async waitForSelector(selector: Locator, opts: { timeout?: number; timeoutMs?: number; state?: "attached" | "visible" | "hidden" | "detached" } = {}) {
     const state = opts.state ?? "visible";
-    const deadline = Date.now() + (opts.timeout ?? 15_000);
+    const deadline = Date.now() + (opts.timeoutMs ?? opts.timeout ?? 15_000);
     let delay = 25;
     while (Date.now() < deadline) {
       const ok = await this.evaluateWithHelpers(`(() => {
@@ -1710,53 +1826,36 @@ export class PageHandle {
    * headers and resource type instead of being serialised into the page.
    */
   async waitForResponse(
-    predicate:
-      | string
-      | RegExp
-      | ((response: { url: string; status: number; mimeType?: string; resourceType?: string; headers?: Record<string, string>; requestId?: string }) => boolean),
+    predicate: string | RegExp | ((response: { url: string; status: number; mimeType?: string; resourceType?: string; headers?: Record<string, string>; requestId?: string }) => boolean | Promise<boolean>),
     opts: { timeout?: number; resourceType?: string; status?: number } = {},
   ) {
     const timeout = opts.timeout ?? 30_000;
-    const wantedType = opts.resourceType?.toLowerCase();
-    await this.ensureNetwork();
-    return await new Promise<string>((resolve, reject) => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      let off: (() => void) | undefined;
-      const stop = () => {
-        if (timer !== undefined) clearTimeout(timer);
-        if (off) off();
-      };
-      off = this.cdp.on("Network.responseReceived", (p: any) => {
-        const response = {
-          url: String(p?.response?.url ?? ""),
-          status: Number(p?.response?.status ?? 0),
-          mimeType: p?.response?.mimeType as string | undefined,
-          resourceType: p?.type as string | undefined,
-          headers: p?.response?.headers as Record<string, string> | undefined,
-          requestId: p?.requestId as string | undefined,
-        };
-        if (wantedType && String(response.resourceType ?? "").toLowerCase() !== wantedType) return;
-        if (opts.status !== undefined && response.status !== opts.status) return;
-        let hit = false;
-        try {
-          hit = typeof predicate === "function"
-            ? predicate(response)
-            : predicate instanceof RegExp
-              ? predicate.test(response.url)
-              : response.url.includes(String(predicate));
-        } catch (error) {
-          stop();
-          reject(error instanceof Error ? error : new Error(String(error)));
-          return;
-        }
-        if (!hit) return;
-        stop();
-        resolve(`${response.status} ${response.url}`);
+    return await this.withDeadline(timeout, async () => {
+      await this.ensureNetwork();
+      return await new Promise<string>((resolve, reject) => {
+        let settled = false;
+        const signal = this.operationScope.getStore()?.controller.signal;
+        if (signal?.aborted) { reject(bridgeTargetError("CANCELLED", "response wait was cancelled")); return; }
+        let off = () => {};
+        const stop = () => { settled = true; off(); signal?.removeEventListener("abort", abort); };
+        const abort = () => { stop(); reject(bridgeTargetError("CANCELLED", "response wait was cancelled")); };
+        signal?.addEventListener("abort", abort, { once: true });
+        off = this.cdp.on("Network.responseReceived", (event: any) => {
+          void (async () => {
+            const response = {
+              url: String(event?.response?.url ?? ""), status: Number(event?.response?.status ?? 0),
+              mimeType: event?.response?.mimeType as string | undefined, resourceType: event?.type as string | undefined,
+              headers: event?.response?.headers as Record<string, string> | undefined, requestId: event?.requestId as string | undefined,
+            };
+            if (opts.resourceType && String(response.resourceType ?? "").toLowerCase() !== opts.resourceType.toLowerCase()) return;
+            if (opts.status !== undefined && response.status !== opts.status) return;
+            const accepted = typeof predicate === "function" ? await predicate(response)
+              : predicate instanceof RegExp ? matching(response.url, predicate) : response.url.includes(predicate);
+            if (!accepted || settled) return;
+            stop(); resolve(response.status + " " + response.url);
+          })().catch((error) => { if (!settled) { stop(); reject(error); } });
+        });
       });
-      timer = setTimeout(() => {
-        stop();
-        reject(new Error(`timed out after ${timeout}ms waiting for a matching response`));
-      }, timeout);
     });
   }
 
@@ -1956,53 +2055,200 @@ export class PageHandle {
 
   /* ---------------------------- downloads ---------------------------- */
 
+  private async withDeadline<T>(timeoutMs: number, run: () => Promise<T>): Promise<T> {
+    const parent = this.operationScope.getStore();
+    if (this.options.signal?.aborted || parent?.controller.signal.aborted) throw bridgeTargetError("CANCELLED", "page operation was cancelled");
+    const deadline = Math.min(parent?.deadline ?? Infinity, Date.now() + Math.max(1, timeoutMs));
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    this.options.signal?.addEventListener("abort", abort, { once: true });
+    parent?.controller.signal.addEventListener("abort", abort, { once: true });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await this.operationScope.run({ deadline, controller }, () => Promise.race([
+        Promise.resolve().then(run),
+        new Promise<never>((_resolve, reject) => {
+          const fail = () => reject(bridgeTargetError("CANCELLED", "page operation was cancelled"));
+          controller.signal.addEventListener("abort", fail, { once: true });
+          timer = setTimeout(() => {
+            reject(bridgeTargetError("DEADLINE_EXCEEDED", "page operation deadline exceeded"));
+            controller.abort();
+          }, Math.max(1, deadline - Date.now()));
+        }),
+      ]));
+    } finally {
+      clearTimeout(timer);
+      this.options.signal?.removeEventListener("abort", abort);
+      parent?.controller.signal.removeEventListener("abort", abort);
+      controller.abort();
+    }
+  }
+
+  private async downloadRecords(): Promise<Map<string, DownloadRecord>> {
+    if (!this.options.injected) { await ensureBrowserCdp(); return downloads; }
+    if (this.injectedDownloads) return this.injectedDownloads;
+    const transport = this.options.browserTransport;
+    if (!transport) throw bridgeTargetError("CAPABILITY_UNSUPPORTED", "download events require the supplied browser transport");
+    const records = new Map<string, DownloadRecord>();
+    this.injectedDownloads = records;
+    const begin = (event: any, sourceTarget?: string) => {
+      if (event?.guid === undefined) return;
+      const guid = String(event.guid);
+      const previous = records.get(guid);
+      const targetId = sourceTarget ?? (event.targetId === undefined ? undefined : String(event.targetId));
+      const frameId = event.frameId === undefined ? undefined : String(event.frameId);
+      records.set(guid, {
+        guid, beganAt: previous?.beganAt ?? Date.now(), url: event.url ?? previous?.url ?? "",
+        filename: event.suggestedFilename ?? previous?.filename ?? "download",
+        frameId: frameId ?? previous?.frameId,
+        targetId: targetId ?? previous?.targetId,
+        state: previous?.state ?? "inProgress", bytes: previous?.bytes ?? 0, done: previous?.done ?? false,
+        path: previous?.path,
+      });
+    };
+    const progress = (event: any) => {
+      const record = records.get(String(event.guid));
+      if (!record) return; // Missing begin cannot establish ownership or a file identity.
+      record.state = event.state ?? record.state;
+      record.bytes = event.receivedBytes ?? record.bytes;
+      if (event.filePath) record.path = event.filePath;
+      if (event.state === "completed" || event.state === "canceled") record.done = true;
+    };
+    transport.on("Browser.downloadWillBegin", (event) => begin(event));
+    transport.on("Browser.downloadProgress", progress);
+    // Page events travel on the already fixed tab transport. Their CDP GUID
+    // and frameId are preserved; the profile-wide chrome.downloads facade's
+    // numeric IDs are never correlated by time, URL or filename guesses.
+    this.cdp.on("Page.downloadWillBegin", (event) => begin(event, this.targetId()));
+    this.cdp.on("Page.downloadProgress", progress);
+    // The bridge uses this to subscribe; direct CDP receives no profile setting change here.
+    if (this.options.externalBridge !== false) await this.sendToTransport(transport, "Browser.setDownloadBehavior", { eventsEnabled: true });
+    return records;
+  }
+
   async downloads() {
-    await ensureBrowserCdp();
-    return [...downloads.values()].map((d) => ({
-      id: d.guid,
-      url: d.url,
-      filename: d.filename,
-      state: d.state,
-      bytes: d.bytes,
-      path: d.done ? resolveDownloadFile(d) : undefined,
+    const records = await this.downloadRecords();
+    const frameIds = await this.ownFrameIds();
+    return [...records.values()].filter((d) => d.targetId === this.targetId() || (d.frameId && frameIds.has(d.frameId))).map((d) => ({
+      id: d.guid, url: d.url, filename: d.filename, frameId: d.frameId, targetId: d.targetId,
+      state: d.state, bytes: d.bytes,
+      path: d.done && d.state === "completed" ? resolveDownloadFile(d, this.options.downloadDirectory) : undefined,
     }));
   }
 
-  /**
-   * Wait for a download started after this call to finish, then return its
-   * path. Prefer the action form: it arms the browser-level listener before
-   * the click, so a fast download cannot start before the events are wired up.
-   *
-   *   await page.waitForDownload(() => page.click("#export"))
-   */
-  async waitForDownload(
-    actionOrOpts: (() => Promise<unknown>) | { timeoutMs?: number } = {},
-    maybeOpts: { timeoutMs?: number } = {},
-  ) {
-    await ensureBrowserCdp();
+  private async ownFrameIds(): Promise<Set<string>> {
+    const { frameTree } = await this.cdp.send("Page.getFrameTree");
+    const ids = new Set<string>();
+    const visit = (node: any) => {
+      if (!node?.frame?.id) return;
+      ids.add(String(node.frame.id));
+      for (const child of node.childFrames ?? []) visit(child);
+    };
+    visit(frameTree);
+    return ids;
+  }
+
+  /** Arm before the action, and match only this tab's frames plus explicit filters. */
+  async waitForDownload(actionOrOpts: (() => Promise<unknown>) | DownloadOptions = {}, maybeOpts: DownloadOptions = {}) {
     const action = typeof actionOrOpts === "function" ? actionOrOpts : undefined;
     const opts = typeof actionOrOpts === "function" ? maybeOpts : actionOrOpts;
-    const before = new Set(downloads.keys());
-    if (action) await action();
-    const deadline = Date.now() + (opts.timeoutMs ?? 60_000);
-    while (Date.now() < deadline) {
-      const fresh = [...downloads.values()].filter((d) => !before.has(d.guid));
-      const done = fresh.find((d) => d.done);
-      if (done) {
-        const file = resolveDownloadFile(done);
-        if (done.state === "canceled") throw new Error(`download of ${done.filename} was canceled`);
-        return { id: done.guid, path: file, filename: path.basename(file), bytes: done.bytes, url: done.url };
+    let lastProblem: Error | undefined;
+    return await this.withDeadline(opts.timeoutMs ?? 60_000, async () => {
+      const records = await this.downloadRecords();
+      const frameIds = await this.ownFrameIds();
+      if (opts.frameId && !frameIds.has(opts.frameId)) throw bridgeTargetError("FRAME_NOT_FOUND", "the requested download frame is not in this tab");
+      const before = new Set(records.keys());
+      const admittedAt = Date.now();
+      const initialFiles = snapshotDownloadFiles(this.options.downloadDirectory ?? DOWNLOAD_DIR);
+      if (action) await action();
+      for (;;) {
+        const fresh = [...records.values()].filter((d) => !before.has(d.guid) && matching(d.url, opts.url) && matching(d.filename, opts.filename));
+        const candidates = fresh.filter((d) =>
+          opts.frameId ? d.frameId === opts.frameId : d.targetId === this.targetId() || Boolean(d.frameId && frameIds.has(d.frameId)));
+        if (candidates.length > 1) throw bridgeTargetError("DOWNLOAD_AMBIGUOUS", "multiple downloads match this tab and filters; specify URL, filename or frameId");
+        if (candidates.length) lastProblem = undefined;
+        const done = candidates[0];
+        if (done?.done) {
+          if (done.state === "canceled") throw bridgeTargetError("DOWNLOAD_CANCELLED", "the matching download was cancelled");
+          try {
+            const file = resolveDownloadFile(done, this.options.downloadDirectory, initialFiles, admittedAt);
+            return { id: done.guid, path: file, filename: path.basename(file), bytes: done.bytes, url: done.url, frameId: done.frameId, targetId: this.targetId() };
+          } catch (error) {
+            if ((error as { code?: string }).code !== "DOWNLOAD_FILE_UNCONFIRMED") throw error;
+            lastProblem = error as Error;
+          }
+        }
+        if (!candidates.length && fresh.some((d) => d.done && !d.frameId && !d.targetId)) {
+          lastProblem = bridgeTargetError("DOWNLOAD_ATTRIBUTION_UNKNOWN", "download events lack the originating tab/frame; update the bridge before claiming this file");
+        }
+        await this.sleep(25);
       }
-      await new Promise((r) => setTimeout(r, 200));
-    }
-    const seen = [...downloads.values()].map((d) => `${d.filename}:${d.state}`);
-    let files: string[] = [];
+    }).catch((error) => {
+      if ((error as { code?: string }).code === "DEADLINE_EXCEEDED" && lastProblem) throw lastProblem;
+      throw error;
+    });
+  }
+
+  /** Run one action and verify a declared browser observation; never replay the action. */
+  async perform(action: ActionSpec, opts: { expect: Expectation; timeoutMs?: number }): Promise<ActionReceipt> {
+    let actionAccepted: boolean | null = false;
+    let actionStarted = false;
     try {
-      files = fs.readdirSync(DOWNLOAD_DIR).slice(0, 20);
-    } catch {
-      /* directory may not exist */
+      if (!opts?.expect || !["click", "fill", "press", "goto"].includes(action?.type)) throw bridgeTargetError("INVALID_ACTION", "a supported action and expectation are required");
+      return await this.withDeadline(opts.timeoutMs ?? 30_000, async () => {
+        const runAction = async () => {
+          actionStarted = true;
+          actionAccepted = null;
+          if (action.type === "click") await this.click(action.selector);
+          else if (action.type === "fill") await this.fill(action.selector, action.value);
+          else if (action.type === "press") await this.press(action.key);
+          else await this.goto(action.url);
+          actionAccepted = true;
+        };
+        const expectation = opts.expect;
+        let evidence: unknown;
+        if (expectation.type === "download") {
+          evidence = await this.waitForDownload(runAction, { ...expectation, timeoutMs: opts.timeoutMs ?? expectation.timeoutMs ?? 30_000 });
+        } else if (expectation.type === "response") {
+          await this.ensureNetwork();
+          let response: unknown;
+          const off = this.cdp.on("Network.responseReceived", (event) => {
+            const info = event.response;
+            if (info && matching(String(info.url ?? ""), expectation.url) && (expectation.status === undefined || info.status === expectation.status)) {
+              response = { requestId: event.requestId, url: info.url, status: info.status, mimeType: info.mimeType };
+            }
+          });
+          try {
+            await runAction();
+            while (!response) { await this.sleep(25); await this.cdp.send("Runtime.evaluate", { expression: "true", returnByValue: true }); }
+            evidence = response;
+          } finally { off(); }
+        } else {
+          if (!["text", "url", "selector"].includes(expectation.type)) throw bridgeTargetError("INVALID_EXPECTATION", "unsupported expectation type");
+          await runAction();
+          for (;;) {
+            if (expectation.type === "url") {
+              const url = await this.url();
+              if (matching(url, expectation.url)) { evidence = { url }; break; }
+            } else if (expectation.type === "text") {
+              const text = await this.text(expectation.selector);
+              if (expectation.exact ? text === expectation.text : text.includes(expectation.text)) { evidence = { text: truncate(text, 6000), selector: expectation.selector }; break; }
+            } else if (expectation.type === "selector") {
+              const found = await this.find(expectation.selector);
+              const state = expectation.state ?? "visible";
+              const matched = state === "attached" ? Boolean(found) : state === "detached" ? !found : state === "hidden" ? !found || !found.visible : Boolean(found?.visible);
+              if (matched) { evidence = { selector: expectation.selector, state }; break; }
+            }
+            await this.sleep(25);
+          }
+        }
+        return { actionAccepted, conditionMatched: true, unknown: false, evidence };
+      });
+    } catch (error) {
+      const failure = error as Error & { code?: string };
+      return { actionAccepted, conditionMatched: false, unknown: actionStarted, evidence: null,
+        error: { code: failure.code ?? "ACTION_OR_CONDITION_FAILED", message: failure.message } };
     }
-    throw new Error(`no download finished in time (records=${JSON.stringify(seen)}, files=${JSON.stringify(files)})`);
   }
 
   /**
@@ -2044,9 +2290,24 @@ export class PageHandle {
     return handoffHook(message, timeoutMs);
   }
 
+  /** Pause writes to this exact tab while the person completes a manual step. */
+  pause(reason = "manual handoff") {
+    return this.browserCdpSend("Raw.pause", { tabId: Number(this.targetId()), reason, scope: "tab" });
+  }
+
+  controlState(opts: { resumeToken?: string; observe?: boolean } = {}) {
+    return this.browserCdpSend("Raw.controlState", { tabId: Number(this.targetId()), resumeToken: opts.resumeToken, observe: opts.observe });
+  }
+
+  resume(resumeToken: string, observationId: string) {
+    return this.browserCdpSend("Raw.resume", { tabId: Number(this.targetId()), resumeToken, observationId });
+  }
+
   /* ---------------------------- dialogs ---------------------------- */
 
   setDialogPolicy(policy: DialogPolicy) {
+    if (!["auto", "accept", "dismiss"].includes(policy)) throw bridgeTargetError("INVALID_DIALOG_POLICY", "expected auto, accept or dismiss");
+    this.dialogPolicyConfigured = true;
     this.dialogPolicy = policy;
     return `dialogs will use policy ${policy}`;
   }
@@ -2122,7 +2383,7 @@ export class PageHandle {
    * ---------------------------------------------------------- */
 
   private async bridgeOnly(method: string, params: Record<string, unknown> = {}): Promise<any> {
-    if (!EXTERNAL_BRIDGE) {
+    if (!(this.options.externalBridge ?? EXTERNAL_BRIDGE)) {
       throw new Error(
         `${method} needs the browser extension bridge. Start the bridge host and set RAW_BROWSER_EXTERNAL_BRIDGE=1 — plain CDP has no equivalent.`,
       );
@@ -2244,7 +2505,7 @@ export class PageHandle {
 
   /** cancel a download by the id reported by page.downloads() */
   async cancelDownload(id: number | string) {
-    if (EXTERNAL_BRIDGE) return await this.bridgeOnly("Raw.cancelDownload", { id });
+    if (this.options.externalBridge ?? EXTERNAL_BRIDGE) return await this.bridgeOnly("Raw.cancelDownload", { id });
     const cdp = await ensureBrowserCdp();
     return await cdp.send("Browser.cancelDownload", { guid: String(id) });
   }
@@ -2256,7 +2517,7 @@ export class PageHandle {
 
   /** every frame in a tab, including cross-origin iframes, with its URL */
   async frames(opts: { tabId?: number } = {}) {
-    if (EXTERNAL_BRIDGE) {
+    if (EXTERNAL_BRIDGE && !this.options.injected) {
       const tabId = opts.tabId ?? Number(this.targetId());
       return await this.bridgeOnly("Raw.frames", { tabId });
     }
@@ -2276,6 +2537,92 @@ export class PageHandle {
     };
     if (frameTree) visit(frameTree, null);
     return out;
+  }
+
+  /** Select an exact CDP frame ID or URL; ambiguity and OOPIF capability failures are explicit. */
+  async frame(selector: FrameSelector): Promise<FrameHandle> {
+    const frames = await this.frameTreeRecords();
+    const selectedId = typeof selector === "object" ? selector.id : undefined;
+    const knownId = selectedId === undefined ? undefined : frames.find((item) => item.id === selectedId);
+    if (knownId && typeof selector === "object" && (
+      (selector.url !== undefined && !matching(knownId.url, selector.url)) ||
+      (selector.loaderId !== undefined && knownId.loaderId !== selector.loaderId)
+    )) throw bridgeTargetError("FRAME_NAVIGATED", "the selected frame document changed; select it again before continuing");
+    const selected = frames.filter((item) => typeof selector === "string"
+      ? item.id === selector || item.url === selector
+      : (selector.id !== undefined || selector.url !== undefined) &&
+        (selector.id === undefined || item.id === selector.id) &&
+        (selector.url === undefined || matching(item.url, selector.url)) &&
+        (selector.loaderId === undefined || item.loaderId === selector.loaderId));
+    if (selected.length !== 1) throw bridgeTargetError(selected.length ? "FRAME_AMBIGUOUS" : "FRAME_NOT_FOUND", "select exactly one frame by its ID or URL");
+    return new FrameHandle(this, selected[0].id, selected[0].url, selected[0].loaderId);
+  }
+
+  private async frameTreeRecords(): Promise<Array<{ id: string; url: string; parentId?: string; loaderId?: string }>> {
+    const { frameTree } = await this.cdp.send("Page.getFrameTree");
+    const frames: Array<{ id: string; url: string; parentId?: string; loaderId?: string }> = [];
+    const visit = (node: any) => {
+      if (!node?.frame?.id) return;
+      frames.push({ id: String(node.frame.id), url: String(node.frame.url ?? ""), parentId: node.frame.parentId,
+        loaderId: node.frame.loaderId === undefined ? undefined : String(node.frame.loaderId) });
+      for (const child of node.childFrames ?? []) visit(child);
+    };
+    visit(frameTree);
+    return frames;
+  }
+
+  /** Internal frame RPC used by FrameHandle; every call rechecks the frame identity. */
+  async evaluateFrame(frameId: string, expectedUrl: string, expression: string, returnByValue = true, expectedLoaderId?: string): Promise<any> {
+    const frame = (await this.frameTreeRecords()).find((item) => item.id === frameId);
+    if (!frame) throw bridgeTargetError("FRAME_NOT_FOUND", "the selected frame was removed");
+    if (frame.url !== expectedUrl || (expectedLoaderId !== undefined && frame.loaderId !== expectedLoaderId)) {
+      throw bridgeTargetError("FRAME_NAVIGATED", "the selected frame document changed; select it again before continuing");
+    }
+    let executionContextId: number;
+    try {
+      ({ executionContextId } = await this.cdp.send("Page.createIsolatedWorld", { frameId, worldName: "raw-frame-operations-v1" }));
+    } catch {
+      throw bridgeTargetError("FRAME_CONTEXT_UNAVAILABLE", "the selected frame has no execution context on this transport; OOPIF routing is not available");
+    }
+    if (!Number.isInteger(executionContextId)) throw bridgeTargetError("FRAME_CONTEXT_UNAVAILABLE", "the selected frame has no execution context on this transport");
+    const currentFrame = (await this.frameTreeRecords()).find((item) => item.id === frameId);
+    if (!currentFrame) throw bridgeTargetError("FRAME_NOT_FOUND", "the selected frame was removed");
+    if (currentFrame.url !== expectedUrl || (expectedLoaderId !== undefined && currentFrame.loaderId !== expectedLoaderId)) {
+      throw bridgeTargetError("FRAME_NAVIGATED", "the selected frame document changed while selecting its execution context");
+    }
+    const result = await this.cdp.send("Runtime.evaluate", {
+      expression: "(async () => { " + INSTALL + "; return (" + expression + "); })()",
+      contextId: executionContextId, returnByValue, awaitPromise: true, userGesture: true,
+    });
+    if (result.exceptionDetails) throw bridgeTargetError("FRAME_EVALUATION_FAILED", result.exceptionDetails.exception?.description ?? result.exceptionDetails.text ?? "frame evaluation failed");
+    if (returnByValue) return result.result?.value;
+    return result.result;
+  }
+
+  async clickFrame(frameId: string, expectedUrl: string, selector: Locator, expectedLoaderId?: string): Promise<unknown> {
+    if (this.options.injected && this.options.externalBridge !== false) {
+      throw bridgeTargetError("FRAME_ACTION_UNSUPPORTED", "trusted background frame clicks require a frame-aware extension bridge; use frame read/fill or the direct runtime");
+    }
+    const observed = await this.evaluateFrame(frameId, expectedUrl,
+      `window.__mai.actionability(${JSON.stringify(selector)}, {strict:true})`, true, expectedLoaderId);
+    if (!observed?.ok) throw bridgeTargetError(observed?.code ?? "ELEMENT_NOT_ACTIONABLE", "frame element is not actionable");
+    const object = await this.evaluateFrame(frameId, expectedUrl, `window.__mai.resolve(${JSON.stringify(selector)}, {strict:true})`, false, expectedLoaderId);
+    if (!object?.objectId) throw bridgeTargetError("ELEMENT_NOT_FOUND", "frame element is unavailable");
+    try {
+      const { quads } = await this.cdp.send("DOM.getContentQuads", { objectId: object.objectId });
+      const quad: number[] | undefined = quads?.[0];
+      if (!quad || quad.length !== 8) throw bridgeTargetError("FRAME_GEOMETRY_UNAVAILABLE", "frame target has no viewport quadrilateral");
+      const x = (quad[0] + quad[2] + quad[4] + quad[6]) / 4;
+      const y = (quad[1] + quad[3] + quad[5] + quad[7]) / 4;
+      const hit = await this.cdp.send("DOM.getNodeForLocation", { x: Math.round(x), y: Math.round(y), includeUserAgentShadowDOM: true });
+      if (hit.frameId !== frameId) throw bridgeTargetError("ELEMENT_OCCLUDED", "another frame or overlay covers the requested frame target");
+      // Recheck identity after geometry resolution, before the one input sequence.
+      await this.evaluateFrame(frameId, expectedUrl, "true", true, expectedLoaderId);
+      await this.mouseMove(x, y);
+      await this.mouseDown(x, y);
+      await this.mouseUp(x, y);
+      return { clicked: selector, frameId, at: { x, y } };
+    } finally { await this.cdp.send("Runtime.releaseObject", { objectId: object.objectId }).catch(() => {}); }
   }
 
   /**
@@ -2332,6 +2679,10 @@ export class PageHandle {
 
   /** raw browser-level CDP escape hatch (Target.*, Browser.*, or a session command) */
   async browserCdpSend(method: string, params: Record<string, unknown> = {}): Promise<any> {
+    if (this.options.injected) {
+      if (!this.options.browserTransport) throw bridgeTargetError("CAPABILITY_UNSUPPORTED", "browser operation requires the supplied browser transport");
+      return await this.sendToTransport(this.options.browserTransport, method, params);
+    }
     return (await ensureBrowserCdp()).send(method, params);
   }
 }
@@ -2342,6 +2693,41 @@ export class PageHandle {
 
 type Session = { cdp: Cdp; page: PageHandle };
 let session: Session | null = null;
+
+/** An explicit, immutable frame selection. It never redirects operations to the main document. */
+export class FrameHandle {
+  private page: PageHandle;
+  readonly id: string;
+  readonly url: string;
+  /** Absent only when this transport cannot expose same-URL document identity. */
+  readonly loaderId?: string;
+  constructor(page: PageHandle, id: string, url: string, loaderId?: string) { this.page = page; this.id = id; this.url = url; this.loaderId = loaderId; }
+  eval(expression: string) { return this.page.evaluateFrame(this.id, this.url, expression, true, this.loaderId); }
+  snapshot(opts: { scope?: "full" | "viewport"; root?: Locator; max?: number } = {}) {
+    return this.eval(`window.__mai.snapshot(${JSON.stringify(opts)})`);
+  }
+  snapshotData(opts: { scope?: "full" | "viewport"; root?: Locator; max?: number } = {}) {
+    return this.eval(`window.__mai.snapshotData(${JSON.stringify(opts)})`);
+  }
+  text(selector?: Locator) {
+    return this.eval(selector === undefined ? "document.body?.innerText ?? ''" : `(() => { const el=window.__mai.find(${JSON.stringify(selector)}); return el?.innerText ?? el?.textContent ?? ''; })()`);
+  }
+  html(selector?: Locator) {
+    return this.eval(selector === undefined ? "document.documentElement.outerHTML" : `window.__mai.find(${JSON.stringify(selector)})?.outerHTML ?? ''`);
+  }
+  click(selector: Locator) { return this.page.clickFrame(this.id, this.url, selector, this.loaderId); }
+  async fill(selector: Locator, value: string) {
+    const result = await this.eval(`window.__mai.setValue(${JSON.stringify(selector)}, ${JSON.stringify(value)})`);
+    if (!result?.ok) throw bridgeTargetError("FRAME_INPUT_FAILED", result?.detail ?? "frame input could not be confirmed");
+    return result;
+  }
+  readTable(selector: Locator, opts: ReadTableOptions = {}) {
+    return this.eval(`window.__mai.readTable(${JSON.stringify(selector)}, ${JSON.stringify(opts)})`);
+  }
+  scrollContainer(selector?: Locator, opts: { dx?: number; dy?: number } = {}) {
+    return this.eval(`window.__mai.scrollContainer(${JSON.stringify(selector)}, ${JSON.stringify(opts)})`);
+  }
+}
 
 async function ensureSession(): Promise<Session> {
   if (session && !session.cdp.closed) return session;

@@ -226,8 +226,14 @@ const script = `
   await page.eval("setTimeout(()=>document.body.insertAdjacentHTML('beforeend','<button id=mutated>Later</button>'),30); void 0");
   await page.waitForMutation('#mutated', { timeout: 2000 });
   await page.eval(${JSON.stringify(`document.body.insertAdjacentHTML('beforeend','<div id="many"></div>'); document.querySelector('#many').innerHTML = Array.from({length:1200},(_,i)=>'<button>Item '+i+'</button>').join(''); void 0`)});
-  const large = await page.snapshot({ root: '#many', max: 2000 });
-  if (!large.includes('[1199] button "Item 1199"')) throw new Error('large DOM snapshot truncated unexpectedly');
+  // References belong to the document, not to this list or this snapshot.
+  const large = await page.snapshotData({ root: '#many', max: 2000 });
+  if (large.truncated || large.elements.length !== 1200 ||
+      new Set(large.elements.map(el => el.index)).size !== 1200 ||
+      !large.elements.every((el, i) => el.tag === 'button' && el.label === 'Item ' + i) ||
+      !large.snapshot.includes('[' + large.elements.at(-1).index + '] button "Item 1199"')) {
+    throw new Error('large DOM snapshot missing, duplicated or reordered elements');
+  }
   await page.eval("document.querySelector('#many').remove(); void 0");
   // P0: exact -32000 missing-context error must NEVER replay fill/select/setValue even after side effects ran.
   await page.eval("window.__sideEffects = 0; document.querySelector('#name').addEventListener('input', () => window.__sideEffects++); document.querySelector('#choice').addEventListener('change', () => window.__sideEffects++); void 0");

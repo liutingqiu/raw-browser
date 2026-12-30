@@ -105,6 +105,10 @@ function createTabVm(tab, onSideEffect = () => {}) {
     set value(v) { onSideEffect("select"); this._value = v; },
     dispatchEvent() {},
   };
+  const find = (selector) => {
+    const sel = selector && typeof selector === 'object' ? selector.selector ?? selector.ref : selector;
+    return sel === '#select' ? selectEl : genericEl;
+  };
   const ctx = {
     location: { href: tab.url },
     document: {
@@ -114,6 +118,7 @@ function createTabVm(tab, onSideEffect = () => {}) {
         outerHTML: `<html><body>nav${tab.navCount}</body></html>`,
         setAttribute() {},
       },
+      querySelector: find,
     },
     scrollX: 0,
     scrollY: 0,
@@ -129,9 +134,17 @@ function createTabVm(tab, onSideEffect = () => {}) {
     ctx,
     installHelpers(ver) {
       ctx.__mai = {
-        find(sel) { return sel === "#select" ? selectEl : genericEl; },
+        contractVersion: 2,
+        find,
         rect() { return { x: 42, y: 24, w: 80, h: 20 }; },
         snapshot() { return `[0] button "Go"\nnav${tab.navCount}`; },
+        snapshotData() {
+          return {
+            title: tab.title, url: tab.url, snapshot: this.snapshot(),
+            snapshotId: `snapshot-${tab.id}-${tab.navCount}`, documentId: `document-${tab.id}-${tab.navCount}`,
+            elements: [{ index: 0, tag: 'button', type: '', label: 'Go' }], truncated: false,
+          };
+        },
         setValue(_sel, val) { onSideEffect("fill"); return { ok: true, strategy: "input", length: String(val).length }; },
       };
       if (ver) ctx.__rawHelpersVer = ver;
@@ -273,6 +286,7 @@ function startMockBridge(token) {
         }
         reply({ frameId: "main" });
         if (!socket.destroyed) {
+          socket.write(wsFrame(JSON.stringify({ method: "Page.frameNavigated", params: { frame: { id: "main", url: params.url } } })));
           socket.write(wsFrame(JSON.stringify({ method: "Page.loadEventFired", params: {} })));
         }
         return;

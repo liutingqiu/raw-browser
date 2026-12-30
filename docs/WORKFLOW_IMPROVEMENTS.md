@@ -44,3 +44,8 @@ separate from this source branch; source changes do not establish deployment.
   Background clicks now recheck actionability and issue one input sequence.
   Verified by the scoped handoff, input and lifecycle tests plus real Linux
   Chrome (two temporary profiles, four MCP processes, one per test agent).
+- Stages 3 and 5 (runtime): attributed download and postcondition evidence,
+  scoped frame reads and fills, input files via backend node IDs, navigation
+  deadlines, and page control wrappers. Standalone Chrome smoke and 7/7 CDP
+  page checks passed. The 1,200-button gate verifies unique references and all
+  ordered labels, independent of pre-existing document reference numbers.
