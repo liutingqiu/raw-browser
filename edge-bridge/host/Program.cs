@@ -102,6 +102,7 @@ var builder = WebApplication.CreateSlimBuilder(args);
 builder.Logging.ClearProviders();
 builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
 var app = builder.Build();
+native.OnTransportRetired = () => app.Lifetime.StopApplication();
 app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(20) });
 app.Use(async (context, next) =>
 {
@@ -300,6 +301,13 @@ var readTask = Task.Run(async () =>
     finally { app.Lifetime.StopApplication(); }
 });
 await app.RunAsync();
+if (native.TransportRetired)
+{
+    // An OS stream may ignore cancellation. A retired transport cannot keep
+    // this host alive or be reused; the browser will establish a fresh host.
+    try { await readTask.WaitAsync(TimeSpan.FromSeconds(1)); } catch { }
+    return 3;
+}
 await readTask;
 return 0;
 
@@ -774,11 +782,15 @@ sealed class SocketRegistration(string? tabId, WebSocket socket)
 
 sealed class NativeChannel(Stream input, Stream output, string browserKind, Action<string> log, string bridgeEpoch)
 {
+    int transportRetired;
+    public bool TransportRetired => Volatile.Read(ref transportRetired) != 0;
+    public Action? OnTransportRetired { get; set; }
     readonly ConcurrentDictionary<string, TaskCompletionSource<JsonNode?>> pending = new();
     readonly ConcurrentDictionary<string, RequestTrace> pendingTraces = new();
     readonly ConcurrentDictionary<Guid, SocketRegistration> pageSockets = new();
     readonly ConcurrentDictionary<Guid, SocketRegistration> browserSockets = new();
     readonly SemaphoreSlim outputLock = new(1, 1);
+    readonly CancellationTokenSource nativeLifetime = new();
     int nativeClosed;
     sealed record ExtensionIdentity(string? Version, string? UserAgent, string? Protocol, string? ProfileId, string? Email, bool ClientLifecycle);
     ExtensionIdentity? extensionIdentity;
@@ -903,6 +915,7 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
     void FailAllPending(Exception error)
     {
         Interlocked.Exchange(ref nativeClosed, 1);
+        try { nativeLifetime.Cancel(); } catch { }
         foreach (var kvp in pending)
         {
             if (pending.TryRemove(kvp.Key, out var completion))
@@ -910,10 +923,13 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
                 completion.TrySetException(error);
             }
         }
+        pendingTraces.Clear();
     }
 
     public async Task<JsonNode?> RequestAsync(string op, JsonObject payload, int timeoutMs = 30_000, CancellationToken cancellationToken = default)
     {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(Math.Max(1, timeoutMs));
         if (Volatile.Read(ref nativeClosed) != 0) throw new IOException("extension native channel closed");
         if (HelloReceived && !ProtocolCompatible)
             throw new InvalidOperationException("PROTOCOL_UNSUPPORTED: update the extension and native host to compatible versions");
@@ -921,6 +937,7 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
             throw new InvalidOperationException("CAPABILITY_UNSUPPORTED: update the extension and native host together for isolated client sessions");
         var requestId = Guid.NewGuid().ToString("N");
         var completion = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var requestSent = false;
         pending[requestId] = completion;
         var trace = RequestTrace.Current;
         if (trace is not null) pendingTraces[requestId] = trace;
@@ -935,19 +952,28 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
         }
         try
         {
-            cancellationToken.ThrowIfCancellationRequested();
+            // One budget covers the native write lock, pipe and response.
+            deadline.Token.ThrowIfCancellationRequested();
             var request = new JsonObject {
                 ["kind"] = "request", ["requestId"] = requestId, ["op"] = op, ["payload"] = payload,
             };
             if (trace is not null) { request["traceId"] = trace.Id; request["traceTimings"] = trace.Timings; }
-            await SendNativeAsync(request);
-            return await completion.Task.WaitAsync(TimeSpan.FromMilliseconds(timeoutMs), cancellationToken);
+            await SendNativeAsync(request, deadline.Token);
+            requestSent = true;
+            return await completion.Task.WaitAsync(deadline.Token);
         }
-        catch (Exception error) when (error is OperationCanceledException or TimeoutException)
+        catch (OperationCanceledException error) when (deadline.IsCancellationRequested)
         {
-            // Per-request cancellation is independent from the pooled socket.
-            try { await SendNativeAsync(new JsonObject { ["kind"] = "cancel", ["requestId"] = requestId }); } catch (IOException) { }
-            throw;
+            // Cleanup has its own short grace period and cannot wait forever
+            // behind a clogged pipe. No cancel is needed for an unsent frame.
+            if (requestSent && !TransportRetired)
+            {
+                using var grace = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+                try { await SendNativeAsync(new JsonObject { ["kind"] = "cancel", ["requestId"] = requestId }, grace.Token); }
+                catch { RetireTransport(); } // An undelivered cancel cannot leave the old request reusable.
+            }
+            if (cancellationToken.IsCancellationRequested) throw new OperationCanceledException("native request cancelled", error, cancellationToken);
+            throw new TimeoutException("native request deadline exceeded", error);
         }
         finally
         {
@@ -1185,18 +1211,65 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
         }
     }
 
-    async Task SendNativeAsync(JsonNode value)
+    void RetireTransport()
     {
+        if (Interlocked.Exchange(ref transportRetired, 1) != 0) return;
+        FailAllPending(new IOException("NATIVE_TRANSPORT_RETIRED: native write was interrupted; reconnect before sending another command"));
+        foreach (var registration in pageSockets.Values.Concat(browserSockets.Values))
+        {
+            registration.Outbox.Writer.TryComplete();
+            try { registration.Socket.Abort(); } catch { }
+        }
+        try { OnTransportRetired?.Invoke(); } catch { }
+        // A Stream implementation may ignore cancellation or block in Dispose.
+        // Retirement is immediate; best-effort handle closure is off the caller.
+        _ = Task.Run(() =>
+        {
+            try { input.Dispose(); } catch { }
+            try { output.Dispose(); } catch { }
+        });
+    }
+
+    async Task SendNativeAsync(JsonNode value, CancellationToken cancellationToken = default)
+    {
+        using var fallback = cancellationToken.CanBeCanceled ? null : new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var budget = fallback?.Token ?? cancellationToken;
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(budget, nativeLifetime.Token);
+        var token = lifetime.Token;
         var payload = Encoding.UTF8.GetBytes(value.ToJsonString());
         var size = BitConverter.GetBytes(payload.Length);
-        await outputLock.WaitAsync();
+        var frameStarted = false;
+        var lockTaken = false;
         try
         {
-            await output.WriteAsync(size);
-            await output.WriteAsync(payload);
-            await output.FlushAsync();
+            await outputLock.WaitAsync(token);
+            lockTaken = true;
+            if (Volatile.Read(ref nativeClosed) != 0) throw new IOException("extension native channel closed");
+            token.ThrowIfCancellationRequested();
+            frameStarted = true;
+            var write = Task.Run(() => WriteNativeFrameAsync(size, payload, token));
+            // Observe an eventual fault even if the OS stream ignores its token.
+            _ = write.ContinueWith(static task => { _ = task.Exception; }, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
+            await write.WaitAsync(token);
         }
-        finally { outputLock.Release(); }
+        catch (Exception error)
+        {
+            if (frameStarted) RetireTransport();
+            if (nativeLifetime.IsCancellationRequested && !budget.IsCancellationRequested)
+                throw new IOException("NATIVE_TRANSPORT_RETIRED: native channel closed during write", error);
+            throw;
+        }
+        finally { if (lockTaken) outputLock.Release(); }
+    }
+
+    async Task WriteNativeFrameAsync(byte[] size, byte[] payload, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        await output.WriteAsync(size.AsMemory(), token);
+        token.ThrowIfCancellationRequested();
+        await output.WriteAsync(payload.AsMemory(), token);
+        token.ThrowIfCancellationRequested();
+        await output.FlushAsync(token);
     }
 
     static async Task<bool> ReadExactlyOrEof(Stream stream, Memory<byte> buffer)

@@ -69,7 +69,7 @@ function stalledIo() {
   let release;
   const blocked = new Promise((resolve) => { release = resolve; });
   const writes = [];
-  const io = { async open() { return {
+  const io = { async lstat() { return { isSymbolicLink: () => false }; }, async open() { return {
     async stat() { return { isFile: () => true, nlink: 1, mode: 0o600, uid: process.getuid?.() }; },
     async writeFile(data) { await blocked; writes.push(data); }, async close() {},
   }; } };
@@ -102,6 +102,17 @@ test('trace overload is bounded and explicitly disables incomplete diagnostics',
   assert.equal(writer.start('raw_click', 'x').id, undefined);
   stalled.release(); assert.equal(await writer.flush(), false);
   assert.equal(stalled.writes.length, 2);
+});
+
+test('existing trace links are rejected before open even without a platform no-follow flag', async () => {
+  let opened = false;
+  const writer = createTraceWriter('fixture-link', { io: {
+    async lstat() { return { isSymbolicLink: () => true }; },
+    async open() { opened = true; throw new Error('must not open a link'); },
+  } });
+  writer.start('raw_click', 'x').event('running');
+  assert.equal(await writer.flush(), false);
+  assert.equal(opened, false);
 });
 
 test('layer metadata requires a matching random trace ID, allowlists fields, and supports no timings', async () => {

@@ -27,6 +27,11 @@ export function createTraceWriter(file, { warn = () => {}, durations = process.e
     let handle;
     try {
       // No synchronous filesystem I/O on the deadline/cancellation event loop.
+      // Windows has no O_NOFOLLOW; reject a pre-existing link before opening.
+      // Parent directories and same-user replacement races remain trusted.
+      try {
+        if ((await io.lstat(file)).isSymbolicLink()) throw new Error("unsafe trace destination");
+      } catch (error) { if (error?.code !== "ENOENT") throw error; }
       handle = await io.open(file, fs.constants.O_APPEND | fs.constants.O_CREAT | fs.constants.O_WRONLY |
         (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0), 0o600);
       const stat = await handle.stat();

@@ -23,6 +23,7 @@ for (const file of ['mcp/raw-browser-mcp.mjs', 'scripts/raw-bridge.mjs', 'dist/p
 }
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'raw-extension-e2e-'));
 const rawHome = path.join(root, 'raw'); fs.mkdirSync(rawHome, { mode: 0o700 });
+const traceFile = path.join(rawHome, 'private-trace.jsonl');
 const extension = path.join(root, 'extension'); fs.cpSync(path.join(packageRoot, 'edge-bridge/extension'), extension, { recursive: true });
 const manifest = JSON.parse(fs.readFileSync(path.join(extension, 'manifest.json'), 'utf8'));
 const extensionId = crypto.createHash('sha256').update(Buffer.from(manifest.key, 'base64')).digest('hex').slice(0, 32)
@@ -193,6 +194,7 @@ try {
       ...process.env, RAW_HOME: rawHome, RAW_BRIDGE_BROWSER: 'chrome', RAW_BROWSER_ACCOUNT: profile.profileId,
       RAW_BROWSER_PORT: '', RAW_CLI: path.join(packageRoot, 'scripts/raw-bridge.mjs'), RAW_MCP_SUBPROCESS: '0',
       RAW_PERMISSIONS_FILE: path.join(rawHome, 'permissions.json'), RAW_MCP_TIMEOUT_MS: '5000', RAW_BRIDGE_CONNECT_TIMEOUT_MS: '1000',
+      RAW_TRACE_FILE: clients.length === 0 ? traceFile : '', RAW_TRACE_DURATIONS: '1',
     }, { timeoutMs: 20_000 });
     clients.push(client); await client.call('initialize'); return client;
   };
@@ -271,6 +273,19 @@ try {
   assert.equal(keptPage?.owned, false, 'released result remains open without its former claim');
 
   await clients[0].close();
+  const traceText = fs.readFileSync(traceFile, 'utf8');
+  const traceEvents = traceText.trim().split('\n').map((line) => JSON.parse(line));
+  const tracedRun = traceEvents.filter((entry) => entry.tool === 'raw_run');
+  assert.equal(new Set(tracedRun.map((entry) => entry.traceId)).size, 1, 'one real MCP call keeps its random trace identity across all layers');
+  for (const layer of ['bridge', 'host', 'extension']) {
+    assert.equal(tracedRun.some((entry) => entry.phase === 'layer' && entry.layer === layer && Number.isFinite(entry.durationMs)), true, 'real trace observed layer: ' + layer);
+  }
+  const traceKeys = new Set(['version', 'time', 'traceId', 'session', 'tool', 'phase', 'elapsedMs', 'browser', 'profile', 'epoch', 'code', 'sideEffectUnknown', 'layer', 'transport', 'durationMs']);
+  assert.equal(traceEvents.every((entry) => Object.keys(entry).every((key) => traceKeys.has(key))), true, 'real trace contains only allowlisted metadata');
+  for (const secret of [token, url, 'fixture-agent', 'agent-0', 'document.body', 'fixtureEvents', '#apply', sessions[0].profileId]) {
+    assert.equal(traceText.includes(secret), false, 'real trace excludes fixture data and credentials');
+  }
+  if (process.platform !== 'win32') assert.equal(fs.statSync(traceFile).mode & 0o777, 0o600);
   const survivor = await clients[1].tool('raw_eval', { expression: 'document.body.dataset.value' });
   assert.equal(survivor.text, 'agent-1', 'disconnecting one agent must not detach another');
   for (const i of [0,1]) {
@@ -321,7 +336,7 @@ try {
   console.log(JSON.stringify({ ok: true, chain: 'MCP -> HTTP/WS -> native host -> MV3 -> local fixture', profiles: 2, agents: 4,
     package: process.env.RAW_TEST_PACKAGE_ROOT ? 'unpacked' : 'checkout', screenshot,
     recipes: ['research/scratch/release/close', 'form/trusted click/receipt/screenshot/download', 'parallel agents/pause/human takeover/resume snapshot'],
-    checks: ['hello readiness', 'same-label isolation', 'parallel trusted click/receipt', 'background tab unchanged', 'focus emulation restored', 'foreign-write rejection', 'disconnect survivor', 'paused writes refused', 'human tabs preserved', 'confirmed closure'] }));
+    checks: ['hello readiness', 'same-label isolation', 'parallel trusted click/receipt', 'background tab unchanged', 'focus emulation restored', 'private metadata trace', 'foreign-write rejection', 'disconnect survivor', 'paused writes refused', 'human tabs preserved', 'confirmed closure'] }));
 } finally {
   await Promise.allSettled(clients.map((client) => client.close()));
   await Promise.allSettled(browsers.map(stop)); await stop(displayServer);
