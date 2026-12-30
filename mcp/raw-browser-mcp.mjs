@@ -12,7 +12,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { runIsolatedPageScript } from "./page-script.mjs";
 import { runSubprocess } from "./subprocess.mjs";
-import { createTraceWriter, traceResultCode } from "./trace.mjs";
+import { createCleanupQuarantine } from "./quarantine.mjs";
+import { createTraceWriter, traceResultCode, consumeTraceDiagnostics } from "./trace.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -76,6 +77,8 @@ const detectedBrowser = (process.env.RAW_BRIDGE_BROWSER || process.env.RAW_BROWS
 let browser = detectedBrowser === "chrome" ? "chrome" : "edge";
 const callContexts = new AsyncLocalStorage();
 const targetStates = new Map();
+const cleanupQuarantines = createCleanupQuarantine();
+const CLEANUP_QUARANTINE = "PROCESS_CLEANUP_UNKNOWN: this target is quarantined because process cleanup could not be confirmed. Inspect and stop any remaining adapter processes before using it again. Restarting MCP alone does not confirm that those processes stopped.";
 const inFlight = new Map();
 // Only live requests are retained: queued cancellation needs no unbounded tombstones.
 const requests = new Map();
@@ -447,6 +450,7 @@ function runRawSubprocess(argv, timeoutMs = DEFAULT_TIMEOUT, requestId, external
 }
 
 async function dispatchRawSubprocess(argv, timeoutMs = DEFAULT_TIMEOUT, requestId, externalSignal) {
+  const trace = callContexts.getStore()?.trace;
   const controller = new AbortController();
   const abort = () => controller.abort();
   const unregister = registerCancel(requestId, abort);
@@ -456,13 +460,20 @@ async function dispatchRawSubprocess(argv, timeoutMs = DEFAULT_TIMEOUT, requestI
     const result = await runSubprocess(NODE, [RAW_CLI, ...bridgeArgs(), ...argv], {
       timeoutMs, signal: controller.signal,
       env: { ...process.env, RAW_BRIDGE_BROWSER: selectedBrowser(), RAW_OWNER_LABEL: ownerLabel, RAW_TAB_BACKGROUND: "1",
-        ...(isBuiltinCli(RAW_CLI) ? { RAW_MCP_TARGET_JSON: JSON.stringify(callContexts.getStore()?.target) } : {}) },
+        ...(isBuiltinCli(RAW_CLI) ? { RAW_MCP_TARGET_JSON: JSON.stringify(callContexts.getStore()?.target),
+          RAW_MCP_TRACE_ID: trace?.id || "", RAW_MCP_TRACE_TIMINGS: trace?.timings ? "1" : "0" } : {}) },
     });
+    if (isBuiltinCli(RAW_CLI)) result.stderr = consumeTraceDiagnostics(result.stderr, trace);
+    if (result.cleanupUnknown) {
+      const context = callContexts.getStore();
+      result.quarantinePersisted = cleanupQuarantines.mark(cleanupNamespace(context?.target)).persisted;
+      if (context?.state) context.state.quarantined = true;
+    }
     if (result.reason || result.error) {
       const status = result.reason === "timeout" ? `DEADLINE_EXCEEDED: raw command timed out after ${timeoutMs}ms`
         : result.reason === "cancelled" ? "CANCELLED: raw command cancelled" : String(result.error);
-      const cleanup = result.reason && result.error ? `
-PROCESS_CLEANUP_UNKNOWN: process tree cleanup could not be confirmed.` : "";
+      const cleanup = result.cleanupUnknown ? `
+${CLEANUP_QUARANTINE}` + (result.quarantinePersisted === false ? "\nQUARANTINE_STORAGE_FAILED: the persistent marker could not be written. This MCP remains blocked; do not rely on restarting it to make remaining processes safe." : "") : "";
       const effects = result.started ? `
 SIDE_EFFECT_UNKNOWN: the command may already have acted; inspect before retrying. Cancellation does not undo website actions.` : "";
       return { ok: false, text: status + cleanup + effects };
@@ -487,7 +498,14 @@ async function runRaw(argv, timeoutMs = DEFAULT_TIMEOUT, requestId, externalSign
   return result;
 }
 
+function bridgeTraceOptions(trace = callContexts.getStore()?.trace) {
+  return trace?.id ? { id: trace.id, timings: trace.timings, onLayer: (fields) => trace.layer(fields) } : undefined;
+}
+
 async function dispatchRaw(argv, timeoutMs = DEFAULT_TIMEOUT, requestId, externalSignal) {
+  if (cleanupQuarantines.check(cleanupNamespace(callContexts.getStore()?.target)).blocked) {
+    return { ok: false, text: CLEANUP_QUARANTINE };
+  }
   if (requests.get(requestId)?.cancelled || externalSignal?.aborted) {
     return { ok: false, text: "raw command cancelled before dispatch" };
   }
@@ -510,6 +528,7 @@ async function dispatchRaw(argv, timeoutMs = DEFAULT_TIMEOUT, requestId, externa
       timeoutMs,
       signal: controller.signal,
       background: true,
+      trace: bridgeTraceOptions(),
     });
   } finally {
     unregister();
@@ -545,6 +564,12 @@ function registryFile() {
 function targetKey(target) {
   return JSON.stringify([target.browser, target.port ?? "", target.profileId ?? "", target.bridgeEpoch ?? ""]);
 }
+function cleanupNamespace(target) {
+  // External adapters own their routing; no browser/profile claim from one is
+  // sufficient to prove that a surviving process cannot reach another target.
+  if (!bridgeClient) return "external-adapter";
+  return target?.profileId ? JSON.stringify([target.browser, target.profileId]) : "unverified-target";
+}
 function sessionState() { return callContexts.getStore().state; }
 function selectedBrowser() { return callContexts.getStore()?.target.browser ?? browser; }
 async function prepareCallContext(name, args, requestId) {
@@ -552,12 +577,16 @@ async function prepareCallContext(name, args, requestId) {
     ? String(args.browser).toLowerCase() : browser;
   const needsBridge = name !== "raw_approve" && tools.some((tool) => tool.name === name) &&
     (name !== "raw_use" || ["edge", "chrome"].includes(String(args.browser).toLowerCase()));
+  const quarantineStatus = cleanupQuarantines.status();
+  if (quarantineStatus.fault && needsBridge && name !== "raw_status") throw new Error(CLEANUP_QUARANTINE + " Quarantine record is invalid or unreadable.");
   let target;
-  if (bridgeClient && needsBridge) {
+  if (quarantineStatus.fault && name === "raw_status") {
+    target = Object.freeze({ browser: wanted, port: null });
+  } else if (bridgeClient && needsBridge) {
     const controller = new AbortController();
     const unregister = registerCancel(requestId, () => controller.abort());
     try {
-      target = await bridgeClient.resolveTarget({ browser: wanted, signal: controller.signal });
+      target = await bridgeClient.resolveTarget({ browser: wanted, signal: controller.signal, trace: bridgeTraceOptions(requests.get(requestId)?.trace) });
     } finally { unregister(); }
   } else {
     // External CLI adapters own their routing. Keep the compatibility namespace.
@@ -571,10 +600,12 @@ async function prepareCallContext(name, args, requestId) {
   if (!state) {
     state = { currentTabId: null, sessionTabs: new Set(),
       currentGroup: process.env.RAW_TAB_GROUP ? sanitizeLabel(process.env.RAW_TAB_GROUP) : "",
-      tabGroupCache: new Map(), groupIdByName: new Map() };
+      tabGroupCache: new Map(), groupIdByName: new Map(), quarantined: false };
     targetStates.set(key, state);
   }
-  return { target, key, state };
+  state.quarantined = cleanupQuarantines.check(cleanupNamespace(target)).blocked;
+  if (state.quarantined && needsBridge && name !== "raw_status") throw new Error(CLEANUP_QUARANTINE);
+  return { target, key, state, needsBridge };
 }
 const PROCESS_DEFAULT_OWNER = sanitizeLabel(`agent-${process.pid}-${crypto.randomBytes(2).toString("hex")}`);
 const SESSION_ID = crypto.randomUUID();
@@ -1004,6 +1035,7 @@ async function callTool(name, args = {}, requestId) {
       return { text: status.text, isError: !status.ok };
     }
     case "raw_status": {
+      if (sessionState().quarantined) return { text: CLEANUP_QUARANTINE + (cleanupQuarantines.status().fault ? " Quarantine record is invalid or unreadable." : ""), isError: true };
       const result = await runRaw(["status"], DEFAULT_TIMEOUT, requestId);
       const owned = ownedTabs();
       const owner = ownerLabel || "(none — call raw_claim)";
@@ -1696,7 +1728,14 @@ function scheduleTool(name, args, run, requestId) {
     context.trace?.event("target", context.target);
     return true;
   };
-  const execute = () => context ? callContexts.run(context, run) : run();
+  const execute = () => {
+    // A queued request may have resolved its context before another tab's
+    // cleanup failed. Recheck immediately before any local or browser action.
+    if (context?.needsBridge && name !== "raw_status" && cleanupQuarantines.check(cleanupNamespace(context.target)).blocked) {
+      throw new Error(CLEANUP_QUARANTINE);
+    }
+    return context ? callContexts.run(context, run) : run();
+  };
   if (EXCLUSIVE_TOOLS.has(name) ||
       !["raw_visit", "raw_call", "raw_status", "raw_goto"].includes(name) && !PER_TAB_TOOLS.has(name)) {
     return enqueueExclusive(async () => { await prepare(); return execute(); });
@@ -1752,13 +1791,14 @@ async function handle(message) {
     if (method === "notifications/cancelled") {
       const target = params?.requestId;
       const request = requests.get(target);
-      if (request) { request.cancelled = true; request.trace?.event("cancel-requested"); }
+      if (request) request.cancelled = true;
       const set = inFlight.get(target);
       if (set) {
         for (const cancel of [...set]) {
           try { cancel(); } catch { /* already gone */ }
         }
       }
+      request?.trace?.event("cancel-requested");
     }
     return;
   }
@@ -1821,11 +1861,10 @@ const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity 
 let pending = 0;
 let closing = false;
 function exitGracefully() {
-  if (!bridgeClient) {
+  Promise.resolve(bridgeClient?.close()).catch(() => {}).finally(async () => {
+    await traceWriter.flush(250);
     process.exit(0);
-    return;
-  }
-  bridgeClient.close().catch(() => {}).finally(() => process.exit(0));
+  });
 }
 
 rl.on("line", (line) => {

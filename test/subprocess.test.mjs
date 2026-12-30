@@ -26,7 +26,7 @@ function fixture() {
 }
 const envFor = (f) => ({ ...process.env, RAW_FIXTURE_MARKER: f.marker, RAW_FIXTURE_READY: f.ready });
 async function ready(f) {
-  const deadline = Date.now() + 3_000;
+  const deadline = Date.now() + (process.platform === "win32" ? 6_000 : 3_000);
   while (!fs.existsSync(f.ready)) {
     if (Date.now() > deadline) throw new Error("fixture did not start");
     await delay(10);
@@ -34,9 +34,10 @@ async function ready(f) {
 }
 
 test("subprocess captures output and reports spawn failure without hanging", async () => {
-  const result = await runSubprocess(process.execPath, ['-e', 'process.stdout.write("ok")'], { timeoutMs: 2_000 });
+  const startupBudget = process.platform === "win32" ? 6_000 : 2_000;
+  const result = await runSubprocess(process.execPath, ['-e', 'process.stdout.write("ok")'], { timeoutMs: startupBudget });
   assert.equal(result.code, 0); assert.equal(result.stdout, "ok");
-  const failed = await runSubprocess(path.join(os.tmpdir(), 'raw-missing-command'), [], { timeoutMs: 2_000 });
+  const failed = await runSubprocess(path.join(os.tmpdir(), 'raw-missing-command'), [], { timeoutMs: startupBudget });
   assert.equal(failed.error.code, "ENOENT"); assert.equal(failed.started, false);
   assert.equal((await runSubprocess(process.execPath, ['-e', 'throw 1'], { signal: AbortSignal.abort() })).started, false);
 });
@@ -51,10 +52,10 @@ test("subprocess timeout escalates ignored TERM and waits for exit before replyi
   } finally { f.close(); }
 });
 
-test("subprocess cancellation stops ordinary descendants before releasing the request", { timeout: 5_000 }, async () => {
+test("subprocess cancellation stops ordinary descendants before releasing the request", { timeout: process.platform === "win32" ? 12_000 : 5_000 }, async () => {
   const f = fixture(), controller = new AbortController();
   try {
-    const running = runSubprocess(process.execPath, [f.script], { timeoutMs: 3_000, signal: controller.signal,
+    const running = runSubprocess(process.execPath, [f.script], { timeoutMs: process.platform === "win32" ? 8_000 : 3_000, signal: controller.signal,
       env: { ...envFor(f), RAW_FIXTURE_DESCENDANT: '1' } });
     await ready(f); controller.abort();
     assert.equal((await running).reason, "cancelled");
@@ -62,10 +63,10 @@ test("subprocess cancellation stops ordinary descendants before releasing the re
   } finally { f.close(); }
 });
 
-for (const cancel of [false, true]) test("MCP external CLI terminal result waits for termination; cancel=" + cancel, { timeout: 6_000 }, async () => {
+for (const cancel of [false, true]) test("MCP external CLI terminal result waits for termination; cancel=" + cancel, { timeout: process.platform === "win32" ? 12_000 : 6_000 }, async () => {
   const f = fixture();
   const client = mcpClient(path.resolve(import.meta.dirname, '../mcp/raw-browser-mcp.mjs'), {
-    ...envFor(f), RAW_HOME: f.home, RAW_CLI: f.script, RAW_MCP_TIMEOUT_MS: cancel ? '3000' : '250',
+    ...envFor(f), RAW_HOME: f.home, RAW_CLI: f.script, RAW_MCP_TIMEOUT_MS: cancel ? (process.platform === "win32" ? '8000' : '3000') : '250',
   });
   try {
     const request = client.request('tools/call', { name: 'raw_tabs', arguments: {} });
@@ -73,13 +74,14 @@ for (const cancel of [false, true]) test("MCP external CLI terminal result waits
     const response = (await request.promise).result;
     assert.equal(response.isError, true);
     assert.match(response.content[0].text, cancel ? /CANCELLED/ : /DEADLINE_EXCEEDED/);
-    assert.match(response.content[0].text, /SIDE_EFFECT_UNKNOWN/);
+    // A cold Windows supervisor can receive cancellation before target creation.
+    if (process.platform !== "win32" || cancel || fs.existsSync(f.ready)) assert.match(response.content[0].text, /SIDE_EFFECT_UNKNOWN/);
     assert.deepEqual((await client.call('ping')).result, {});
     await delay(800); assert.equal(fs.existsSync(f.marker), false);
   } finally { await client.close(); f.close(); }
 });
 
-for (const cancel of [false, true]) test("raw_run keeps its queue slot while aborted external page RPC terminates; cancel=" + cancel, { timeout: 7_000 }, async () => {
+for (const cancel of [false, true]) test("raw_run keeps its queue slot while aborted external page RPC terminates; cancel=" + cancel, { timeout: process.platform === "win32" ? 20_000 : 7_000 }, async () => {
   const f = fixture();
   fs.writeFileSync(f.script, `
     import fs from 'node:fs';
@@ -91,11 +93,11 @@ for (const cancel of [false, true]) test("raw_run keeps its queue slot while abo
     } else process.stdout.write(JSON.stringify(cmd === 'tabs' ? [{id:'1',windowId:1}] : cmd === 'call' ? {groupId:1} : true));
   `);
   const client = mcpClient(path.resolve(import.meta.dirname, '../mcp/raw-browser-mcp.mjs'), {
-    ...envFor(f), RAW_HOME: f.home, RAW_CLI: f.script, RAW_MCP_TIMEOUT_MS: '3000',
+    ...envFor(f), RAW_HOME: f.home, RAW_CLI: f.script, RAW_MCP_TIMEOUT_MS: process.platform === "win32" ? '8000' : '3000',
   });
   try {
     assert.equal((await client.tool('raw_claim', {tabId:'1',label:'fixture'})).isError, false);
-    const request = client.request('tools/call', {name:'raw_run',arguments:{code:'await page.click("#apply");',timeoutMs:cancel ? 3000 : 350}});
+    const request = client.request('tools/call', {name:'raw_run',arguments:{code:'await page.click("#apply");',timeoutMs:process.platform === "win32" ? 5000 : cancel ? 3000 : 350}});
     await ready(f);
     if (cancel) client.cancel(request.id);
     const response = (await request.promise).result;

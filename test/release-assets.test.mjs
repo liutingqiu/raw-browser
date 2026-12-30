@@ -52,7 +52,7 @@ function zip(entries) {
 }
 
 function packageEntries() {
-  const files = ["dist/browser.js", "dist/browser-cli.js", "dist/page-helpers.js", "scripts/raw-bridge.mjs", "scripts/tab-owners.mjs", "scripts/permissions.mjs", "scripts/install-edge-bridge.mjs", "scripts/install-edge-bridge.ps1", "scripts/verify-release-assets.mjs", "mcp/raw-browser-mcp.mjs", "mcp/page-script.mjs", "mcp/page-script-worker.mjs", "mcp/subprocess.mjs", "mcp/trace.mjs"];
+  const files = ["dist/browser.js", "dist/browser-cli.js", "dist/page-helpers.js", "scripts/raw-bridge.mjs", "scripts/tab-owners.mjs", "scripts/permissions.mjs", "scripts/install-edge-bridge.mjs", "scripts/install-edge-bridge.ps1", "scripts/verify-release-assets.mjs", "mcp/raw-browser-mcp.mjs", "mcp/page-script.mjs", "mcp/page-script-worker.mjs", "mcp/subprocess.mjs", "mcp/subprocess-windows.ps1", "mcp/subprocess-windows.cs", "mcp/quarantine.mjs", "mcp/trace.mjs"];
   return [...files.map((name) => ["package/" + name, "fixture"]),
     ["package/package.json", JSON.stringify({ name: "raw-browser", version: "0.9.2" })],
     ["package/edge-bridge/extension/manifest.json", JSON.stringify({ version: "0.9.2" })]];
@@ -105,7 +105,7 @@ test("npm gate rejects source leakage, incomplete runtime and mismatched version
   const root = fixture(t); const file = path.join(root, "raw-browser.tgz");
   assert.throws(() => verifyPackageArchive(file, "0.9.3"), /version/);
   fs.writeFileSync(file, tar([...packageEntries(), ["package/src/private.ts", "source"]])); assert.throws(() => verifyPackageArchive(file, "0.9.2"), /unexpected/);
-  for (const missing of ["page-script.mjs", "page-script-worker.mjs", "subprocess.mjs", "trace.mjs"]) {
+  for (const missing of ["page-script.mjs", "page-script-worker.mjs", "subprocess.mjs", "subprocess-windows.ps1", "subprocess-windows.cs", "quarantine.mjs", "trace.mjs"]) {
     fs.writeFileSync(file, tar(packageEntries().filter(([name]) => !name.endsWith(missing))));
     assert.throws(() => verifyPackageArchive(file, "0.9.2"), /missing npm runtime/);
   }

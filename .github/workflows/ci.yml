@@ -37,12 +37,15 @@ jobs:
         shell: pwsh
         run: |
           $errors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile(
-            "scripts/install-edge-bridge.ps1", [ref]$null, [ref]$errors) | Out-Null
-          if ($errors.Count) {
-            $errors | ForEach-Object { Write-Error $_.Message }
-            exit 1
+          foreach ($file in @("scripts/install-edge-bridge.ps1", "mcp/subprocess-windows.ps1")) {
+            [System.Management.Automation.Language.Parser]::ParseFile(
+              $file, [ref]$null, [ref]$errors) | Out-Null
+            if ($errors.Count) {
+              $errors | ForEach-Object { Write-Error $_.Message }
+              exit 1
+            }
           }
+          Add-Type -Path "mcp/subprocess-windows.cs"
       - name: verify the package manifest and tarball
         run: npm pack --dry-run
 
