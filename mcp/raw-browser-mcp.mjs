@@ -437,7 +437,16 @@ function registerCancel(requestId, cancelFn) {
   };
 }
 
-async function runRawSubprocess(argv, timeoutMs = DEFAULT_TIMEOUT, requestId, externalSignal) {
+function runRawSubprocess(argv, timeoutMs = DEFAULT_TIMEOUT, requestId, externalSignal) {
+  const request = requests.get(requestId);
+  const pending = request ? (request.subprocesses ??= new Set()) : null;
+  const result = dispatchRawSubprocess(argv, timeoutMs, requestId, externalSignal);
+  pending?.add(result);
+  void result.finally(() => pending?.delete(result)).catch(() => {});
+  return result;
+}
+
+async function dispatchRawSubprocess(argv, timeoutMs = DEFAULT_TIMEOUT, requestId, externalSignal) {
   const controller = new AbortController();
   const abort = () => controller.abort();
   const unregister = registerCancel(requestId, abort);
@@ -726,7 +735,13 @@ async function runPageScript(code, tabId, timeoutMs = 120_000, requestId) {
   } catch (error) {
     if (mayHaveEffects) error.message += "\nSIDE_EFFECT_UNKNOWN: earlier actions may have taken effect; inspect the page before retrying. Cancellation does not undo website actions.";
     throw error;
-  } finally { unregister(); }
+  } finally {
+    // Worker termination aborts parent RPC, but external CLI termination has
+    // its own short grace period. Keep this tab's scheduler slot until those
+    // processes close; otherwise a timed-out script could act after its reply.
+    await Promise.allSettled([...(requests.get(requestId)?.subprocesses ?? [])]);
+    unregister();
+  }
 }
 
 const PERMISSIONS_FILE = process.env.RAW_PERMISSIONS_FILE || defaultPermissionsPath();

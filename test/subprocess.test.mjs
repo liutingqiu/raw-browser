@@ -78,3 +78,36 @@ for (const cancel of [false, true]) test("MCP external CLI terminal result waits
     await delay(800); assert.equal(fs.existsSync(f.marker), false);
   } finally { await client.close(); f.close(); }
 });
+
+for (const cancel of [false, true]) test("raw_run keeps its queue slot while aborted external page RPC terminates; cancel=" + cancel, { timeout: 7_000 }, async () => {
+  const f = fixture();
+  fs.writeFileSync(f.script, `
+    import fs from 'node:fs';
+    const cmd = process.argv.slice(2).filter(v => v !== '--edge' && v !== '--chrome')[0];
+    if (cmd === 'click') {
+      process.on('SIGTERM', () => setTimeout(() => fs.appendFileSync(process.env.RAW_FIXTURE_MARKER, 'action'), 50));
+      fs.writeFileSync(process.env.RAW_FIXTURE_READY, String(process.pid));
+      setInterval(() => {}, 1000);
+    } else process.stdout.write(JSON.stringify(cmd === 'tabs' ? [{id:'1',windowId:1}] : cmd === 'call' ? {groupId:1} : true));
+  `);
+  const client = mcpClient(path.resolve(import.meta.dirname, '../mcp/raw-browser-mcp.mjs'), {
+    ...envFor(f), RAW_HOME: f.home, RAW_CLI: f.script, RAW_MCP_TIMEOUT_MS: '3000',
+  });
+  try {
+    assert.equal((await client.tool('raw_claim', {tabId:'1',label:'fixture'})).isError, false);
+    const request = client.request('tools/call', {name:'raw_run',arguments:{code:'await page.click("#apply");',timeoutMs:cancel ? 3000 : 350}});
+    await ready(f);
+    if (cancel) client.cancel(request.id);
+    const response = (await request.promise).result;
+    assert.equal(response.isError, true);
+    assert.match(response.content[0].text, /cancelled|exceeded|timed out/);
+    assert.match(response.content[0].text, /SIDE_EFFECT_UNKNOWN/);
+    // Cancellation cannot undo an action during the termination grace period.
+    // It must finish that cleanup before replying or admitting the next call.
+    const before = fs.existsSync(f.marker) ? fs.readFileSync(f.marker, 'utf8') : '';
+    if (process.platform !== 'win32') assert.ok(before.length > 0, 'fixture acted during TERM grace, before reply');
+    await delay(250);
+    assert.equal(fs.existsSync(f.marker) ? fs.readFileSync(f.marker, 'utf8') : '', before, 'no action after raw_run terminal reply');
+    assert.equal((await client.tool('raw_run', {code:'return 42'})).isError, false);
+  } finally { await client.close(); f.close(); }
+});
