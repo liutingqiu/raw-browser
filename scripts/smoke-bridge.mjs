@@ -49,6 +49,7 @@ function request(port, pathname, { token, headers = {} } = {}) {
         res.on("end", () => resolve({ status: res.statusCode, body }));
       },
     );
+    req.setTimeout(5_000, () => req.destroy(new Error("host HTTP probe timed out")));
     req.on("error", reject);
     req.end();
   });
@@ -123,9 +124,20 @@ async function runMode({ kind, port, token, versionField }) {
       throw new Error(`unexpected Browser field: ${version.Browser}`);
     }
 
+    const beforeHello = await request(port, "/raw/health", { token });
+    const waiting = JSON.parse(beforeHello.body);
+    if (beforeHello.status !== 503 || waiting.ready || waiting.extensionHello || waiting.code !== "EXTENSION_NOT_CONNECTED") {
+      throw new Error("host liveness was incorrectly reported as extension readiness");
+    }
+    if (!version["Raw-Bridge-Epoch"] || version["Raw-Ready"] !== false) throw new Error("missing bridge epoch/readiness");
+    const privateHealth = await request(port, "/raw/health");
+    if (privateHealth.status !== 401) throw new Error("health endpoint is not authenticated");
+
     child.stdin.write(frame({
       kind: "hello",
       extensionId: "smoke",
+      profileId: "smoke-profile-" + kind,
+      email: "private-smoke@example.invalid",
       version: "0.5.0",
       protocolVersion: "1",
       userAgent: `RawSmoke/${kind}`,
@@ -136,6 +148,15 @@ async function runMode({ kind, port, token, versionField }) {
       return value["User-Agent"] === `RawSmoke/${kind}` ? value : null;
     });
     if (withHello["Raw-Extension-Version"] !== "0.5.0") throw new Error("hello version was not recorded");
+    const healthy = await request(port, "/raw/health", { token });
+    const ready = JSON.parse(healthy.body);
+    if (healthy.status !== 200 || !ready.ready || !ready.protocolCompatible || !ready.profileResolved || ready.debuggerReady !== null) {
+      throw new Error("extension readiness states are incorrect");
+    }
+    if (ready.bridgeEpoch !== version["Raw-Bridge-Epoch"] || withHello["Raw-Ready"] !== true) throw new Error("bridge identity changed within host lifetime");
+    if (healthy.body.includes("private-smoke") || healthy.body.includes(token)) throw new Error("health leaked a secret or account label");
+    const sessions = JSON.parse(fs.readFileSync(path.join(root, kind + "-sessions.json"), "utf8"));
+    if (sessions.sessions[0]?.bridgeEpoch !== ready.bridgeEpoch) throw new Error("session epoch was not persisted");
 
     const protocol = await request(port, "/json/protocol", { token });
     if (protocol.status !== 200 || !JSON.parse(protocol.body).version) throw new Error("/json/protocol is missing");
@@ -183,6 +204,14 @@ async function runMode({ kind, port, token, versionField }) {
       child.stdout.off("data", onStdout);
     }
 
+    child.stdin.write(frame({ kind: "hello", protocolVersion: "999", profileId: "smoke-profile-" + kind }));
+    await waitFor(async () => {
+      const incompatible = await request(port, "/raw/health", { token });
+      const state = JSON.parse(incompatible.body);
+      return incompatible.status === 503 && !state.ready && state.code === "PROTOCOL_UNSUPPORTED";
+    });
+    const rejected = await request(port, "/json/new?about:blank", { token });
+    if (rejected.status < 400) throw new Error("incompatible extension accepted a browser action");
     console.log(`${kind} host smoke passed on ${port}`);
   } finally {
     try { child.stdin.end(); } catch { /* already closed */ }

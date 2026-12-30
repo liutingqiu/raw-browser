@@ -76,11 +76,12 @@ if (string.IsNullOrWhiteSpace(token))
 }
 var configuredPort = config?["port"]?.GetValue<int>() ?? defaultPort;
 var sessionsPath = Path.Combine(rawHome, $"{browserKind}-sessions.json");
+var bridgeEpoch = Guid.NewGuid().ToString("N");
 // Each Chrome/Edge profile launches its own host. A new host used to kill every
 // sibling, so four signed-in profiles took turns owning the one port. Claim a
 // free port instead, and retire only the previous host of the same profile.
 var port = Console.IsInputRedirected
-    ? SessionTable.Claim(sessionsPath, configuredPort, Log)
+    ? SessionTable.Claim(sessionsPath, configuredPort, bridgeEpoch, Log)
     : configuredPort;
 if (Console.IsInputRedirected)
 {
@@ -96,7 +97,7 @@ if (!await WaitForPortAsync(port, TimeSpan.FromSeconds(10)))
     return 3;
 }
 
-var native = new NativeChannel(Console.OpenStandardInput(), Console.OpenStandardOutput(), browserKind, Log);
+var native = new NativeChannel(Console.OpenStandardInput(), Console.OpenStandardOutput(), browserKind, Log, bridgeEpoch);
 var builder = WebApplication.CreateSlimBuilder(args);
 builder.Logging.ClearProviders();
 builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
@@ -134,6 +135,9 @@ app.MapGet("/json/version", (HttpContext context) =>
         ["Browser"] = browserName,
         ["Protocol-Version"] = "1.3",
         ["Raw-Extension-Version"] = native.ExtensionVersion,
+        ["Raw-Extension-Protocol"] = native.ExtensionProtocol ?? "",
+        ["Raw-Bridge-Epoch"] = bridgeEpoch,
+        ["Raw-Ready"] = native.Ready,
         ["Raw-Profile-Id"] = native.ProfileId ?? "",
         ["Raw-Account"] = native.AccountEmail ?? "",
         ["User-Agent"] = native.ExtensionUserAgent ?? "",
@@ -141,6 +145,29 @@ app.MapGet("/json/version", (HttpContext context) =>
         ["WebKit-Version"] = "",
         ["webSocketDebuggerUrl"] = $"ws://127.0.0.1:{port}/devtools/browser/{browserSlug}?token={Uri.EscapeDataString(token!)}",
     });
+});
+
+// Liveness stays compatible with CDP discovery. Readiness is an independent,
+// authenticated contract and never returns credentials or the account email.
+app.MapGet("/raw/health", (HttpContext context) =>
+{
+    if (!Authorized(context)) return Results.Unauthorized();
+    var health = new JsonObject {
+        ["hostLive"] = true,
+        ["nativeConnected"] = native.NativeConnected,
+        ["extensionHello"] = native.HelloReceived,
+        ["profileResolved"] = !string.IsNullOrWhiteSpace(native.ProfileId),
+        ["protocolCompatible"] = native.ProtocolCompatible,
+        ["ready"] = native.Ready,
+        ["debuggerReady"] = null, // Per-tab, and only known after an actual probe.
+        ["bridgeEpoch"] = bridgeEpoch,
+        ["profileId"] = native.ProfileId ?? "",
+        ["hostVersion"] = Version,
+        ["extensionVersion"] = native.ExtensionVersion ?? "",
+        ["code"] = native.Ready ? "READY" : !native.HelloReceived ? "EXTENSION_NOT_CONNECTED"
+            : !native.ProtocolCompatible ? "PROTOCOL_UNSUPPORTED" : "PROFILE_UNRESOLVED",
+    };
+    return Results.Json(health, statusCode: native.Ready ? 200 : 503);
 });
 
 app.MapGet("/json/protocol", (HttpContext context) =>
@@ -564,7 +591,7 @@ sealed class SocketRegistration(string? tabId, WebSocket socket)
     }
 }
 
-sealed class NativeChannel(Stream input, Stream output, string browserKind, Action<string> log)
+sealed class NativeChannel(Stream input, Stream output, string browserKind, Action<string> log, string bridgeEpoch)
 {
     readonly ConcurrentDictionary<string, TaskCompletionSource<JsonNode?>> pending = new();
     readonly ConcurrentDictionary<Guid, SocketRegistration> pageSockets = new();
@@ -577,6 +604,11 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
     public string? ProfileId { get; private set; }
     public string? AccountEmail { get; private set; }
     public Action<JsonObject>? OnHello { get; set; }
+    int helloReceived;
+    public bool HelloReceived => Volatile.Read(ref helloReceived) != 0;
+    public bool NativeConnected => Volatile.Read(ref nativeClosed) == 0;
+    public bool ProtocolCompatible => ExtensionProtocol == "1";
+    public bool Ready => NativeConnected && HelloReceived && ProtocolCompatible && !string.IsNullOrWhiteSpace(ProfileId);
 
     public Guid AddPageSocket(string tabId, WebSocket socket) => Add(pageSockets, new SocketRegistration(tabId, socket));
     public void RemovePageSocket(Guid id) => Remove(pageSockets, id);
@@ -651,6 +683,8 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
     public async Task<JsonNode?> RequestAsync(string op, JsonObject payload, int timeoutMs = 30_000, CancellationToken cancellationToken = default)
     {
         if (Volatile.Read(ref nativeClosed) != 0) throw new IOException("extension native channel closed");
+        if (HelloReceived && !ProtocolCompatible)
+            throw new InvalidOperationException("PROTOCOL_UNSUPPORTED: update the extension and native host to compatible versions");
         var requestId = Guid.NewGuid().ToString("N");
         var completion = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
         pending[requestId] = completion;
@@ -812,7 +846,9 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
                             AccountEmail = SessionTable.LookupChromeEmail(ProfileId, browserKind);
                             if (!string.IsNullOrEmpty(AccountEmail)) message["email"] = AccountEmail;
                         }
-                        log($"extension hello version={ExtensionVersion} protocol={ExtensionProtocol} profile={ProfileId} account={AccountEmail}");
+                        Volatile.Write(ref helloReceived, 1);
+                        message["bridgeEpoch"] = bridgeEpoch;
+                        log($"extension hello version={ExtensionVersion} protocol={ExtensionProtocol} profileResolved={!string.IsNullOrEmpty(ProfileId)}");
                         if (!string.IsNullOrEmpty(ExtensionProtocol) && ExtensionProtocol != "1")
                         {
                             log($"extension protocol {ExtensionProtocol} differs from host protocol 1");
@@ -918,9 +954,9 @@ static class SessionTable
     const int PortSpan = 16;
     static readonly object Gate = new();
 
-    sealed record Session(int Pid, int Port, string ProfileId, string Email, string Version, string StartedAt);
+    sealed record Session(int Pid, int Port, string ProfileId, string Email, string Version, string StartedAt, string BridgeEpoch = "");
 
-    public static int Claim(string path, int basePort, Action<string> log)
+    public static int Claim(string path, int basePort, string bridgeEpoch, Action<string> log)
     {
         var chosen = -1;
         WithLock(path, () =>
@@ -935,7 +971,7 @@ static class SessionTable
                 break;
             }
             if (port < 0) throw new InvalidOperationException($"no free bridge port in {basePort}..{basePort + PortSpan - 1}");
-            sessions.Add(new Session(Environment.ProcessId, port, "", "", "", DateTimeOffset.Now.ToString("O")));
+            sessions.Add(new Session(Environment.ProcessId, port, "", "", "", DateTimeOffset.Now.ToString("O"), bridgeEpoch));
             Save(path, sessions);
             log($"session pid={Environment.ProcessId} port={port}");
             chosen = port;
@@ -962,7 +998,7 @@ static class SessionTable
             }
             var index = sessions.FindIndex(s => s.Pid == pid);
             var current = index >= 0 ? sessions[index] : new Session(pid, 0, "", "", "", DateTimeOffset.Now.ToString("O"));
-            current = current with { ProfileId = profileId, Email = email, Version = version };
+            current = current with { ProfileId = profileId, Email = email, Version = version, BridgeEpoch = message["bridgeEpoch"]?.GetValue<string>() ?? current.BridgeEpoch };
             if (index >= 0) sessions[index] = current;
             else sessions.Add(current);
             Save(path, sessions);
@@ -1019,7 +1055,8 @@ static class SessionTable
                     item["profileId"]?.GetValue<string>() ?? "",
                     item["email"]?.GetValue<string>() ?? "",
                     item["version"]?.GetValue<string>() ?? "",
-                    item["startedAt"]?.GetValue<string>() ?? ""));
+                    item["startedAt"]?.GetValue<string>() ?? "",
+                    item["bridgeEpoch"]?.GetValue<string>() ?? ""));
             }
             return list;
         }
@@ -1043,6 +1080,7 @@ static class SessionTable
                 ["email"] = session.Email,
                 ["version"] = session.Version,
                 ["startedAt"] = session.StartedAt,
+                ["bridgeEpoch"] = session.BridgeEpoch,
             });
         }
         var tmp = $"{path}.{Environment.ProcessId}.tmp";
