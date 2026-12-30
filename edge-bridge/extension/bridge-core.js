@@ -504,7 +504,58 @@
 
   function createBridgeExecutor(chromeApi) {
     const attachedTabs = new Set();
-    const attachingTabs = new Map();
+    const tabQueues = new Map();
+    const clients = new Map();
+    const tabLeases = new Map(); // tabId -> Map(clientId, lease token)
+    const LEGACY_CLIENT = "legacy";
+
+    function clientKey(value) {
+      return value === undefined || value === null || value === "" ? LEGACY_CLIENT : String(value);
+    }
+
+    function clientFor(value) {
+      const id = clientKey(value);
+      let client = clients.get(id);
+      if (!client) {
+        client = { id, discover: false, autoAttach: false, downloads: false, leases: new Map() };
+        clients.set(id, client);
+      }
+      return client;
+    }
+
+    function clientIsActive(client) {
+      return clients.get(client.id) === client;
+    }
+
+    function withTabQueue(tabId, action) {
+      const previous = tabQueues.get(tabId) ?? Promise.resolve();
+      const pending = previous.catch(() => {}).then(action);
+      tabQueues.set(tabId, pending);
+      return pending.finally(() => {
+        if (tabQueues.get(tabId) === pending) tabQueues.delete(tabId);
+      });
+    }
+
+    function attachedClientIds(value) {
+      const tabId = tabIdFrom(value);
+      return [...(tabLeases.get(tabId)?.values() ?? [])]
+        .filter((lease) => clientIsActive(lease.client) && lease.client.leases.get(tabId) === lease)
+        .map((lease) => lease.client.id);
+    }
+
+    function subscriptionClientIds(flag) {
+      return [...clients.values()].filter((client) => client[flag]).map((client) => client.id);
+    }
+
+    function assertClientSession(value, clientId) {
+      const tabId = tabIdFrom(value);
+      const client = clients.get(clientKey(clientId));
+      const lease = client?.leases.get(tabId);
+      if (!lease || tabLeases.get(tabId)?.get(client.id) !== lease || !attachedTabs.has(tabId)) {
+        throw new Error(`session ${sessionIdFor(tabId)} is not attached to this client`);
+      }
+      return tabId;
+    }
     const glowCssTabs = new Set();
     const lastOverlayRefresh = new Map();
     const overlayTimers = new Map();
@@ -527,8 +578,6 @@
       "Page.captureScreenshot",
       "Page.printToPDF",
     ]);
-    let discoverTargets = false;
-    let autoAttachTargets = false;
 
     function bumpOverlayEpoch(tabId) {
       const next = (tabOverlayEpoch.get(tabId) ?? 0) + 1;
@@ -553,16 +602,45 @@
       }
     }
 
-    async function ensureAttached(value) {
+    async function ensureAttached(value, clientId, reason = "page") {
       const tabId = tabIdFrom(value);
-      if (attachedTabs.has(tabId)) return tabId;
-      const pending = attachingTabs.get(tabId);
-      if (pending) return pending;
-      const attaching = (async () => {
+      const client = clientFor(clientId);
+      if (reason === "auto" && !client.autoAttach) throw new Error("client auto-attach subscription was released");
+      let lease = client.leases.get(tabId);
+      if (!lease) {
+        lease = { client, tabId, reasons: new Set() };
+        client.leases.set(tabId, lease);
+      }
+      lease.reasons.add(reason);
+      return await withTabQueue(tabId, async () => {
+        const valid = () => clientIsActive(client) && client.leases.get(tabId) === lease && lease.reasons.size > 0;
+        if (!valid()) throw new Error("client attachment was released before it started");
+        if (!attachedTabs.has(tabId)) {
+          try {
+            await attachDebugger(tabId);
+          } catch (error) {
+            if (client.leases.get(tabId) === lease) client.leases.delete(tabId);
+            throw error;
+          }
+        }
+        if (!valid()) {
+          await detachUnusedTab(tabId);
+          throw new Error("client attachment was released while attaching");
+        }
+        let leases = tabLeases.get(tabId);
+        if (!leases) tabLeases.set(tabId, (leases = new Map()));
+        leases.set(client.id, lease);
+        return tabId;
+      });
+    }
+
+    async function attachDebugger(tabId) {
+      let timer;
+      try {
         try {
           await Promise.race([
             chromeApi.debugger.attach({ tabId }, "1.3"),
-            new Promise((_, reject) => setTimeout(() => reject(new Error(`debugger attach timed out on tab ${tabId}`)), 5000))
+            new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`debugger attach timed out on tab ${tabId}`)), 5000); })
           ]);
         } catch (error) {
           const message = String(error?.message ?? error);
@@ -584,12 +662,8 @@
         }
         attachedTabs.add(tabId);
         return tabId;
-      })();
-      attachingTabs.set(tabId, attaching);
-      try {
-        return await attaching;
       } finally {
-        attachingTabs.delete(tabId);
+        clearTimeout(timer);
       }
     }
 
@@ -644,12 +718,44 @@
       }
     }
 
-    async function detach(value) {
-      const tabId = tabIdFrom(value);
+    async function detachUnusedTab(tabId) {
+      if (tabLeases.get(tabId)?.size) return;
       const wasAttached = attachedTabs.delete(tabId);
+      if (!wasAttached) return;
       clearTabOverlayState(tabId);
       await hideGlow(tabId);
-      if (wasAttached) await chromeApi.debugger.detach({ tabId });
+      await chromeApi.debugger.detach({ tabId });
+    }
+
+    async function releaseLease(lease) {
+      const { client, tabId } = lease;
+      if (client.leases.get(tabId) === lease) client.leases.delete(tabId);
+      return await withTabQueue(tabId, async () => {
+        const leases = tabLeases.get(tabId);
+        if (leases?.get(client.id) === lease) leases.delete(client.id);
+        if (leases?.size === 0) tabLeases.delete(tabId);
+        await detachUnusedTab(tabId);
+      });
+    }
+
+    async function detach(value, clientId) {
+      const tabId = tabIdFrom(value);
+      const client = clients.get(clientKey(clientId));
+      const lease = client?.leases.get(tabId);
+      if (lease) await releaseLease(lease);
+    }
+
+    async function releaseClient(clientId) {
+      const id = clientKey(clientId);
+      const client = clients.get(id);
+      if (!client) return {};
+      clients.delete(id);
+      await Promise.all([...client.leases.values()].map(releaseLease));
+      return {};
+    }
+
+    async function releaseAllClients() {
+      await Promise.all([...clients.keys()].map(releaseClient));
     }
 
     async function listTabs() {
@@ -747,19 +853,23 @@
     }
 
     async function sendTabCommand(payload) {
+      const client = clientFor(payload.clientId);
+      if (payload.sessionId) assertClientSession(payload.sessionId, client.id);
       const rawId = payload.tabId ?? payload.targetId ?? payload.sessionId;
       let tabId;
       if (rawId !== undefined && rawId !== null && rawId !== "") {
         const parsedId = tabIdFrom(rawId);
         if (attachedTabs.has(parsedId)) {
-          tabId = parsedId;
+          tabId = await ensureAttached(parsedId, client.id);
         } else {
           const tab = await tabFor(payload);
-          tabId = await ensureAttached(tab.id);
+          if (!clientIsActive(client)) throw new Error("client was released");
+          tabId = await ensureAttached(tab.id, client.id);
         }
       } else {
         const tab = await tabFor(payload);
-        tabId = await ensureAttached(tab.id);
+        if (!clientIsActive(client)) throw new Error("client was released");
+        tabId = await ensureAttached(tab.id, client.id);
       }
 
       const method = String(payload.method ?? "");
@@ -780,6 +890,8 @@
         scheduleOverlayRefresh(tabId);
       }
       void paintAgentPointer(tabId, payload);
+      if (!clientIsActive(client)) throw new Error("client was released before command dispatch");
+      assertClientSession(tabId, client.id);
 
       const timeoutMs = typeof payload.timeoutMs === "number" ? payload.timeoutMs : 30_000;
       return await new Promise((resolve, reject) => {
@@ -833,16 +945,18 @@
     }
 
     async function browserCommand(payload) {
+      const client = clientFor(payload.clientId);
+      if (payload.sessionId) assertClientSession(payload.sessionId, client.id);
       const method = String(payload.method ?? "");
       const params = payload.params ?? {};
       switch (method) {
         case "Target.getTargets": {
           const tabs = await chromeApi.tabs.query({});
-          return { targetInfos: tabs.map((tab) => ({ ...targetInfo(tab), attached: attachedTabs.has(tab.id) })) };
+          return { targetInfos: tabs.map((tab) => ({ ...targetInfo(tab), attached: attachedClientIds(tab.id).includes(client.id) })) };
         }
         case "Target.getTargetInfo": {
           const tab = await tabFor(params);
-          return { targetInfo: { ...targetInfo(tab), attached: attachedTabs.has(tab.id) } };
+          return { targetInfo: { ...targetInfo(tab), attached: attachedClientIds(tab.id).includes(client.id) } };
         }
         case "Target.createTarget": {
           if (params.browserContextId) {
@@ -858,8 +972,7 @@
           }
           const tab = await chromeApi.tabs.get(tabIdFrom(explicit));
           await chromeApi.tabs.remove(tab.id);
-          attachedTabs.delete(tab.id);
-          clearTabOverlayState(tab.id);
+          noteDetached(tab.id);
           return { success: true };
         }
         case "Target.activateTarget": {
@@ -869,20 +982,31 @@
         }
         case "Target.attachToTarget": {
           const tab = await tabFor(params);
-          await ensureAttached(tab.id);
+          if (!clientIsActive(client)) throw new Error("client was released");
+          await ensureAttached(tab.id, client.id, "explicit");
           return { sessionId: sessionIdFor(tab.id) };
         }
         case "Target.detachFromTarget": {
           const tab = await tabFor(params);
-          await detach(tab.id);
+          assertClientSession(tab.id, client.id);
+          await detach(tab.id, client.id);
           return {};
         }
         case "Target.setDiscoverTargets":
-          discoverTargets = params.discover === true;
+          client.discover = params.discover === true;
           return {};
-        case "Target.setAutoAttach":
-          autoAttachTargets = params.autoAttach === true;
+        case "Target.setAutoAttach": {
+          client.autoAttach = params.autoAttach === true;
+          if (!client.autoAttach) {
+            const releasing = [];
+            for (const lease of client.leases.values()) {
+              lease.reasons.delete("auto");
+              if (lease.reasons.size === 0) releasing.push(releaseLease(lease));
+            }
+            await Promise.all(releasing);
+          }
           return {};
+        }
         case "Target.setRemoteLocations":
           return {};
         case "Target.getBrowserContexts":
@@ -925,6 +1049,7 @@
           // Edge extensions cannot choose the profile's download directory.
           // Downloads still work; they land in the browser's configured
           // folder and are reported through Browser.download* events.
+          client.downloads = params.eventsEnabled === true;
           return { supported: false };
         case "Browser.cancelDownload":
           await chromeApi.downloads.cancel(Number(params.guid));
@@ -1121,6 +1246,8 @@
           const windows = await chromeApi.windows.getAll({ windowTypes: ["normal"] });
           for (const win of windows) await chromeApi.windows.remove(win.id);
           attachedTabs.clear();
+          tabLeases.clear();
+          for (const owner of clients.values()) owner.leases.clear();
           for (const timer of overlayTimers.values()) clearTimeout(timer);
           overlayTimers.clear();
           lastOverlayRefresh.clear();
@@ -1140,6 +1267,8 @@
 
     async function execute(request) {
       const payload = request.payload ?? {};
+      if (request.op === "releaseClient") return await releaseClient(payload.clientId);
+      clientFor(payload.clientId);
       switch (request.op) {
         case "listTabs":
           return await listTabs();
@@ -1148,17 +1277,16 @@
         case "closeTab": {
           const tabId = tabIdFrom(payload.tabId);
           await chromeApi.tabs.remove(tabId);
-          attachedTabs.delete(tabId);
-          clearTabOverlayState(tabId);
+          noteDetached(tabId);
           return {};
         }
         case "activateTab":
           await activate(payload.tabId);
           return {};
         case "restoreClosedTab":
-          return await browserCommand({ method: "Raw.restoreClosedTab", params: payload });
+          return await browserCommand({ method: "Raw.restoreClosedTab", params: payload, clientId: payload.clientId });
         case "detachTab":
-          await detach(payload.tabId);
+          await detach(payload.tabId, payload.clientId);
           return {};
         case "cdp":
           return await sendTabCommand(payload);
@@ -1169,15 +1297,25 @@
       }
     }
 
+    function noteDetached(value) {
+        const tabId = tabIdFrom(value);
+        attachedTabs.delete(tabId);
+        tabLeases.delete(tabId);
+        for (const client of clients.values()) client.leases.delete(tabId);
+        clearTabOverlayState(tabId);
+        void hideGlow(tabId);
+    }
+
     return {
       execute,
       ensureAttached,
-      noteDetached(value) {
-        const tabId = tabIdFrom(value);
-        attachedTabs.delete(tabId);
-        clearTabOverlayState(tabId);
-        void hideGlow(tabId);
-      },
+      releaseClient,
+      releaseAllClients,
+      attachedClientIds,
+      discoverClientIds: () => subscriptionClientIds("discover"),
+      autoAttachClientIds: () => subscriptionClientIds("autoAttach"),
+      downloadClientIds: () => subscriptionClientIds("downloads"),
+      noteDetached,
       noteNavigated(value) {
         const tabId = tabIdFrom(value);
         bumpOverlayEpoch(tabId);
@@ -1192,11 +1330,11 @@
       isAttached(value) {
         return attachedTabs.has(tabIdFrom(value));
       },
-      shouldEmitTargetEvents() {
-        return discoverTargets;
+      shouldEmitTargetEvents(clientId) {
+        return clientId === undefined ? subscriptionClientIds("discover").length > 0 : clients.get(clientKey(clientId))?.discover === true;
       },
-      shouldAutoAttach() {
-        return autoAttachTargets;
+      shouldAutoAttach(clientId) {
+        return clientId === undefined ? subscriptionClientIds("autoAttach").length > 0 : clients.get(clientKey(clientId))?.autoAttach === true;
       },
     };
   }

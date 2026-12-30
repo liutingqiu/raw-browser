@@ -114,6 +114,14 @@ app.Use(async (context, next) =>
         context.Response.StatusCode = StatusCodes.Status400BadRequest;
         return;
     }
+    var expectedEpoch = context.Request.Headers["X-Raw-Bridge-Epoch"].ToString();
+    if (string.IsNullOrEmpty(expectedEpoch)) expectedEpoch = context.Request.Query["bridgeEpoch"].ToString();
+    if (!string.IsNullOrEmpty(expectedEpoch) && expectedEpoch != bridgeEpoch)
+    {
+        context.Response.StatusCode = StatusCodes.Status409Conflict;
+        await context.Response.WriteAsJsonAsync(new { code = "BRIDGE_RESTARTED", message = "The selected bridge restarted; resolve its identity again before acting." });
+        return;
+    }
     await next();
 });
 
@@ -250,7 +258,7 @@ app.Map("/devtools/page/{tabId}", async (HttpContext context, string tabId) =>
     using var socket = await context.WebSockets.AcceptWebSocketAsync();
     var connection = native.AddPageSocket(tabId, socket);
     try { await PumpPageSocket(socket, connection, tabId, native); }
-    finally { native.RemovePageSocket(connection); }
+    finally { await native.RemovePageSocketAsync(connection); }
 });
 
 async Task HandleBrowserWebSocket(HttpContext context)
@@ -260,7 +268,7 @@ async Task HandleBrowserWebSocket(HttpContext context)
     using var socket = await context.WebSockets.AcceptWebSocketAsync();
     var connection = native.AddBrowserSocket(socket);
     try { await PumpBrowserSocket(socket, connection, native); }
-    finally { native.RemoveBrowserSocket(connection); }
+    finally { await native.RemoveBrowserSocketAsync(connection); }
 }
 
 app.Map("/devtools/browser/raw-edge", HandleBrowserWebSocket);
@@ -361,9 +369,10 @@ static async Task PumpPageSocket(WebSocket socket, Guid connection, string tabId
                 {
                     var result = method.StartsWith("Target.", StringComparison.Ordinal) ||
                         method.StartsWith("Browser.", StringComparison.Ordinal)
-                        ? await native.BrowserRequestAsync(method, parameters, tabId: tabId, timeoutMs: timeoutMs, cancellationToken: ct)
+                        ? await native.BrowserRequestAsync(method, parameters, tabId: tabId, timeoutMs: timeoutMs, cancellationToken: ct, clientId: connection.ToString("N"))
                         : await native.RequestAsync("cdp", new JsonObject {
                             ["tabId"] = tabId,
+                            ["clientId"] = connection.ToString("N"),
                             ["method"] = method,
                             ["params"] = parameters,
                             ["timeoutMs"] = timeoutMs,
@@ -451,13 +460,14 @@ static async Task PumpBrowserSocket(WebSocket socket, Guid connection, NativeCha
                 try
                 {
                     var payload = new JsonObject {
+                        ["clientId"] = connection.ToString("N"),
                         ["method"] = method,
                         ["params"] = parameters,
                         ["timeoutMs"] = timeoutMs,
                     };
                     if (!string.IsNullOrEmpty(sessionId)) payload["sessionId"] = sessionId;
                     var result = string.IsNullOrEmpty(sessionId)
-                        ? await native.BrowserRequestAsync(method, parameters, timeoutMs: timeoutMs, cancellationToken: ct)
+                        ? await native.BrowserRequestAsync(method, parameters, timeoutMs: timeoutMs, cancellationToken: ct, clientId: connection.ToString("N"))
                         : await native.RequestAsync("cdp", payload, timeoutMs, ct);
                     await native.SendBrowserAsync(connection, new JsonObject { ["id"] = id.DeepClone(), ["result"] = result?.DeepClone() ?? new JsonObject() });
                 }
@@ -557,36 +567,67 @@ static async Task<JsonObject?> ReceiveJson(WebSocket socket, byte[]? sharedBuffe
 
 sealed class SocketRegistration(string? tabId, WebSocket socket)
 {
+    public string ClientId { get; set; } = "";
     public string? TabId { get; } = tabId;
     public WebSocket Socket { get; } = socket;
     public SemaphoreSlim SendLock { get; } = new(1, 1);
+    int eventGap;
+    public bool HasEventGap => Volatile.Read(ref eventGap) != 0;
     public Channel<string> Outbox { get; } = Channel.CreateBounded<string>(
         new BoundedChannelOptions(2048)
         {
-            FullMode = BoundedChannelFullMode.DropOldest,
+            // A full queue is a connection failure, never invisible event loss.
+            FullMode = BoundedChannelFullMode.Wait,
             SingleReader = true,
             SingleWriter = false,
         });
+
+    public void EnqueueEvent(string text)
+    {
+        if (HasEventGap) return;
+        if (Outbox.Writer.TryWrite(text)) return;
+        if (Interlocked.Exchange(ref eventGap, 1) != 0) return;
+        Outbox.Writer.TryComplete();
+        _ = CloseForEventGapAsync();
+    }
+
+    async Task CloseForEventGapAsync()
+    {
+        try
+        {
+            await SendTextAsync("{\"method\":\"Raw.eventGap\",\"params\":{\"reason\":\"slow_consumer\",\"resyncRequired\":true}}");
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await SendLock.WaitAsync(cts.Token);
+            try
+            {
+                if (Socket.State == WebSocketState.Open)
+                    await Socket.CloseOutputAsync(WebSocketCloseStatus.PolicyViolation, "Raw event backlog exceeded; reconnect and resynchronize targets", cts.Token);
+            }
+            finally { SendLock.Release(); }
+        }
+        catch { Socket.Abort(); }
+    }
 
     public async Task<bool> SendTextAsync(string text)
     {
         if (Socket.State != WebSocketState.Open) return false;
         var bytes = Encoding.UTF8.GetBytes(text);
-        await SendLock.WaitAsync();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         try
         {
-            if (Socket.State != WebSocketState.Open) return false;
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            await Socket.SendAsync(bytes, WebSocketMessageType.Text, true, cts.Token);
-            return true;
+            await SendLock.WaitAsync(cts.Token);
+            try
+            {
+                if (Socket.State != WebSocketState.Open) return false;
+                await Socket.SendAsync(bytes, WebSocketMessageType.Text, true, cts.Token);
+                return true;
+            }
+            finally { SendLock.Release(); }
         }
         catch
         {
+            Socket.Abort();
             return false;
-        }
-        finally
-        {
-            SendLock.Release();
         }
     }
 }
@@ -611,28 +652,40 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
     public bool Ready => NativeConnected && HelloReceived && ProtocolCompatible && !string.IsNullOrWhiteSpace(ProfileId);
 
     public Guid AddPageSocket(string tabId, WebSocket socket) => Add(pageSockets, new SocketRegistration(tabId, socket));
-    public void RemovePageSocket(Guid id) => Remove(pageSockets, id);
+    public Task RemovePageSocketAsync(Guid id) => RemoveAsync(pageSockets, id);
     public Guid AddBrowserSocket(WebSocket socket) => Add(browserSockets, new SocketRegistration(null, socket));
-    public void RemoveBrowserSocket(Guid id) => Remove(browserSockets, id);
+    public Task RemoveBrowserSocketAsync(Guid id) => RemoveAsync(browserSockets, id);
 
     Guid Add(ConcurrentDictionary<Guid, SocketRegistration> sockets, SocketRegistration registration)
     {
         var id = Guid.NewGuid();
+        registration.ClientId = id.ToString("N");
         sockets[id] = registration;
         _ = PumpAsync(registration);
         return id;
     }
 
-    static void Remove(ConcurrentDictionary<Guid, SocketRegistration> sockets, Guid id)
+    async Task RemoveAsync(ConcurrentDictionary<Guid, SocketRegistration> sockets, Guid id)
     {
-        if (sockets.TryRemove(id, out var registration)) registration.Outbox.Writer.TryComplete();
+        if (!sockets.TryRemove(id, out var registration)) return;
+        registration.Outbox.Writer.TryComplete();
+        try
+        {
+            await RequestAsync("releaseClient", new JsonObject { ["clientId"] = registration.ClientId }, timeoutMs: 5_000);
+        }
+        catch (Exception error) when (error is IOException or TimeoutException or InvalidOperationException)
+        {
+            // EOF releases all clients in the worker. Older extensions lack this
+            // operation; they cannot retain per-client leases in the first place.
+            log("client cleanup: " + error.Message);
+        }
     }
 
     static async Task PumpAsync(SocketRegistration registration)
     {
         await foreach (var text in registration.Outbox.Reader.ReadAllAsync())
         {
-            if (!await registration.SendTextAsync(text)) break;
+            if (registration.HasEventGap || !await registration.SendTextAsync(text)) break;
         }
         registration.Outbox.Writer.TryComplete();
     }
@@ -646,8 +699,19 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
         {
             // A slow client can only lose its own events, never stall the
             // native read loop or another socket.
-            registration.Outbox.Writer.TryWrite(text);
+            registration.EnqueueEvent(text);
         }
+    }
+
+    static IEnumerable<SocketRegistration> Recipients(IEnumerable<SocketRegistration> registrations, JsonObject message)
+    {
+        var recipients = new HashSet<string>(StringComparer.Ordinal);
+        var clientId = message["clientId"]?.GetValue<string>();
+        if (!string.IsNullOrEmpty(clientId)) recipients.Add(clientId);
+        if (message["clientIds"] is JsonArray ids)
+            foreach (var id in ids)
+                if (id?.GetValue<string>() is string value) recipients.Add(value);
+        return registrations.Where(registration => recipients.Contains(registration.ClientId));
     }
 
     public Task SendPageAsync(Guid id, JsonNode message)
@@ -710,7 +774,7 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
         }
     }
 
-    public async Task<JsonNode?> BrowserRequestAsync(string method, JsonNode parameters, string? tabId = null, int timeoutMs = 60_000, CancellationToken cancellationToken = default)
+    public async Task<JsonNode?> BrowserRequestAsync(string method, JsonNode parameters, string? tabId = null, int timeoutMs = 60_000, CancellationToken cancellationToken = default, string? clientId = null)
     {
         var payload = new JsonObject {
             ["method"] = method,
@@ -718,6 +782,7 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
             ["timeoutMs"] = timeoutMs,
         };
         if (!string.IsNullOrEmpty(tabId)) payload["tabId"] = tabId;
+        if (!string.IsNullOrEmpty(clientId)) payload["clientId"] = clientId;
         try
         {
             return await RequestAsync("browserCdp", payload, timeoutMs, cancellationToken);
@@ -875,24 +940,24 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
                         };
                         if (!string.IsNullOrEmpty(tabId))
                         {
-                            Enqueue(pageSockets.Values.Where(s => s.TabId == tabId), eventPayload);
+                            Enqueue(Recipients(pageSockets.Values.Where(s => s.TabId == tabId), message), eventPayload);
                         }
                         if (!string.IsNullOrEmpty(sessionId))
                         {
                             var browserPayload = eventPayload.DeepClone().AsObject();
                             browserPayload["sessionId"] = sessionId;
-                            Enqueue(browserSockets.Values, browserPayload);
+                            Enqueue(Recipients(browserSockets.Values, message), browserPayload);
                         }
                     }
                     else if (kind == "browserEvent")
                     {
-                        Enqueue(browserSockets.Values, new JsonObject {
+                        Enqueue(Recipients(browserSockets.Values, message), new JsonObject {
                             ["method"] = message["method"]?.DeepClone(), ["params"] = message["params"]?.DeepClone() ?? new JsonObject(),
                         });
                     }
                     else if (kind == "browserSessionEvent")
                     {
-                        Enqueue(browserSockets.Values, new JsonObject {
+                        Enqueue(Recipients(browserSockets.Values, message), new JsonObject {
                             ["sessionId"] = message["sessionId"]?.DeepClone(),
                             ["method"] = message["method"]?.DeepClone(),
                             ["params"] = message["params"]?.DeepClone() ?? new JsonObject(),

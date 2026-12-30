@@ -1,0 +1,191 @@
+import "./_setup.mjs";
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+
+const extensionDir = path.resolve(import.meta.dirname, "../edge-bridge/extension");
+const coreSource = fs.readFileSync(path.join(extensionDir, "bridge-core.js"), "utf8");
+const workerSource = fs.readFileSync(path.join(extensionDir, "service-worker.js"), "utf8");
+const plain = (value) => JSON.parse(JSON.stringify(value));
+const turn = () => new Promise((resolve) => setImmediate(resolve));
+function event() {
+  const listeners = [];
+  return { addListener: (fn) => listeners.push(fn), emit: (...args) => Promise.all(listeners.map((fn) => fn(...args))) };
+}
+
+function world(withWorker = false) {
+  const tabs = [
+    { id: 11, windowId: 1, url: "https://one.invalid/", title: "one", active: true },
+    { id: 21, windowId: 1, url: "https://two.invalid/", title: "two", active: false },
+  ];
+  const calls = { attach: [], detach: [], commands: [], ports: [] };
+  const chrome = {
+    tabs: {
+      query: async () => tabs.map((tab) => ({ ...tab })),
+      get: async (id) => {
+        const tab = tabs.find((item) => item.id === Number(id));
+        if (!tab) throw new Error("missing test tab");
+        return { ...tab };
+      },
+      onCreated: event(), onUpdated: event(), onRemoved: event(),
+    },
+    debugger: {
+      attach: async ({ tabId }) => { calls.attach.push(tabId); },
+      detach: async ({ tabId }) => { calls.detach.push(tabId); },
+      sendCommand: async ({ tabId }, method) => { calls.commands.push({ tabId, method }); return { method }; },
+      onEvent: event(), onDetach: event(),
+    },
+    downloads: {
+      onCreated: event(), onChanged: event(),
+      search: async ({ id }) => [{ id, state: "complete", filename: "test.txt" }],
+    },
+    alarms: { create() {}, onAlarm: event() },
+    storage: { local: {
+      get(defaults, callback) {
+        const state = { ...defaults, profileId: "test-profile" };
+        if (callback) callback(state);
+        else return Promise.resolve(state);
+      },
+      set: async () => {},
+    } },
+    runtime: {
+      id: "test-extension", getManifest: () => ({ version: "test" }),
+      onMessage: event(), onInstalled: event(), onStartup: event(),
+      connectNative() {
+        const port = { onMessage: event(), onDisconnect: event(), messages: [], disconnect() {}, postMessage(message) { this.messages.push(plain(message)); } };
+        calls.ports.push(port);
+        return port;
+      },
+    },
+  };
+  const context = vm.createContext({
+    chrome,
+    navigator: { userAgent: "Mock Chrome" },
+    crypto: { randomUUID: () => "test-profile" },
+    fetch: async () => ({ ok: false }),
+    setTimeout: (fn, ms) => { const timer = setTimeout(fn, ms); timer.unref(); return timer; },
+    clearTimeout,
+  });
+  vm.runInContext(coreSource, context);
+  let bridge;
+  if (withWorker) {
+    context.importScripts = () => {};
+    vm.runInContext(workerSource, context);
+    bridge = vm.runInContext("bridge", context);
+  } else bridge = context.RawEdgeBridgeCore.createBridgeExecutor(chrome);
+  return { chrome, calls, context, bridge, tabs };
+}
+
+const browser = (bridge, clientId, method, params = {}, extra = {}) =>
+  bridge.execute({ op: "browserCdp", payload: { clientId, method, params, ...extra } });
+
+test("Client lifecycle: same-tab leases share attachment, foreign session reuse is refused, and detach only releases its caller", async () => {
+  const { bridge, calls } = world();
+  const attached = await browser(bridge, "A", "Target.attachToTarget", { targetId: "11" });
+  await assert.rejects(browser(bridge, "B", "Runtime.evaluate", { expression: "1" }, { sessionId: attached.sessionId }), /not attached to this client/);
+  await browser(bridge, "B", "Target.attachToTarget", { targetId: "11" });
+  assert.deepEqual(calls.attach, [11]);
+  assert.deepEqual(plain(bridge.attachedClientIds(11)).sort(), ["A", "B"]);
+  await browser(bridge, "B", "Runtime.evaluate", { expression: "1" }, { sessionId: attached.sessionId });
+  await browser(bridge, "B", "Target.detachFromTarget", { sessionId: attached.sessionId });
+  assert.deepEqual(calls.detach, []);
+  assert.deepEqual(plain(bridge.attachedClientIds(11)), ["A"]);
+  await assert.rejects(browser(bridge, "B", "Runtime.evaluate", {}, { sessionId: attached.sessionId }), /not attached to this client/);
+  await bridge.execute({ op: "releaseClient", payload: { clientId: "A" } });
+  assert.deepEqual(calls.detach, [11]);
+  assert.equal(bridge.isAttached(11), false);
+  await bridge.execute({ op: "releaseClient", payload: { clientId: "A" } });
+  assert.deepEqual(calls.detach, [11]);
+});
+
+test("Client lifecycle: discover/auto-attach flags are independent and disabling auto keeps explicit leases", async () => {
+  const { bridge, calls } = world();
+  await browser(bridge, "A", "Target.setDiscoverTargets", { discover: true });
+  await browser(bridge, "B", "Target.setDiscoverTargets", { discover: true });
+  await browser(bridge, "B", "Target.setDiscoverTargets", { discover: false });
+  assert.deepEqual(plain(bridge.discoverClientIds()), ["A"]);
+  await browser(bridge, "A", "Target.setAutoAttach", { autoAttach: true });
+  await browser(bridge, "B", "Target.setAutoAttach", { autoAttach: true });
+  await bridge.ensureAttached(11, "A", "auto");
+  await bridge.ensureAttached(11, "B", "auto");
+  await browser(bridge, "B", "Target.attachToTarget", { targetId: "11" });
+  await browser(bridge, "A", "Target.setAutoAttach", { autoAttach: false });
+  assert.deepEqual(plain(bridge.autoAttachClientIds()), ["B"]);
+  assert.deepEqual(plain(bridge.attachedClientIds(11)), ["B"]);
+  assert.deepEqual(calls.detach, []);
+  await browser(bridge, "B", "Target.setAutoAttach", { autoAttach: false });
+  assert.deepEqual(plain(bridge.attachedClientIds(11)), ["B"], "explicit attachment survives disabling auto-attach");
+  await bridge.releaseAllClients();
+  assert.deepEqual(calls.detach, [11]);
+  assert.deepEqual(plain(bridge.discoverClientIds()), []);
+  assert.deepEqual(plain(bridge.autoAttachClientIds()), []);
+});
+
+test("Client lifecycle: disconnect during pending attach cannot resurrect a released client or detach the next owner", async () => {
+  const { bridge, calls, chrome } = world();
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let started;
+  const attaching = new Promise((resolve) => { started = resolve; });
+  chrome.debugger.attach = async ({ tabId }) => { calls.attach.push(tabId); started(); await gate; };
+  const a = bridge.execute({ op: "cdp", payload: { clientId: "A", tabId: 11, method: "Page.enable" } });
+  const rejection = assert.rejects(a, /released while attaching/);
+  await attaching;
+  const gone = bridge.releaseClient("A");
+  const b = bridge.execute({ op: "cdp", payload: { clientId: "B", tabId: 11, method: "Page.enable" } });
+  release();
+  await Promise.all([rejection, gone, b]);
+  assert.deepEqual(calls.attach, [11, 11]);
+  assert.deepEqual(calls.detach, [11]);
+  assert.deepEqual(plain(bridge.attachedClientIds(11)), ["B"]);
+  assert.deepEqual(calls.commands, [{ tabId: 11, method: "Page.enable" }]);
+  await bridge.releaseAllClients();
+});
+
+test("Worker lifecycle: replay, new tabs, generic events and downloads are scoped, and native disconnect releases all leases", async () => {
+  const { bridge, chrome, calls, context, tabs } = world(true);
+  const port = calls.ports[0];
+  let next = 0;
+  const invoke = async (clientId, method, params) => {
+    const requestId = "request-" + (++next);
+    await context.handleNativeMessage({ kind: "request", requestId, op: "browserCdp", payload: { clientId, method, params } }, port);
+    const response = port.messages.find((message) => message.requestId === requestId && message.kind === "response");
+    assert.equal(response?.ok, true, JSON.stringify(response));
+  };
+  await invoke("A", "Target.setDiscoverTargets", { discover: true });
+  await invoke("B", "Target.setDiscoverTargets", { discover: true });
+  let replay = port.messages.filter((message) => message.method === "Target.targetCreated");
+  assert.deepEqual(replay.map((message) => message.clientId), ["A", "A", "B", "B"]);
+  await invoke("B", "Target.setDiscoverTargets", { discover: false });
+  await invoke("A", "Target.setAutoAttach", { autoAttach: true });
+  const attachedReplay = port.messages.filter((message) => message.method === "Target.attachedToTarget");
+  assert.deepEqual(attachedReplay.map((message) => message.clientId), ["A", "A"]);
+  port.messages.length = 0;
+  const newTab = { id: 33, windowId: 1, url: "https://new.invalid/" };
+  tabs.push(newTab);
+  await chrome.tabs.onCreated.emit(newTab);
+  const created = port.messages.find((message) => message.method === "Target.targetCreated");
+  assert.deepEqual(created.clientIds, ["A"]);
+  assert.equal(port.messages.find((message) => message.method === "Target.attachedToTarget").clientId, "A");
+  await bridge.execute({ op: "cdp", payload: { clientId: "page-C", tabId: 11, method: "Page.enable" } });
+  port.messages.length = 0;
+  await chrome.debugger.onEvent.emit({ tabId: 11 }, "Runtime.consoleAPICalled", { type: "log" });
+  assert.deepEqual(port.messages[0].clientIds.sort(), ["A", "page-C"]);
+  await invoke("A", "Target.setAutoAttach", { autoAttach: false });
+  assert.deepEqual(plain(bridge.attachedClientIds(11)), ["page-C"]);
+  await invoke("B", "Browser.setDownloadBehavior", { behavior: "default", eventsEnabled: true });
+  port.messages.length = 0;
+  await chrome.downloads.onCreated.emit({ id: 1, url: "https://download.invalid/test" });
+  assert.deepEqual(port.messages[0].clientIds, ["B"]);
+  await port.onDisconnect.emit();
+  await turn(); await turn();
+  assert.deepEqual(plain(bridge.discoverClientIds()), []);
+  assert.deepEqual(plain(bridge.attachedClientIds(11)), []);
+  assert.equal(bridge.isAttached(11), false);
+  assert.ok(calls.detach.includes(11));
+  const before = calls.attach.length;
+  await chrome.tabs.onCreated.emit({ id: 44, windowId: 1, url: "https://after.invalid/" });
+  assert.equal(calls.attach.length, before);
+});

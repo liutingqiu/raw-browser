@@ -54,7 +54,8 @@ async function profileEmail() {
  * a port is still open starts a second host for this same profile, and that
  * host retires the previous one, so the two ends would kill each other.
  */
-function post(message) {
+function post(message, sourcePort) {
+  if (sourcePort && nativePort !== sourcePort) return;
   if (!nativePort) {
     scheduleReconnect();
     return;
@@ -71,6 +72,8 @@ function post(message) {
 function dropPort(port) {
   if (nativePort !== port) return;
   nativePort = undefined;
+  // The departed host owned every client id from this native-port lifetime.
+  void bridge.releaseAllClients().catch(() => {});
   try {
     port.disconnect();
   } catch {
@@ -102,7 +105,7 @@ function connect() {
     return;
   }
   nativePort = port;
-  port.onMessage.addListener(handleNativeMessage);
+  port.onMessage.addListener((message) => handleNativeMessage(message, port));
   port.onDisconnect.addListener(() => {
     dropPort(port);
     scheduleReconnect();
@@ -140,13 +143,14 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   connect();
 });
 
-async function handleNativeMessage(message) {
+async function handleNativeMessage(message, sourcePort = nativePort) {
   if (message?.kind !== "request" || typeof message.requestId !== "string") return;
   try {
     const result = await bridge.execute(message);
-    post({ kind: "response", requestId: message.requestId, ok: true, result: result ?? {} });
+    post({ kind: "response", requestId: message.requestId, ok: true, result: result ?? {} }, sourcePort);
+    if (sourcePort !== nativePort) return;
     try {
-      await emitLifecycleEvents(message);
+      await emitLifecycleEvents(message, sourcePort);
     } catch (error) {
       post({ kind: "bridgeWarning", message: String(error?.message ?? error) });
     }
@@ -156,7 +160,7 @@ async function handleNativeMessage(message) {
       requestId: message.requestId,
       ok: false,
       error: String(error?.message ?? error),
-    });
+    }, sourcePort);
   }
 }
 
@@ -165,29 +169,34 @@ async function handleNativeMessage(message) {
  * the client asked. Real CDP delivers those as lifecycle events; without this
  * a browser-level client sees an empty target list until the next tab opens.
  */
-async function emitLifecycleEvents(message) {
+async function emitLifecycleEvents(message, sourcePort) {
   const method = message.payload?.method;
   const params = message.payload?.params ?? {};
+  const clientId = message.payload?.clientId ?? "legacy";
   if (method === "Target.setDiscoverTargets" && params.discover === true) {
-    const tabs = await bridge.execute({ op: "listTabs", payload: {} });
+    const tabs = await bridge.execute({ op: "listTabs", payload: { clientId } });
     for (const tab of tabs ?? []) {
-      post({ kind: "browserEvent", method: "Target.targetCreated", params: { targetInfo: RawEdgeBridgeCore.targetInfo(tab) } });
+      if (sourcePort !== nativePort || !bridge.shouldEmitTargetEvents(clientId)) return;
+      post({ kind: "browserEvent", clientId, method: "Target.targetCreated", params: { targetInfo: RawEdgeBridgeCore.targetInfo(tab) } }, sourcePort);
     }
   }
   if (method === "Target.setAutoAttach" && params.autoAttach === true) {
-    const tabs = await bridge.execute({ op: "listTabs", payload: {} });
+    const tabs = await bridge.execute({ op: "listTabs", payload: { clientId } });
     for (const tab of tabs ?? []) {
       try {
-        await bridge.ensureAttached(tab.id);
+        if (sourcePort !== nativePort || !bridge.shouldAutoAttach(clientId)) return;
+        await bridge.ensureAttached(tab.id, clientId, "auto");
+        if (sourcePort !== nativePort || !bridge.shouldAutoAttach(clientId)) return;
         post({
           kind: "browserEvent",
+          clientId,
           method: "Target.attachedToTarget",
           params: {
             sessionId: RawEdgeBridgeCore.sessionIdFor(tab.id),
             targetInfo: { ...RawEdgeBridgeCore.targetInfo(tab), attached: true },
             waitingForDebugger: false,
           },
-        });
+        }, sourcePort);
       } catch (error) {
         post({ kind: "bridgeWarning", message: String(error?.message ?? error) });
       }
@@ -197,10 +206,13 @@ async function emitLifecycleEvents(message) {
 
 chrome.debugger.onEvent.addListener((source, method, params) => {
   if (!source.tabId) return;
+  const clientIds = bridge.attachedClientIds(source.tabId);
+  if (clientIds.length === 0) return;
   // One frame carries both identities; the host fans it out to page and
   // browser sockets. The old version sent the same payload twice.
   post({
     kind: "event",
+    clientIds,
     tabId: source.tabId,
     sessionId: RawEdgeBridgeCore.sessionIdFor(source.tabId),
     method,
@@ -208,16 +220,19 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   });
 });
 
-chrome.debugger.onDetach.addListener((source) => {
+chrome.debugger.onDetach.addListener((source, reason) => {
   if (!source.tabId) return;
+  const clientIds = bridge.attachedClientIds(source.tabId);
   bridge.noteDetached(source.tabId);
+  if (clientIds.length === 0) return;
   post({
     kind: "browserEvent",
+    clientIds,
     method: "Target.detachedFromTarget",
     params: {
       sessionId: RawEdgeBridgeCore.sessionIdFor(source.tabId),
       targetId: String(source.tabId),
-      reason: source.reason,
+      reason,
     },
   });
 });
@@ -225,19 +240,27 @@ chrome.debugger.onDetach.addListener((source) => {
 chrome.tabs.onCreated.addListener(async (tab) => {
   try {
     if (bridge.shouldEmitTargetEvents()) {
-      post({ kind: "browserEvent", method: "Target.targetCreated", params: { targetInfo: RawEdgeBridgeCore.targetInfo(tab) } });
+      post({ kind: "browserEvent", clientIds: bridge.discoverClientIds(), method: "Target.targetCreated", params: { targetInfo: RawEdgeBridgeCore.targetInfo(tab) } });
     }
-    if (bridge.shouldAutoAttach()) {
-      await bridge.ensureAttached(tab.id);
-      post({
-        kind: "browserEvent",
-        method: "Target.attachedToTarget",
-        params: {
-          sessionId: RawEdgeBridgeCore.sessionIdFor(tab.id),
-          targetInfo: { ...RawEdgeBridgeCore.targetInfo(tab), attached: true },
-          waitingForDebugger: false,
-        },
-      });
+    for (const clientId of bridge.autoAttachClientIds()) {
+      try {
+        if (!bridge.shouldAutoAttach(clientId)) continue;
+        await bridge.ensureAttached(tab.id, clientId, "auto");
+        if (!bridge.shouldAutoAttach(clientId)) continue;
+        post({
+          kind: "browserEvent",
+          clientId,
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: RawEdgeBridgeCore.sessionIdFor(tab.id),
+            targetInfo: { ...RawEdgeBridgeCore.targetInfo(tab), attached: true },
+            waitingForDebugger: false,
+          },
+        });
+      } catch (error) {
+        // A departing/failing client must not skip the remaining subscribers.
+        post({ kind: "bridgeWarning", message: String(error?.message ?? error) });
+      }
     }
   } catch (error) {
     post({ kind: "bridgeWarning", message: String(error?.message ?? error) });
@@ -247,18 +270,21 @@ chrome.tabs.onCreated.addListener(async (tab) => {
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.status === "loading") bridge.noteNavigated(tabId);
   if (!bridge.shouldEmitTargetEvents()) return;
-  post({ kind: "browserEvent", method: "Target.targetInfoChanged", params: { targetInfo: RawEdgeBridgeCore.targetInfo(tab) } });
+  post({ kind: "browserEvent", clientIds: bridge.discoverClientIds(), method: "Target.targetInfoChanged", params: { targetInfo: RawEdgeBridgeCore.targetInfo(tab) } });
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   bridge.noteDetached(tabId);
   if (!bridge.shouldEmitTargetEvents()) return;
-  post({ kind: "browserEvent", method: "Target.targetDestroyed", params: { targetId: String(tabId) } });
+  post({ kind: "browserEvent", clientIds: bridge.discoverClientIds(), method: "Target.targetDestroyed", params: { targetId: String(tabId) } });
 });
 
 chrome.downloads.onCreated.addListener((item) => {
+  const clientIds = bridge.downloadClientIds();
+  if (clientIds.length === 0) return;
   post({
     kind: "browserEvent",
+    clientIds,
     method: "Browser.downloadWillBegin",
     params: {
       guid: String(item.id),
@@ -270,11 +296,14 @@ chrome.downloads.onCreated.addListener((item) => {
 
 chrome.downloads.onChanged.addListener(async (delta) => {
   if (!delta.state && !delta.bytesReceived && !delta.filename) return;
+  const clientIds = bridge.downloadClientIds();
+  if (clientIds.length === 0) return;
   try {
     const [item] = await chrome.downloads.search({ id: delta.id });
     if (!item) return;
     post({
       kind: "browserEvent",
+      clientIds: clientIds.filter((id) => bridge.downloadClientIds().includes(id)),
       method: "Browser.downloadProgress",
       params: {
         guid: String(item.id),
