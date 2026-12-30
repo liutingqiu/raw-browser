@@ -193,7 +193,10 @@ test("Worker lifecycle: replay, new tabs, generic events and downloads are scope
 });
 
 function statusOf(chrome) {
-  return new Promise((resolve) => { void chrome.runtime.onMessage.emit({ type: "raw-status" }, {}, resolve); });
+  return messageOf(chrome, { type: "raw-status" });
+}
+function messageOf(chrome, message) {
+  return new Promise((resolve) => { void chrome.runtime.onMessage.emit(message, {}, resolve); });
 }
 
 test("Worker readiness: identity stays local, native liveness is not readiness, and hello acknowledgement is capability checked", async () => {
@@ -239,4 +242,73 @@ test("Worker identity storage has a deadline and failed pause persistence has an
   assert.equal(result.code, "STORAGE_UNAVAILABLE");
   assert.equal(result.paused, true);
   assert.equal((await statusOf(chrome)).code, "PAUSED");
+});
+
+test("Worker local alias validates the schema, supports Unicode and clearing, and never changes profile or uses network", async () => {
+  const writes = [];
+  const { chrome, calls } = world(true, { storageSet: async (value) => { writes.push(plain(value)); } });
+  await turn(); await turn();
+  const alias = "🦊".repeat(32);
+  assert.deepEqual(plain(await messageOf(chrome, { type: "raw-set-alias", alias: "  " + alias + "  " })), { ok: true, alias });
+  assert.equal((await statusOf(chrome)).profileAlias, alias);
+  for (const invalid of [
+    { alias: 3 }, { alias: null }, {}, { alias: "🦊".repeat(33) },
+    { alias: "bad\nalias" }, { alias: "bad\u0085alias" }, { alias: "bad\u2028alias" }, { alias: "fine", profileId: "other" },
+  ]) {
+    const result = await messageOf(chrome, { type: "raw-set-alias", ...invalid });
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "INVALID_ALIAS");
+  }
+  assert.equal(writes.length, 1, "invalid requests must not write storage");
+  assert.deepEqual(plain(await messageOf(chrome, { type: "raw-set-alias", alias: "   " })), { ok: true, alias: "" });
+  assert.deepEqual(writes, [{ profileAlias: alias }, { profileAlias: "" }]);
+  assert.equal((await statusOf(chrome)).profileId, "test-profile");
+  assert.equal(calls.ports.length, 1);
+  assert.deepEqual(calls.fetches, []);
+});
+
+test("Worker alias saves serialize through an unconfirmed timeout, and late writes cannot overtake newer requests", async () => {
+  const writes = [], releases = [];
+  const { chrome } = world(true, {
+    fastDeadlines: true,
+    storageSet: (value) => new Promise((resolve) => { writes.push(plain(value)); releases.push(resolve); }),
+  });
+  await turn(); await turn();
+  const first = messageOf(chrome, { type: "raw-set-alias", alias: "first" });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const timeout = await first;
+  assert.equal(timeout.ok, false);
+  assert.equal(timeout.code, "STORAGE_UNAVAILABLE");
+  assert.equal(timeout.unknown, true);
+  assert.equal((await statusOf(chrome)).profileAlias, "");
+  const second = messageOf(chrome, { type: "raw-set-alias", alias: "second" });
+  await turn();
+  assert.deepEqual(writes, [{ profileAlias: "first" }]);
+  releases[0](); await turn();
+  assert.deepEqual(writes, [{ profileAlias: "first" }, { profileAlias: "second" }]);
+  releases[1]();
+  assert.deepEqual(plain(await second), { ok: true, alias: "second" });
+  assert.equal((await statusOf(chrome)).profileAlias, "second");
+});
+
+test("Worker alias persistence failures retain the previous alias and the queue can recover while paused", async () => {
+  let denied = true;
+  const { chrome, calls } = world(true, {
+    storageGet: async (defaults) => ({ ...defaults, paused: true, profileId: "test-profile", profileAlias: "Original" }),
+    storageSet: async () => { if (denied) throw new Error("storage denied"); },
+  });
+  await turn(); await turn();
+  assert.equal((await statusOf(chrome)).profileAlias, "Original");
+  const failure = await messageOf(chrome, { type: "raw-set-alias", alias: "Changed" });
+  assert.equal(failure.ok, false);
+  assert.equal(failure.code, "STORAGE_UNAVAILABLE");
+  assert.equal((await statusOf(chrome)).profileAlias, "Original");
+  denied = false;
+  assert.equal((await messageOf(chrome, { type: "raw-set-alias", alias: "Changed" })).ok, true);
+  const state = await statusOf(chrome);
+  assert.equal(state.profileAlias, "Changed");
+  assert.equal(state.paused, true);
+  assert.equal(state.profileId, "test-profile");
+  assert.equal(calls.ports.length, 0);
+  assert.deepEqual(calls.fetches, []);
 });

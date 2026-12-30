@@ -8,22 +8,24 @@ import vm from "node:vm";
 const source = fs.readFileSync(path.resolve(import.meta.dirname, '../edge-bridge/extension/popup.js'), 'utf8');
 const turn = () => new Promise((resolve) => setImmediate(resolve));
 function popup(sendMessage) {
-  const calls = [], timers = new Map(), lifecycle = new Map(), elements = new Map();
+  const calls = [], messages = [], timers = new Map(), lifecycle = new Map(), elements = new Map();
   let nextTimer = 0;
-  for (const name of ['status', 'detail', 'identity', 'notice', 'toggle', 'retry']) elements.set(name, {
-    textContent: '', dataset: {}, disabled: false, listeners: new Map(),
+  for (const name of ['status', 'detail', 'identity', 'notice', 'toggle', 'retry', 'alias-form', 'alias', 'alias-save', 'alias-error', 'alias-result']) elements.set(name, {
+    textContent: '', value: '', dataset: {}, disabled: false, listeners: new Map(),
     addEventListener(event, handler) { this.listeners.set(event, handler); },
   });
   const body = { attrs: {}, setAttribute(name, value) { this.attrs[name] = value; } };
   vm.runInNewContext(source, {
-    chrome: { runtime: { sendMessage(message) { calls.push(message.type); return sendMessage(message); } } },
+    chrome: { runtime: { sendMessage(message) { calls.push(message.type); messages.push(message); return sendMessage(message); } } },
     document: { getElementById: (name) => elements.get(name), body },
     window: { addEventListener(name, handler) { lifecycle.set(name, handler); } },
     setTimeout(handler, ms) { const id = ++nextTimer; timers.set(id, { handler, ms }); return id; },
     clearTimeout(id) { timers.delete(id); },
   });
-  return { calls, timers, lifecycle, elements, body,
+  return { calls, messages, timers, lifecycle, elements, body,
     click(name) { return elements.get(name).listeners.get('click')(); },
+    input(value) { elements.get('alias').value = value; elements.get('alias').listeners.get('input')(); },
+    submit() { return elements.get('alias-form').listeners.get('submit')({ preventDefault() {} }); },
   };
 }
 const ready = { nativeConnected: true, helloSent: true, hostReady: true, paused: false,
@@ -96,4 +98,60 @@ test('Popup has accessible status, error and keyboard controls', () => {
   assert.match(html, /role="alert"/);
   assert.match(html, /button:focus-visible/);
   assert.match(html, /id="retry" type="button"/);
+  assert.match(html, /<label for="alias">/);
+  assert.match(html, /aria-describedby="alias-hint alias-error"/);
+  assert.match(html, /id="alias-save" type="submit"/);
+});
+
+test('Popup preserves unsaved alias through polling and confirms serialized saves and clearing', async () => {
+  let status = { ...ready };
+  let release;
+  const ui = popup((message) => {
+    if (message.type === 'raw-status') return Promise.resolve(status);
+    return new Promise((resolve) => { release = resolve; });
+  });
+  await turn();
+  assert.equal(ui.elements.get('alias').value, 'Work');
+  assert.equal(ui.elements.get('alias-save').disabled, true);
+  ui.input('Personal 🦊');
+  assert.equal(ui.elements.get('alias-save').disabled, false);
+  await ui.click('retry'); await turn();
+  assert.equal(ui.elements.get('alias').value, 'Personal 🦊', 'polling must preserve unsaved text');
+  const saving = ui.submit();
+  await ui.submit(); await ui.click('toggle');
+  assert.equal(ui.messages.filter((message) => message.type === 'raw-set-alias').length, 1);
+  assert.equal(ui.messages.find((message) => message.type === 'raw-set-alias').alias, 'Personal 🦊');
+  assert.equal(ui.elements.get('alias-save').textContent, 'Saving…');
+  assert.equal(ui.elements.get('alias').disabled, true);
+  status.profileAlias = 'Personal 🦊';
+  release({ ok: true, alias: 'Personal 🦊' });
+  await saving; await turn();
+  assert.equal(ui.elements.get('alias-result').textContent, 'Alias saved in this profile.');
+  assert.equal(ui.elements.get('alias-save').disabled, true);
+  assert.equal(ui.elements.get('identity').textContent, 'Chrome · Personal 🦊');
+  ui.input('');
+  const clearing = ui.submit();
+  status.profileAlias = ''; release({ ok: true, alias: '' });
+  await clearing; await turn();
+  assert.equal(ui.elements.get('alias-result').textContent, 'Alias cleared.');
+  assert.equal(ui.elements.get('alias').value, '');
+  assert.match(ui.elements.get('identity').textContent, /Profile opaque-p/);
+  ui.lifecycle.get('pagehide')();
+});
+
+test('Popup retains an unsaved alias after validation or storage errors and permits retry', async () => {
+  let error = 'Use up to 32 characters without control characters.';
+  const ui = popup(async (message) => message.type === 'raw-status' ? ready : { ok: false, message: error });
+  await turn();
+  ui.input('next alias');
+  await ui.submit(); await turn();
+  assert.equal(ui.elements.get('alias').value, 'next alias');
+  assert.equal(ui.elements.get('alias-error').textContent, error);
+  assert.equal(ui.elements.get('alias-save').disabled, false);
+  assert.equal(ui.elements.get('alias-result').textContent, '');
+  error = 'Alias saving could not be confirmed.';
+  await ui.submit(); await turn();
+  assert.equal(ui.elements.get('alias-error').textContent, error);
+  assert.equal(ui.elements.get('alias').value, 'next alias');
+  ui.lifecycle.get('unload')();
 });

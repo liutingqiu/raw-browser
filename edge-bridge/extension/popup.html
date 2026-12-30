@@ -10,20 +10,28 @@
     #status { font-weight: 600; margin: 0 0 6px; }
     #identity { color: #59636e; overflow-wrap: anywhere; margin: 0 0 8px; }
     #detail { line-height: 1.5; margin: 0 0 12px; white-space: pre-wrap; }
-    #notice { color: #9a3412; line-height: 1.5; }
-    #notice:empty { display: none; }
+    #notice, #alias-error { color: #9a3412; line-height: 1.5; }
+    #notice:empty, #alias-error:empty, #alias-result:empty { display: none; }
+    #alias-form { margin-top: 16px; padding-top: 12px; border-top: 1px solid #d0d7de; }
+    #alias-form label { display: block; font-weight: 600; margin-bottom: 6px; }
+    .alias-fields { display: flex; gap: 8px; }
+    #alias { box-sizing: border-box; min-width: 0; flex: 1; padding: 6px 8px; font: inherit; border: 1px solid #b7bdc7; border-radius: 6px; }
+    #alias-hint { color: #59636e; line-height: 1.5; margin: 6px 0; font-size: 12px; }
+    #alias-result { color: #1a7f37; line-height: 1.5; margin-bottom: 0; }
     .actions { display: flex; gap: 8px; }
     button { font: inherit; padding: 6px 10px; border: 1px solid #b7bdc7; border-radius: 6px; background: #f6f8fa; cursor: pointer; }
     button:hover { background: #eef1f4; }
-    button:focus-visible { outline: 2px solid #0969da; outline-offset: 2px; }
+    button:focus-visible, input:focus-visible { outline: 2px solid #0969da; outline-offset: 2px; }
     button:disabled { opacity: .6; cursor: wait; }
     footer { color: #59636e; line-height: 1.5; margin-top: 12px; }
     @media (prefers-color-scheme: dark) {
       body { color: #e6edf3; background: #161b22; }
-      #identity, footer { color: #a0abb7; }
-      button { color: inherit; background: #21262d; border-color: #59636e; }
+      #identity, #alias-hint, footer { color: #a0abb7; }
+      button, #alias { color: inherit; background: #21262d; border-color: #59636e; }
+      #alias-form { border-color: #59636e; }
       button:hover { background: #30363d; }
-      #notice { color: #f0b27a; }
+      #notice, #alias-error { color: #f0b27a; }
+      #alias-result { color: #7ee787; }
     }
   </style>
 </head>
@@ -37,6 +45,16 @@
     <button id="toggle" type="button" disabled>Reconnect</button>
     <button id="retry" type="button" disabled>Check again</button>
   </div>
+  <form id="alias-form">
+    <label for="alias">Profile alias</label>
+    <div class="alias-fields">
+      <input id="alias" type="text" maxlength="64" autocomplete="off" spellcheck="false" aria-describedby="alias-hint alias-error">
+      <button id="alias-save" type="submit" disabled>Save</button>
+    </div>
+    <p id="alias-hint">Optional, stored only in this profile. Up to 32 characters; leave blank to clear.</p>
+    <p id="alias-error" role="alert"></p>
+    <p id="alias-result" role="status" aria-live="polite"></p>
+  </form>
   <footer>Only this browser profile is affected. Disconnect releases Raw control; it leaves your tabs open.</footer>
   <script src="popup.js"></script>
 </body>

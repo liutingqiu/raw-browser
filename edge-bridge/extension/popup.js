@@ -4,16 +4,24 @@ const identityEl = document.getElementById("identity");
 const noticeEl = document.getElementById("notice");
 const toggleEl = document.getElementById("toggle");
 const retryEl = document.getElementById("retry");
+const aliasForm = document.getElementById("alias-form");
+const aliasInput = document.getElementById("alias");
+const aliasSave = document.getElementById("alias-save");
+const aliasError = document.getElementById("alias-error");
+const aliasResult = document.getElementById("alias-result");
 let stopped = false;
 let checking = false;
 let changing = false;
+let savingAlias = false;
+let aliasDirty = false;
+let currentAlias = "";
 let refreshTimer;
 
-async function send(type) {
+async function send(type, details = {}) {
   let timer;
   try {
     return await Promise.race([
-      chrome.runtime.sendMessage({ type }),
+      chrome.runtime.sendMessage({ type, ...details }),
       new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Background response timed out. Check the extension and try again.")), 3000); }),
     ]);
   } finally { clearTimeout(timer); }
@@ -22,7 +30,9 @@ async function send(type) {
 function render(status) {
   const connected = status.nativeConnected ?? status.connected;
   const profile = String(status.profileId || "");
-  const alias = String(status.profileAlias || "").slice(0, 32);
+  const alias = Array.from(String(status.profileAlias || "")).slice(0, 32).join("");
+  currentAlias = alias;
+  if (!aliasDirty && !savingAlias) aliasInput.value = alias;
   identityEl.textContent = [status.browser, alias || (profile ? "Profile " + profile.slice(0, 8) : "Profile identity pending")].filter(Boolean).join(" · ");
   const version = "extension " + status.version + " · protocol " + status.protocolVersion;
   if (status.paused) {
@@ -53,13 +63,17 @@ function render(status) {
 }
 
 function disabled() {
-  toggleEl.disabled = changing || checking;
-  retryEl.disabled = changing || checking;
-  document.body.setAttribute("aria-busy", changing || checking ? "true" : "false");
+  const busy = changing || checking || savingAlias;
+  toggleEl.disabled = busy;
+  retryEl.disabled = busy;
+  aliasInput.disabled = changing || savingAlias;
+  aliasSave.disabled = busy || !aliasDirty;
+  aliasSave.textContent = savingAlias ? "Saving…" : "Save";
+  document.body.setAttribute("aria-busy", busy ? "true" : "false");
 }
 
 async function refresh() {
-  if (stopped || checking || changing) return;
+  if (stopped || checking || changing || savingAlias) return;
   clearTimeout(refreshTimer);
   checking = true;
   disabled();
@@ -82,7 +96,7 @@ async function refresh() {
 }
 
 toggleEl.addEventListener("click", async () => {
-  if (changing || checking || stopped) return;
+  if (changing || checking || savingAlias || stopped) return;
   changing = true;
   clearTimeout(refreshTimer);
   noticeEl.textContent = "";
@@ -94,6 +108,38 @@ toggleEl.addEventListener("click", async () => {
     noticeEl.textContent = String(error?.message || error);
   } finally {
     changing = false;
+    disabled();
+    await refresh();
+  }
+});
+aliasInput.addEventListener("input", () => {
+  aliasDirty = aliasInput.value !== currentAlias;
+  aliasError.textContent = "";
+  aliasResult.textContent = "";
+  disabled();
+});
+aliasForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (stopped || checking || changing || savingAlias || !aliasDirty) return;
+  savingAlias = true;
+  clearTimeout(refreshTimer);
+  aliasError.textContent = "";
+  aliasResult.textContent = "";
+  disabled();
+  try {
+    const response = await send("raw-set-alias", { alias: aliasInput.value });
+    if (response?.ok !== true || typeof response.alias !== "string") {
+      throw new Error(response?.message || "Alias saving could not be confirmed. Check extension storage and try again.");
+    }
+    if (stopped) return;
+    currentAlias = response.alias;
+    aliasInput.value = response.alias;
+    aliasDirty = false;
+    aliasResult.textContent = response.alias ? "Alias saved in this profile." : "Alias cleared.";
+  } catch (error) {
+    if (!stopped) aliasError.textContent = String(error?.message || error);
+  } finally {
+    savingAlias = false;
     disabled();
     await refresh();
   }

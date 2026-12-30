@@ -8,6 +8,7 @@ let reconnectDelay = 1000;
 let paused = false;
 let identityPromise;
 let identity = { profileId: "", alias: "" };
+let aliasWrites = Promise.resolve();
 let helloSent = false;
 let hostReady = null;
 let hostCapabilities = [];
@@ -31,13 +32,27 @@ function profileIdentity() {
       profileId = crypto.randomUUID();
       await withDeadline(chrome.storage.local.set({ profileId }), 2500, "profile storage timed out");
     }
-    identity = { profileId, alias: typeof stored.profileAlias === "string" ? stored.profileAlias.replace(/[\x00-\x1f\x7f]/g, "").slice(0, 32) : "" };
+    identity = { profileId, alias: typeof stored.profileAlias === "string" ? Array.from(stored.profileAlias.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, "").trim()).slice(0, 32).join("") : "" };
     return identity;
   })().catch((error) => {
     identityPromise = undefined;
     throw error;
   });
   return identityPromise;
+}
+
+function saveProfileAlias(alias) {
+  const operation = aliasWrites.catch(() => {}).then(async () => {
+    await profileIdentity();
+    // Keep the queue behind the actual storage operation, even if its caller
+    // times out. A late write must never overtake a newer alias save.
+    await chrome.storage.local.set({ profileAlias: alias });
+    identity = { ...identity, alias };
+    identityPromise = Promise.resolve(identity);
+    return { ok: true, alias };
+  });
+  aliasWrites = operation;
+  return withDeadline(operation, 2500, "alias storage timed out");
 }
 
 /**
@@ -356,6 +371,17 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     });
     return;
   }
+  if (message?.type === "raw-set-alias") {
+    if (Object.keys(message).some((key) => key !== "type" && key !== "alias") || typeof message.alias !== "string"
+      || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(message.alias) || Array.from(message.alias.trim()).length > 32) {
+      sendResponse({ ok: false, code: "INVALID_ALIAS", message: "Use up to 32 characters without control characters. Leave blank to clear." });
+      return;
+    }
+    saveProfileAlias(message.alias.trim())
+      .then(sendResponse)
+      .catch(() => sendResponse({ ok: false, code: "STORAGE_UNAVAILABLE", unknown: true, message: "Alias saving could not be confirmed. Check extension storage and refresh before retrying." }));
+    return true;
+  }
   if (message?.type !== "raw-disconnect" && message?.type !== "raw-reconnect") return;
   paused = message.type === "raw-disconnect";
   if (paused) {
@@ -376,6 +402,7 @@ async function bootstrap() {
     paused = state.paused === true;
     connectionCode = paused ? "PAUSED" : "CONNECTING";
     if (!paused) connect();
+    else await profileIdentity();
   } catch {
     connectionCode = "STORAGE_UNAVAILABLE";
   }
