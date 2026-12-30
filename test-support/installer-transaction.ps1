@@ -8,7 +8,17 @@ function Write-Fixture([string]$File, [string]$Value) {
   [IO.File]::WriteAllText($File, $Value, [Text.UTF8Encoding]::new($false))
 }
 
-foreach ($case in @('host', 'config', 'manifests', 'registration', 'profile', 'fresh-profile', 'malformed-config')) {
+$invalidConfigs = @{
+  'malformed-config' = '{invalid-json'
+  'null-config' = 'null'
+  'array-config' = '[{"token":"fixture-token","port":9334}]'
+  'string-port' = '{"token":"fixture-token","port":"9334"}'
+  'boolean-port' = '{"token":"fixture-token","port":true}'
+  'fractional-port' = '{"token":"fixture-token","port":9334.5}'
+}
+$invalidProfiles = @{ 'null-profile' = 'null'; 'array-profile' = '[{"custom":true}]' }
+$failureCases = @('host', 'config', 'manifests', 'registration', 'profile', 'fresh-profile')
+foreach ($case in @($failureCases) + @($invalidConfigs.Keys) + @($invalidProfiles.Keys)) {
   $testHomePath = Join-Path ([IO.Path]::GetTempPath()) ('raw-install-transaction-' + [Guid]::NewGuid().ToString('n'))
   $rawDir = Join-Path $testHomePath '.raw'
   $root = Join-Path $rawDir 'edge-bridge'
@@ -36,17 +46,23 @@ foreach ($case in @('host', 'config', 'manifests', 'registration', 'profile', 'f
       Set-Item -LiteralPath $chromeKey -Value 'old-registration'
       New-ItemProperty -LiteralPath $chromeKey -Name 'untouched' -Value 'existing-data' -PropertyType String | Out-Null
     }
-    if ($case -eq 'malformed-config') {
-      $files['chrome-bridge.json'] = '{invalid-json'
+    if ($invalidConfigs.ContainsKey($case)) {
+      $files['chrome-bridge.json'] = $invalidConfigs[$case]
       Write-Fixture (Join-Path $rawDir 'chrome-bridge.json') $files['chrome-bridge.json']
     }
-    $checkpoint = if ($case -eq 'fresh-profile') { 'profile' } elseif ($case -eq 'malformed-config') { '' } else { $case }
+    if ($invalidProfiles.ContainsKey($case)) {
+      $files['browser-profiles/current.json'] = $invalidProfiles[$case]
+      Write-Fixture (Join-Path $rawDir 'browser-profiles/current.json') $files['browser-profiles/current.json']
+    }
+    $checkpoint = if ($case -eq 'fresh-profile') { 'profile' } elseif ($failureCases -contains $case) { $case } else { '' }
     $caught = $null
     $installArgs = @{ Browser = 'chrome'; HostPath = $staged; TestHome = $testHomePath }
     if ($checkpoint) { $installArgs.FailureCheckpoint = $checkpoint }
     try { & $installer @installArgs | Out-Null } catch { $caught = $_ }
     if (-not $caught) { throw "expected installer failure for $case" }
-    if ($case -ne 'malformed-config' -and "$caught" -notmatch 'injected installer failure') { throw $caught }
+    if ($checkpoint -and "$caught" -notmatch 'injected installer failure') { throw $caught }
+    if ($invalidConfigs.ContainsKey($case) -and $case -ne 'malformed-config' -and "$caught" -notmatch 'invalid bridge config') { throw $caught }
+    if ($invalidProfiles.ContainsKey($case) -and "$caught" -notmatch 'invalid browser profile config') { throw $caught }
     if ($case -eq 'fresh-profile') {
       foreach ($file in $files.Keys) { if (Test-Path -LiteralPath (Join-Path $rawDir $file)) { throw "new state survived rollback: $file" } }
       if (Test-Path -LiteralPath $chromeKey) { throw 'new registry key survived rollback' }

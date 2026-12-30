@@ -63,9 +63,13 @@ function New-Token {
 
 function Ensure-BridgeConfig([string]$Path, [int]$Port) {
   if (Test-Path -LiteralPath $Path) {
-    $existing = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
-    if (-not ($existing.token -is [string]) -or -not $existing.token -or
-        -not ($existing.port -as [int]) -or [int]$existing.port -lt 1 -or [int]$existing.port -gt 65535) {
+    $existingJson = Get-Content -LiteralPath $Path -Raw
+    $existing = $existingJson | ConvertFrom-Json
+    # Windows PowerShell can unwrap a one-element JSON array on the pipeline.
+    if (-not $existingJson.TrimStart().StartsWith('{') -or -not ($existing -is [pscustomobject]) -or
+        -not ($existing.token -is [string]) -or -not $existing.token -or
+        -not (($existing.port -is [int]) -or ($existing.port -is [long])) -or
+        $existing.port -lt 1 -or $existing.port -gt 65535) {
       throw "invalid bridge config at $Path; repair it before installing"
     }
     return $existing
@@ -253,11 +257,13 @@ try {
     }
     Install-Checkpoint "registration"
     if ($Browser -ne "both") {
-      $profile = if (Test-Path -LiteralPath $profileConfigPath) { Get-Content -LiteralPath $profileConfigPath -Raw | ConvertFrom-Json } else { [pscustomobject]@{} }
-      if (-not $profile.mode) {
+      $profileJson = if (Test-Path -LiteralPath $profileConfigPath) { Get-Content -LiteralPath $profileConfigPath -Raw } else { '{}' }
+      $profileData = $profileJson | ConvertFrom-Json
+      if (-not $profileJson.TrimStart().StartsWith('{') -or -not ($profileData -is [pscustomobject])) { throw "invalid browser profile config" }
+      if (-not $profileData.mode) {
         New-Item -ItemType Directory -Path (Split-Path -Parent $profileConfigPath) -Force | Out-Null
-        $profile | Add-Member -NotePropertyName mode -NotePropertyValue "$Browser-extension" -Force
-        Write-JsonWithoutBom $profileConfigPath $profile
+        $profileData | Add-Member -NotePropertyName mode -NotePropertyValue "$Browser-extension" -Force
+        Write-JsonWithoutBom $profileConfigPath $profileData
       }
     }
     Install-Checkpoint "profile"

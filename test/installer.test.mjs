@@ -171,6 +171,22 @@ test('installer restores after a real malformed config failure and never replace
   fixture.assertRestored();
 });
 
+for (const [label, config] of [
+  ['null', null], ['array', [{ token: 'fixture-token', port: 9334 }]],
+  ['string port', { token: 'fixture-token', port: '9334' }],
+  ['boolean port', { token: 'fixture-token', port: true }],
+  ['fractional port', { token: 'fixture-token', port: 9334.5 }],
+]) {
+  test(`installer rejects ${label} config and preserves all existing state`, (t) => {
+    const fixture = installFixture(t);
+    const text = JSON.stringify(config);
+    fixture.write(fixture.plan.chromeConfig, text);
+    fixture.existing.set(fixture.plan.chromeConfig, text);
+    assert.throws(() => installPreparedHost(fixture.plan, fixture.staged), /invalid bridge config/);
+    fixture.assertRestored();
+  });
+}
+
 test('fresh install rollback removes newly generated state', (t) => {
   const fixture = installFixture(t);
   fs.rmSync(fixture.plan.rawHome, { recursive: true });

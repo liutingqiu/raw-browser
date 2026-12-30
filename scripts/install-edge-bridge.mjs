@@ -146,11 +146,12 @@ function writeJson(file, value, mode = 0o644) {
 function ensureConfig(file, port) {
   if (fs.existsSync(file)) {
     const existing = JSON.parse(fs.readFileSync(file, "utf8").replace(/^﻿/, ""));
-    if (typeof existing.token !== "string" || !existing.token || !Number.isInteger(Number(existing.port)) ||
-        Number(existing.port) < 1 || Number(existing.port) > 65535) {
+    if (!existing || typeof existing !== "object" || Array.isArray(existing) ||
+        typeof existing.token !== "string" || !existing.token || !Number.isInteger(existing.port) ||
+        existing.port < 1 || existing.port > 65535) {
       throw new Error(`invalid bridge config at ${file}; repair it before installing`);
     }
-    return { ...existing, port: Number(existing.port) };
+    return existing;
   }
   const config = { version: 1, token: crypto.randomBytes(32).toString("base64url"), port };
   writeJson(file, config, 0o600);
