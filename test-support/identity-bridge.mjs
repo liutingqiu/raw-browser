@@ -9,11 +9,17 @@ function frame(text) {
 }
 export async function identityBridge(profileId, token = 'fixture-token') {
   const sockets = new Set();
-  const state = { profileId, epoch: 'epoch-' + profileId, token, calls: [], groupId: -1, onUrl: null };
+  const state = { profileId, epoch: 'epoch-' + profileId, token, calls: [], groupId: -1, onUrl: null, traceEcho: false, responseDelay: null };
   const version = () => ({ Browser: "RawChromeBridge/0.9.2", "Raw-Extension-Version": "0.9.2",
     "Raw-Profile-Id": state.profileId, "Raw-Bridge-Epoch": state.epoch, "Raw-Ready": true });
   const server = http.createServer((req, res) => {
-    state.calls.push({ path: req.url, epoch: req.headers['x-raw-bridge-epoch'] });
+    state.calls.push({ path: req.url, epoch: req.headers['x-raw-bridge-epoch'], traceId: req.headers['x-raw-trace-id'] });
+    if (state.traceEcho && req.headers['x-raw-trace-id']) {
+      res.setHeader('X-Raw-Trace-Id', req.headers['x-raw-trace-id']);
+      res.setHeader('X-Raw-Host-Ms', '2');
+      res.setHeader('X-Raw-Extension-Observed', req.url === '/json/version' ? '0' : '1');
+      if (req.url !== '/json/version') res.setHeader('X-Raw-Extension-Ms', '1');
+    }
     res.setHeader('Content-Type', 'application/json');
     if (req.headers['x-raw-bridge-token'] !== token) { res.writeHead(401); res.end('{}'); return; }
     const expected = req.headers['x-raw-bridge-epoch'];
@@ -48,7 +54,8 @@ export async function identityBridge(profileId, token = 'fixture-token') {
         if (opcode === 8) { socket.end(Buffer.from([136, 0])); return; }
         if (opcode !== 1) continue;
         const message = JSON.parse(body.toString());
-        state.calls.push({ method: message.method, params: message.params });
+        state.calls.push({ method: message.method, params: message.params, traceId: message.traceId });
+        if (message.method === 'Raw.cancelRequest') continue;
         let result = {};
         if (message.method === 'Runtime.evaluate') {
           const isUrl = message.params?.expression?.includes('return (location.href)');
@@ -57,7 +64,10 @@ export async function identityBridge(profileId, token = 'fixture-token') {
         }
         if (message.method === 'Raw.findGroup') result = { groupId: null };
         if (message.method === 'Raw.groupTabs') { state.groupId = 5; result = { groupId: 5 }; }
-        socket.write(frame(JSON.stringify({ id: message.id, result })));
+        const rawTrace = state.traceEcho && message.traceId ? { traceId: typeof state.traceEcho === 'string' ? state.traceEcho : message.traceId, hostMs: 2, extensionObserved: true, extensionMs: 1 } : undefined;
+        const reply = () => { if (!socket.destroyed) socket.write(frame(JSON.stringify({ id: message.id, result, ...(rawTrace ? { rawTrace } : {}) }))); };
+        const delay = state.responseDelay?.(message) || 0;
+        if (delay > 0) setTimeout(reply, delay); else reply();
       }
     });
   });

@@ -31,6 +31,24 @@ import nodeHttp from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { AsyncLocalStorage } from "node:async_hooks";
+
+const TRACE_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+function traceContext(trace) {
+  return trace && typeof trace.id === "string" && TRACE_ID.test(trace.id) && typeof trace.onLayer === "function"
+    ? { id: trace.id, timings: trace.timings === true, onLayer: trace.onLayer } : undefined;
+}
+function emitTrace(trace, layer, transport, durationMs) {
+  if (!trace) return;
+  const fields = { traceId: trace.id, layer, transport };
+  if (trace.timings && Number.isFinite(durationMs) && durationMs >= 0 && durationMs <= 3_600_000) fields.durationMs = durationMs;
+  try { trace.onLayer(fields); } catch { /* diagnostics never alter browser results */ }
+}
+function remoteTrace(trace, metadata, transport) {
+  if (!trace || metadata?.traceId !== trace.id) return;
+  emitTrace(trace, "host", transport, metadata.hostMs);
+  if (metadata.extensionObserved === true) emitTrace(trace, "extension", transport, metadata.extensionMs);
+}
 
 const DEFAULT_TIMEOUT_MS = Number(process.env.RAW_BRIDGE_TIMEOUT_MS ?? 45_000);
 const DEFAULT_IDLE_TIMEOUT_MS = Number(process.env.RAW_BRIDGE_IDLE_MS ?? 120_000);
@@ -383,6 +401,7 @@ export function createBridgeClient({
     : Math.min(defaultTimeoutMs, DEFAULT_CONNECT_TIMEOUT_MS);
   const agent = new nodeHttp.Agent({ keepAlive: Boolean(pooling), maxSockets: 32, keepAliveMsecs: 30_000 });
   const wsPool = new Map();
+  const traces = new AsyncLocalStorage();
 
   let reaper = null;
   if (pooling && idleTimeoutMs > 0) {
@@ -413,6 +432,7 @@ export function createBridgeClient({
   }
 
   function httpRequest(pathname, init = {}, ctx = {}) {
+    const trace = traces.getStore();
     const cfg = getConfig(ctx.browser, ctx.target);
     const { bridgeName, installHint } = bridgeMeta(cfg);
     const reqTimeout = ctx.timeoutMs ?? defaultTimeoutMs;
@@ -444,12 +464,18 @@ export function createBridgeClient({
             "X-Raw-Bridge-Token": cfg.token,
             ...(cfg.bridgeEpoch ? { "X-Raw-Bridge-Epoch": cfg.bridgeEpoch } : {}),
             ...(init.headers ?? {}),
+            ...(trace ? { "X-Raw-Trace-Id": trace.id, "X-Raw-Trace-Timings": trace.timings ? "1" : "0" } : {}),
           },
         },
         (res) => {
           const chunks = [];
           res.on("data", (chunk) => chunks.push(chunk));
           res.on("end", () => {
+            remoteTrace(trace, { traceId: res.headers["x-raw-trace-id"],
+              hostMs: res.headers["x-raw-host-ms"] === undefined ? undefined : Number(res.headers["x-raw-host-ms"]),
+              extensionObserved: res.headers["x-raw-extension-observed"] === "1",
+              extensionMs: res.headers["x-raw-extension-ms"] === undefined ? undefined : Number(res.headers["x-raw-extension-ms"]),
+            }, "http");
             const text = Buffer.concat(chunks).toString("utf8");
             const status = res.statusCode ?? 0;
             if (status < 200 || status >= 300) {
@@ -589,6 +615,7 @@ export function createBridgeClient({
       pending.delete(message.id);
       clearTimeout(entry.timer);
       if (entry.cleanupAbort) entry.cleanupAbort();
+      remoteTrace(entry.trace, message.rawTrace, "ws");
       if (message.error) entry.reject(Object.assign(new Error(message.error.message ?? JSON.stringify(message.error)), { cdpCode: message.error.code }));
       else entry.resolve(message.result);
     });
@@ -640,6 +667,7 @@ export function createBridgeClient({
     };
 
     const send = async (method, params = {}, sendTimeoutMs = defaultTimeoutMs, signal = null) => {
+      const trace = traces.getStore();
       if (signal?.aborted) throw new Error("raw command cancelled");
       if (closed) throw makeClosedError("bridge websocket closed", { beforeSend: true });
       const effectiveTimeout = Number.isFinite(sendTimeoutMs) && sendTimeoutMs > 0 ? sendTimeoutMs : defaultTimeoutMs;
@@ -651,11 +679,17 @@ export function createBridgeClient({
       }
       channel.lastUsedAt = Date.now();
       const id = ++counter;
+      const cancelRemote = () => {
+        if (socket.readyState === WebSocket.OPEN) {
+          try { socket.send(JSON.stringify({ method: "Raw.cancelRequest", params: { requestId: id } })); } catch { /* connection may already be gone */ }
+        }
+      };
       const remaining = Math.max(1, deadline - Date.now());
       return await new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
           if (pending.delete(id)) {
             if (cleanupAbort) cleanupAbort();
+            cancelRemote();
             reject(new Error(`${method} timed out after ${effectiveTimeout}ms`));
           }
         }, remaining);
@@ -665,6 +699,8 @@ export function createBridgeClient({
           const onAbort = () => {
             if (pending.delete(id)) {
               clearTimeout(timer);
+              cancelRemote();
+              cleanupAbort?.();
               reject(new Error("raw command cancelled"));
             }
           };
@@ -672,9 +708,10 @@ export function createBridgeClient({
           cleanupAbort = () => signal.removeEventListener("abort", onAbort);
         }
 
-        pending.set(id, { resolve, reject, timer, cleanupAbort });
+        pending.set(id, { resolve, reject, timer, cleanupAbort, trace });
         try {
-          socket.send(JSON.stringify({ id, method, params }));
+          socket.send(JSON.stringify({ id, method, params, timeoutMs: remaining,
+            ...(trace ? { traceId: trace.id, traceTimings: trace.timings } : {}) }));
         } catch (error) {
           if (pending.delete(id)) {
             clearTimeout(timer);
@@ -768,6 +805,9 @@ export function createBridgeClient({
 
   /** Resolve once, verify hello, then pass the immutable target to run/execute. */
   async function resolveTarget(opts = {}) {
+    return traces.run(opts.trace === undefined ? traces.getStore() : traceContext(opts.trace), () => resolveTargetInternal(opts));
+  }
+  async function resolveTargetInternal(opts = {}) {
     const target = opts.target ?? getConfig(opts.browser);
     if (opts.browser && target.browser !== opts.browser) {
       throw targetError("PROFILE_MISMATCH", "the pinned target belongs to a different browser");
@@ -1336,6 +1376,14 @@ export function createBridgeClient({
   };
 
   async function execute(argv, opts = {}) {
+    const trace = traceContext(opts.trace);
+    return traces.run(trace, async () => {
+      const started = performance.now();
+      try { return await executeInternal(argv, opts); }
+      finally { emitTrace(trace, "bridge", "command", performance.now() - started); }
+    });
+  }
+  async function executeInternal(argv, opts = {}) {
     let browserOverride = opts.browser;
     const filtered = [];
     for (const arg of argv) {
@@ -1484,7 +1532,14 @@ async function runCli() {
     const target = process.env.RAW_MCP_TARGET_JSON ? JSON.parse(process.env.RAW_MCP_TARGET_JSON) : undefined;
     if (target && (!Number.isInteger(target.port) || typeof target.token !== "string" ||
         !["edge", "chrome"].includes(target.browser))) throw new Error("invalid pinned MCP target");
-    const result = await client.execute([command, ...args], target ? { target } : {});
+    const trace = traceContext({ id: process.env.RAW_MCP_TRACE_ID, timings: process.env.RAW_MCP_TRACE_TIMINGS === "1",
+      onLayer: (fields) => {
+        // This private stderr channel is consumed only by the builtin MCP CLI.
+        const record = { traceId: fields.traceId, layer: fields.layer, transport: fields.transport };
+        if (Number.isFinite(fields.durationMs)) record.durationMs = fields.durationMs;
+        process.stderr.write("RAW_TRACE_META " + JSON.stringify(record) + "\n");
+      } });
+    const result = await client.execute([command, ...args], { ...(target ? { target } : {}), trace });
     console.log(JSON.stringify(result, null, 2));
     await client.close();
     process.exit(0);

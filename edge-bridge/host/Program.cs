@@ -103,6 +103,18 @@ builder.Logging.ClearProviders();
 builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
 var app = builder.Build();
 app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(20) });
+app.Use(async (context, next) =>
+{
+    if (context.WebSockets.IsWebSocketRequest) { await next(); return; }
+    using var trace = RequestTrace.Begin(context.Request.Headers["X-Raw-Trace-Id"].ToString(),
+        context.Request.Headers["X-Raw-Trace-Timings"] == "1");
+    if (trace is not null) context.Response.OnStarting(() =>
+    {
+        trace.WriteHeaders(context.Response.Headers);
+        return Task.CompletedTask;
+    });
+    await next();
+});
 
 // Only loopback names are accepted, which blocks DNS-rebinding style access.
 app.Use(async (context, next) =>
@@ -194,7 +206,7 @@ app.MapGet("/json/protocol", (HttpContext context) =>
 app.MapGet("/json/list", async (HttpContext context) =>
 {
     if (!Authorized(context)) return Results.Unauthorized();
-    var result = await native.RequestAsync("listTabs", new JsonObject());
+    var result = await native.RequestAsync("listTabs", new JsonObject(), cancellationToken: context.RequestAborted);
     var targets = new JsonArray();
     foreach (var tab in result?.AsArray() ?? [])
     {
@@ -223,7 +235,7 @@ app.MapMethods("/json/new", ["GET", "PUT"], async (HttpContext context) =>
     if (!Authorized(context)) return Results.Unauthorized();
     var url = ParseNewTabUrl(context.Request.QueryString.Value);
     var active = !string.Equals(context.Request.Headers["X-Raw-Tab-Active"], "0", StringComparison.Ordinal);
-    var tab = await native.RequestAsync("createTab", new JsonObject { ["url"] = url, ["active"] = active });
+    var tab = await native.RequestAsync("createTab", new JsonObject { ["url"] = url, ["active"] = active }, cancellationToken: context.RequestAborted);
     var id = tab?["id"]?.GetValue<string>() ?? throw new InvalidOperationException("extension returned no tab id");
     return Results.Json(new {
         id,
@@ -237,21 +249,21 @@ app.MapMethods("/json/new", ["GET", "PUT"], async (HttpContext context) =>
 app.MapMethods("/json/close/{tabId}", ["GET", "PUT"], async (HttpContext context, string tabId) =>
 {
     if (!Authorized(context)) return Results.Unauthorized();
-    await native.RequestAsync("closeTab", new JsonObject { ["tabId"] = tabId });
+    await native.RequestAsync("closeTab", new JsonObject { ["tabId"] = tabId }, cancellationToken: context.RequestAborted);
     return Results.Text("Target is closing");
 });
 
 app.MapMethods("/json/activate/{tabId}", ["GET", "PUT"], async (HttpContext context, string tabId) =>
 {
     if (!Authorized(context)) return Results.Unauthorized();
-    await native.RequestAsync("activateTab", new JsonObject { ["tabId"] = tabId });
+    await native.RequestAsync("activateTab", new JsonObject { ["tabId"] = tabId }, cancellationToken: context.RequestAborted);
     return Results.Text("Target activated");
 });
 
 app.MapMethods("/json/restore", ["POST", "PUT"], async (HttpContext context) =>
 {
     if (!Authorized(context)) return Results.Unauthorized();
-    var result = await native.RequestAsync("restoreClosedTab", new JsonObject());
+    var result = await native.RequestAsync("restoreClosedTab", new JsonObject(), cancellationToken: context.RequestAborted);
     return Results.Json(result);
 });
 
@@ -330,6 +342,7 @@ static async Task PumpPageSocket(WebSocket socket, Guid connection, string tabId
     using var gate = new SemaphoreSlim(MaxInFlight, MaxInFlight);
     using var socketCts = new CancellationTokenSource();
     var activeTasks = new ConcurrentDictionary<Task, byte>();
+    var requestTokens = new ConcurrentDictionary<string, CancellationTokenSource>();
     var receiveBuffer = new byte[64 * 1024];
 
     try
@@ -346,6 +359,7 @@ static async Task PumpPageSocket(WebSocket socket, Guid connection, string tabId
                 continue;
             }
             if (message is null) break;
+            if (CancelRequest(message, requestTokens)) continue;
 
             JsonNode? id = null;
             string? method;
@@ -366,10 +380,24 @@ static async Task PumpPageSocket(WebSocket socket, Guid connection, string tabId
                 continue;
             }
 
-            await gate.WaitAsync(socketCts.Token);
-            var ct = socketCts.Token;
+            // Keep cancellation receivable even when command slots are busy.
+            if (!await gate.WaitAsync(0, socketCts.Token))
+            {
+                await native.SendPageAsync(connection, ErrorReply(id, "bridge command capacity exceeded"));
+                continue;
+            }
+            var requestKey = id.ToJsonString();
+            var requestCts = CancellationTokenSource.CreateLinkedTokenSource(socketCts.Token);
+            if (!requestTokens.TryAdd(requestKey, requestCts))
+            {
+                requestCts.Dispose(); gate.Release();
+                await native.SendPageAsync(connection, ErrorReply(id, "request id is already active"));
+                continue;
+            }
+            var ct = requestCts.Token;
             var worker = Task.Run(async () =>
             {
+                using var trace = RequestTrace.Begin(message);
                 try
                 {
                     var result = method.StartsWith("Target.", StringComparison.Ordinal) ||
@@ -382,7 +410,7 @@ static async Task PumpPageSocket(WebSocket socket, Guid connection, string tabId
                             ["params"] = parameters,
                             ["timeoutMs"] = timeoutMs,
                         }, timeoutMs, ct);
-                    await native.SendPageAsync(connection, new JsonObject { ["id"] = id.DeepClone(), ["result"] = result?.DeepClone() ?? new JsonObject() });
+                    await native.SendPageAsync(connection, TracedReply(new JsonObject { ["id"] = id.DeepClone(), ["result"] = result?.DeepClone() ?? new JsonObject() }, trace));
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
@@ -390,10 +418,12 @@ static async Task PumpPageSocket(WebSocket socket, Guid connection, string tabId
                 }
                 catch (Exception error)
                 {
-                    await native.SendPageAsync(connection, ErrorReply(id, error.Message));
+                    await native.SendPageAsync(connection, TracedReply(ErrorReply(id, error.Message), trace));
                 }
                 finally
                 {
+                    requestTokens.TryRemove(requestKey, out _);
+                    requestCts.Dispose();
                     gate.Release();
                 }
             });
@@ -420,6 +450,7 @@ static async Task PumpBrowserSocket(WebSocket socket, Guid connection, NativeCha
     using var gate = new SemaphoreSlim(MaxInFlight, MaxInFlight);
     using var socketCts = new CancellationTokenSource();
     var activeTasks = new ConcurrentDictionary<Task, byte>();
+    var requestTokens = new ConcurrentDictionary<string, CancellationTokenSource>();
     var receiveBuffer = new byte[64 * 1024];
 
     try
@@ -436,6 +467,7 @@ static async Task PumpBrowserSocket(WebSocket socket, Guid connection, NativeCha
                 continue;
             }
             if (message is null) break;
+            if (CancelRequest(message, requestTokens)) continue;
 
             JsonNode? id = null;
             string? method;
@@ -458,10 +490,24 @@ static async Task PumpBrowserSocket(WebSocket socket, Guid connection, NativeCha
                 continue;
             }
 
-            await gate.WaitAsync(socketCts.Token);
-            var ct = socketCts.Token;
+            // Keep cancellation receivable even when command slots are busy.
+            if (!await gate.WaitAsync(0, socketCts.Token))
+            {
+                await native.SendBrowserAsync(connection, ErrorReply(id, "bridge command capacity exceeded"));
+                continue;
+            }
+            var requestKey = id.ToJsonString();
+            var requestCts = CancellationTokenSource.CreateLinkedTokenSource(socketCts.Token);
+            if (!requestTokens.TryAdd(requestKey, requestCts))
+            {
+                requestCts.Dispose(); gate.Release();
+                await native.SendBrowserAsync(connection, ErrorReply(id, "request id is already active"));
+                continue;
+            }
+            var ct = requestCts.Token;
             var worker = Task.Run(async () =>
             {
+                using var trace = RequestTrace.Begin(message);
                 try
                 {
                     var payload = new JsonObject {
@@ -474,7 +520,7 @@ static async Task PumpBrowserSocket(WebSocket socket, Guid connection, NativeCha
                     var result = string.IsNullOrEmpty(sessionId)
                         ? await native.BrowserRequestAsync(method, parameters, timeoutMs: timeoutMs, cancellationToken: ct, clientId: connection.ToString("N"))
                         : await native.RequestAsync("cdp", payload, timeoutMs, ct);
-                    await native.SendBrowserAsync(connection, new JsonObject { ["id"] = id.DeepClone(), ["result"] = result?.DeepClone() ?? new JsonObject() });
+                    await native.SendBrowserAsync(connection, TracedReply(new JsonObject { ["id"] = id.DeepClone(), ["result"] = result?.DeepClone() ?? new JsonObject() }, trace));
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
@@ -482,10 +528,12 @@ static async Task PumpBrowserSocket(WebSocket socket, Guid connection, NativeCha
                 }
                 catch (Exception error)
                 {
-                    await native.SendBrowserAsync(connection, ErrorReply(id, error.Message));
+                    await native.SendBrowserAsync(connection, TracedReply(ErrorReply(id, error.Message), trace));
                 }
                 finally
                 {
+                    requestTokens.TryRemove(requestKey, out _);
+                    requestCts.Dispose();
                     gate.Release();
                 }
             });
@@ -504,6 +552,23 @@ static async Task PumpBrowserSocket(WebSocket socket, Guid connection, NativeCha
             await Task.WhenAll(activeTasks.Keys);
         }
     }
+}
+
+static bool CancelRequest(JsonObject message, ConcurrentDictionary<string, CancellationTokenSource> requests)
+{
+    if (message["method"]?.ToString() != "Raw.cancelRequest") return false;
+    var key = message["params"] is JsonObject parameters ? parameters["requestId"]?.ToJsonString() : null;
+    if (key is not null && requests.TryGetValue(key, out var request))
+    {
+        try { request.Cancel(); } catch (ObjectDisposedException) { /* request already finished */ }
+    }
+    return true;
+}
+
+static JsonObject TracedReply(JsonObject reply, RequestTrace? trace)
+{
+    if (trace is not null) reply["rawTrace"] = trace.ToJson();
+    return reply;
 }
 
 static JsonObject ErrorReply(JsonNode id, string message) => new() {
@@ -568,6 +633,60 @@ static async Task<JsonObject?> ReceiveJson(WebSocket socket, byte[]? sharedBuffe
         return obj;
     }
     finally { stream?.Dispose(); }
+}
+
+// Additive metadata only, scoped to one HTTP request or WS message. A pooled
+// connection never owns trace identity and no business data enters this class.
+sealed class RequestTrace : IDisposable
+{
+    static readonly AsyncLocal<RequestTrace?> current = new();
+    readonly RequestTrace? previous;
+    readonly long started = Stopwatch.GetTimestamp();
+    readonly object sync = new();
+    bool extensionObserved;
+    double? extensionMs;
+    public string Id { get; }
+    public bool Timings { get; }
+    public static RequestTrace? Current => current.Value;
+    RequestTrace(string id, bool timings) { Id = id; Timings = timings; previous = current.Value; current.Value = this; }
+    public static RequestTrace? Begin(string? id, bool timings) =>
+        id is not null && id.Length == 36 && Guid.TryParseExact(id, "D", out _) ? new RequestTrace(id, timings) : null;
+    public static RequestTrace? Begin(JsonObject request)
+    {
+        var id = request["traceId"] is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
+        var timings = request["traceTimings"] is JsonValue flag && flag.TryGetValue<bool>(out var enabled) && enabled;
+        return Begin(id, timings);
+    }
+    public void Dispose() => current.Value = previous;
+    public void NoteExtension(JsonNode? metadata)
+    {
+        if (metadata is not JsonObject fields || fields["traceId"] is not JsonValue id ||
+            !id.TryGetValue<string>(out var text) || text != Id) return;
+        lock (sync)
+        {
+            extensionObserved = true;
+            if (Timings && fields["durationMs"] is JsonValue duration && duration.TryGetValue<double>(out var ms) &&
+                double.IsFinite(ms) && ms >= 0 && ms <= 3_600_000) extensionMs = ms;
+        }
+    }
+    public JsonObject ToJson()
+    {
+        lock (sync)
+        {
+            var result = new JsonObject { ["traceId"] = Id, ["extensionObserved"] = extensionObserved };
+            if (Timings) result["hostMs"] = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            if (Timings && extensionMs.HasValue) result["extensionMs"] = extensionMs.Value;
+            return result;
+        }
+    }
+    public void WriteHeaders(IHeaderDictionary headers)
+    {
+        var fields = ToJson();
+        headers["X-Raw-Trace-Id"] = Id;
+        headers["X-Raw-Extension-Observed"] = fields["extensionObserved"]!.GetValue<bool>() ? "1" : "0";
+        if (fields["hostMs"] is not null) headers["X-Raw-Host-Ms"] = fields["hostMs"]!.GetValue<double>().ToString("F3", System.Globalization.CultureInfo.InvariantCulture);
+        if (fields["extensionMs"] is not null) headers["X-Raw-Extension-Ms"] = fields["extensionMs"]!.GetValue<double>().ToString("F3", System.Globalization.CultureInfo.InvariantCulture);
+    }
 }
 
 sealed class SocketRegistration(string? tabId, WebSocket socket)
@@ -656,6 +775,7 @@ sealed class SocketRegistration(string? tabId, WebSocket socket)
 sealed class NativeChannel(Stream input, Stream output, string browserKind, Action<string> log, string bridgeEpoch)
 {
     readonly ConcurrentDictionary<string, TaskCompletionSource<JsonNode?>> pending = new();
+    readonly ConcurrentDictionary<string, RequestTrace> pendingTraces = new();
     readonly ConcurrentDictionary<Guid, SocketRegistration> pageSockets = new();
     readonly ConcurrentDictionary<Guid, SocketRegistration> browserSockets = new();
     readonly SemaphoreSlim outputLock = new(1, 1);
@@ -802,24 +922,37 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
         var requestId = Guid.NewGuid().ToString("N");
         var completion = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
         pending[requestId] = completion;
+        var trace = RequestTrace.Current;
+        if (trace is not null) pendingTraces[requestId] = trace;
         // Full memory barrier paired with Interlocked.Exchange in FailAllPending prevents
         // StoreLoad reordering on x64 and ARM64 and guarantees we never write after EOF.
         if (Interlocked.CompareExchange(ref nativeClosed, 0, 0) != 0)
         {
             pending.TryRemove(requestId, out _);
+            pendingTraces.TryRemove(requestId, out _);
             if (completion.Task.IsFaulted) _ = completion.Task.Exception;
             throw new IOException("extension native channel closed");
         }
         try
         {
-            await SendNativeAsync(new JsonObject {
+            cancellationToken.ThrowIfCancellationRequested();
+            var request = new JsonObject {
                 ["kind"] = "request", ["requestId"] = requestId, ["op"] = op, ["payload"] = payload,
-            });
+            };
+            if (trace is not null) { request["traceId"] = trace.Id; request["traceTimings"] = trace.Timings; }
+            await SendNativeAsync(request);
             return await completion.Task.WaitAsync(TimeSpan.FromMilliseconds(timeoutMs), cancellationToken);
+        }
+        catch (Exception error) when (error is OperationCanceledException or TimeoutException)
+        {
+            // Per-request cancellation is independent from the pooled socket.
+            try { await SendNativeAsync(new JsonObject { ["kind"] = "cancel", ["requestId"] = requestId }); } catch (IOException) { }
+            throw;
         }
         finally
         {
             pending.TryRemove(requestId, out _);
+            pendingTraces.TryRemove(requestId, out _);
             if (completion.Task.IsFaulted) _ = completion.Task.Exception;
         }
     }
@@ -992,6 +1125,7 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
                         var requestId = message["requestId"]?.GetValue<string>();
                         if (requestId is not null && pending.TryRemove(requestId, out var completion))
                         {
+                            if (pendingTraces.TryRemove(requestId, out var trace)) trace.NoteExtension(message["rawTrace"]);
                             if (message["ok"]?.GetValue<bool>() == true) completion.TrySetResult(message["result"]?.DeepClone());
                             else completion.TrySetException(new InvalidOperationException(message["error"]?.GetValue<string>() ?? "extension request failed"));
                         }
