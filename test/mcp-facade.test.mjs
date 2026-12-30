@@ -1,10 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { mcpClient } from "../test-support/mcp-client.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -14,43 +13,15 @@ function createMcpClient(extraEnv = {}) {
   // Give the server its own home so a test never touches the developer's
   // ~/.raw (and so Windows, where os.homedir() ignores HOME, stays isolated).
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "raw-mcp-facade-"));
-  const child = spawn(process.execPath, [MCP_SCRIPT], {
-    stdio: ["pipe", "pipe", "pipe"],
-    env: { ...process.env, HOME: home, USERPROFILE: home, RAW_HOME: home, ...extraEnv },
-  });
-
-  const rl = readline.createInterface({ input: child.stdout });
-  let reqId = 1;
-  const pending = new Map();
-
-  rl.on("line", (line) => {
-    if (!line.trim()) return;
-    try {
-      const msg = JSON.parse(line);
-      if (msg.id && pending.has(msg.id)) {
-        const { resolve, reject } = pending.get(msg.id);
-        pending.delete(msg.id);
-        if (msg.error) reject(new Error(msg.error.message || JSON.stringify(msg.error)));
-        else resolve(msg.result);
-      }
-    } catch {
-      // Ignore
-    }
-  });
-
-  function call(method, params = {}) {
-    const id = reqId++;
-    return new Promise((resolve, reject) => {
-      pending.set(id, { resolve, reject });
-      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-    });
-  }
-
-  function close() {
-    child.kill();
-  }
-
-  return { call, close };
+  const client = mcpClient(MCP_SCRIPT, { ...process.env, HOME: home, USERPROFILE: home, RAW_HOME: home, ...extraEnv });
+  return {
+    call: async (method, params) => {
+      const message = await client.call(method, params);
+      if (message.error) throw new Error(message.error.message);
+      return message.result;
+    },
+    close: client.close,
+  };
 }
 
 test("MCP Facade: serves the browser tools over stdio JSON-RPC", async () => {

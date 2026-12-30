@@ -24,7 +24,8 @@ async function world(subprocess = false) {
   const client = mcpClient(script, { ...process.env, RAW_HOME: home, RAW_CLI: '', RAW_BROWSER_PORT: '', RAW_BROWSER_ACCOUNT: '',
     RAW_BRIDGE_BROWSER: 'chrome', RAW_MCP_SUBPROCESS: subprocess ? '1' : '0' });
   const close = async () => { await client.close(); await Promise.all(bridges.map((b) => b.close())); fs.rmSync(home, {recursive:true,force:true}); };
-  await client.call('initialize');
+  try { await client.call('initialize'); }
+  catch (error) { await close(); throw error; }
   return { home, bridges, client, select, close };
 }
 
@@ -108,5 +109,21 @@ test('MCP does not modify ownership or approve a broken configured policy', { ti
     const approval = await w.client.tool('raw_approve', { origin:'https://fixture.test', scope:'session' });
     assert.equal(approval.isError, true); assert.match(approval.text, /PERMISSIONS_/);
     assert.equal(fs.readFileSync(path.join(w.home, 'permissions.json'), 'utf8'), '{broken');
+  } finally { await w.close(); }
+});
+
+
+test('a later deny revokes session approval before any navigation', { timeout: 20_000 }, async () => {
+  const w = await world();
+  try {
+    const policy = path.join(w.home, 'permissions.json');
+    fs.writeFileSync(policy, JSON.stringify({defaultAccess:'ask',origins:{}}));
+    assert.equal((await w.client.tool('raw_approve', {origin:'https://fixture.test',scope:'session'})).isError, false);
+    fs.writeFileSync(policy, JSON.stringify({defaultAccess:'ask',origins:{'https://fixture.test':{access:'deny'}}}));
+    const result = await w.client.tool('raw_new', {url:'https://fixture.test/'});
+    assert.equal(result.isError, true); assert.match(result.text, /blocked/);
+    const approval = await w.client.tool('raw_approve', {origin:'https://fixture.test',scope:'session'});
+    assert.equal(approval.isError, true); assert.match(approval.text, /cannot override deny/);
+    assert.equal(w.bridges[0].state.calls.some((call) => call.path?.startsWith('/json/new')), false);
   } finally { await w.close(); }
 });

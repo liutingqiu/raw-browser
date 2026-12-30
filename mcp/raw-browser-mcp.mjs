@@ -11,7 +11,7 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { runIsolatedPageScript } from "./page-script.mjs";
-import { spawn } from "node:child_process";
+import { runSubprocess } from "./subprocess.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -435,47 +435,35 @@ function registerCancel(requestId, cancelFn) {
   };
 }
 
-function runRawSubprocess(argv, timeoutMs = DEFAULT_TIMEOUT, requestId, externalSignal) {
-  return new Promise((resolve) => {
-    if (externalSignal?.aborted || requests.get(requestId)?.cancelled) {
-      resolve({ ok: false, text: "raw command cancelled" });
-      return;
-    }
-    const child = spawn(NODE, [RAW_CLI, ...bridgeArgs(), ...argv], {
-      windowsHide: true,
+async function runRawSubprocess(argv, timeoutMs = DEFAULT_TIMEOUT, requestId, externalSignal) {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  const unregister = registerCancel(requestId, abort);
+  externalSignal?.addEventListener("abort", abort, { once: true });
+  if (externalSignal?.aborted) abort();
+  try {
+    const result = await runSubprocess(NODE, [RAW_CLI, ...bridgeArgs(), ...argv], {
+      timeoutMs, signal: controller.signal,
       env: { ...process.env, RAW_BRIDGE_BROWSER: selectedBrowser(), RAW_OWNER_LABEL: ownerLabel, RAW_TAB_BACKGROUND: "1",
         ...(isBuiltinCli(RAW_CLI) ? { RAW_MCP_TARGET_JSON: JSON.stringify(callContexts.getStore()?.target) } : {}) },
     });
-    const killChild = () => {
-      try { child.kill(); } catch { /* already gone */ }
-    };
-    const unregister = registerCancel(requestId, killChild);
-    const onAbort = () => killChild();
-    if (externalSignal) externalSignal.addEventListener("abort", onAbort, { once: true });
-    let stdout = "";
-    let stderr = "";
-    const timer = setTimeout(() => {
-      killChild();
-      resolve({ ok: false, text: `raw command timed out after ${timeoutMs}ms` });
-    }, timeoutMs);
-    child.stdout.on("data", (chunk) => { stdout += chunk; });
-    child.stderr.on("data", (chunk) => { stderr += chunk; });
-    child.on("error", (error) => {
-      clearTimeout(timer);
-      unregister();
-      if (externalSignal) externalSignal.removeEventListener("abort", onAbort);
-      resolve({ ok: false, text: String(error) });
-    });
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      unregister();
-      if (externalSignal) externalSignal.removeEventListener("abort", onAbort);
-      const raw = (stdout || stderr || `raw exited with code ${code}`).trim();
-      let value;
-      try { value = JSON.parse(raw); } catch { value = raw; }
-      resolve({ ok: code === 0, value, text: raw });
-    });
-  });
+    if (result.reason || result.error) {
+      const status = result.reason === "timeout" ? `DEADLINE_EXCEEDED: raw command timed out after ${timeoutMs}ms`
+        : result.reason === "cancelled" ? "CANCELLED: raw command cancelled" : String(result.error);
+      const cleanup = result.reason && result.error ? `
+PROCESS_CLEANUP_UNKNOWN: process tree cleanup could not be confirmed.` : "";
+      const effects = result.started ? `
+SIDE_EFFECT_UNKNOWN: the command may already have acted; inspect before retrying. Cancellation does not undo website actions.` : "";
+      return { ok: false, text: status + cleanup + effects };
+    }
+    const raw = (result.stdout || result.stderr || `raw exited with code ${result.code}`).trim();
+    let value;
+    try { value = JSON.parse(raw); } catch { value = raw; }
+    return { ok: result.code === 0, value, text: raw };
+  } finally {
+    unregister();
+    externalSignal?.removeEventListener("abort", abort);
+  }
 }
 
 async function runRaw(argv, timeoutMs = DEFAULT_TIMEOUT, requestId, externalSignal) {
@@ -541,8 +529,10 @@ function selectedBrowser() { return callContexts.getStore()?.target.browser ?? b
 async function prepareCallContext(name, args, requestId) {
   const wanted = name === "raw_use" && ["edge", "chrome"].includes(String(args.browser).toLowerCase())
     ? String(args.browser).toLowerCase() : browser;
+  const needsBridge = name !== "raw_approve" && tools.some((tool) => tool.name === name) &&
+    (name !== "raw_use" || ["edge", "chrome"].includes(String(args.browser).toLowerCase()));
   let target;
-  if (bridgeClient && name !== "raw_approve") {
+  if (bridgeClient && needsBridge) {
     const controller = new AbortController();
     const unregister = registerCancel(requestId, () => controller.abort());
     try {
@@ -552,7 +542,7 @@ async function prepareCallContext(name, args, requestId) {
     // External CLI adapters own their routing. Keep the compatibility namespace.
     const rawHome = process.env.RAW_HOME || path.join(os.homedir(), ".raw");
     const configPath = process.env.RAW_BRIDGE_CONFIG || path.join(rawHome, wanted + '-bridge.json');
-    target = Object.freeze(name !== "raw_approve" && fs.existsSync(configPath) ? resolveBridgeConfig({ browser: wanted, env: process.env })
+    target = Object.freeze(needsBridge && fs.existsSync(configPath) ? resolveBridgeConfig({ browser: wanted, env: process.env })
       : { browser: wanted, port: Number(process.env.RAW_BROWSER_PORT) || null });
   }
   const key = targetKey(target);
@@ -734,10 +724,10 @@ const sessionOrigins = new Set();
 function checkOrigin(url) {
   const decision = accessFor(url, { file: PERMISSIONS_FILE });
   if (!decision.origin) return decision;
-  if (sessionOrigins.has(decision.origin)) return { ...decision, decision: "allow", source: "session" };
   if (decision.decision === "deny") {
     throw new Error(`origin ${decision.origin} is blocked by ${PERMISSIONS_FILE}`);
   }
+  if (sessionOrigins.has(decision.origin)) return { ...decision, decision: "allow", source: "session" };
   if (decision.decision === "ask") {
     throw new Error(
       `origin ${decision.origin} is not approved; ask the user, then call ` +
@@ -1130,6 +1120,9 @@ async function callTool(name, args = {}, requestId) {
       if (!approved) return { text: `not an http(s) origin: ${origin}`, isError: true };
       try {
         assertPermissionsHealthy(PERMISSIONS_FILE);
+        if (scope === "session" && accessFor(approved, { file: PERMISSIONS_FILE }).decision === "deny") {
+          throw new Error("origin " + approved + " is denied by policy; session approval cannot override deny");
+        }
         if (scope === "persistent") approveOrigin(approved, { file: PERMISSIONS_FILE });
       } catch (error) {
         return { text: error.message, isError: true };

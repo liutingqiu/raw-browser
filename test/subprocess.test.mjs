@@ -1,0 +1,80 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { runSubprocess } from "../mcp/subprocess.mjs";
+import { mcpClient } from "../test-support/mcp-client.mjs";
+
+function fixture() {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "raw-subprocess-"));
+  const script = path.join(home, "cli.mjs");
+  fs.writeFileSync(script, `
+    import fs from 'node:fs';
+    import { spawn } from 'node:child_process';
+    process.on('SIGTERM', () => {});
+    if (process.env.RAW_FIXTURE_DESCENDANT === '1') {
+      spawn(process.execPath, ['-e', "process.on('SIGTERM',()=>{}); setTimeout(()=>require('fs').writeFileSync(process.env.RAW_FIXTURE_MARKER,'late'),700); setInterval(()=>{},1000)"], {stdio:'ignore'});
+    }
+    fs.writeFileSync(process.env.RAW_FIXTURE_READY, String(process.pid));
+    setTimeout(() => fs.writeFileSync(process.env.RAW_FIXTURE_MARKER, 'late'), 700);
+    setInterval(() => {}, 1000);
+  `);
+  return { home, script, marker: path.join(home, "marker"), ready: path.join(home, "ready"),
+    close: () => fs.rmSync(home, { recursive: true, force: true }) };
+}
+const envFor = (f) => ({ ...process.env, RAW_FIXTURE_MARKER: f.marker, RAW_FIXTURE_READY: f.ready });
+async function ready(f) {
+  const deadline = Date.now() + 3_000;
+  while (!fs.existsSync(f.ready)) {
+    if (Date.now() > deadline) throw new Error("fixture did not start");
+    await delay(10);
+  }
+}
+
+test("subprocess captures output and reports spawn failure without hanging", async () => {
+  const result = await runSubprocess(process.execPath, ['-e', 'process.stdout.write("ok")'], { timeoutMs: 2_000 });
+  assert.equal(result.code, 0); assert.equal(result.stdout, "ok");
+  const failed = await runSubprocess(path.join(os.tmpdir(), 'raw-missing-command'), [], { timeoutMs: 2_000 });
+  assert.equal(failed.error.code, "ENOENT"); assert.equal(failed.started, false);
+  assert.equal((await runSubprocess(process.execPath, ['-e', 'throw 1'], { signal: AbortSignal.abort() })).started, false);
+});
+
+test("subprocess timeout escalates ignored TERM and waits for exit before replying", { timeout: 5_000 }, async () => {
+  const f = fixture();
+  try {
+    const result = await runSubprocess(process.execPath, [f.script], { timeoutMs: 250, env: envFor(f) });
+    assert.equal(result.reason, "timeout");
+    if (process.platform !== "win32") assert.equal(result.exitSignal, "SIGKILL");
+    await delay(800); assert.equal(fs.existsSync(f.marker), false, "no delayed action after timeout reply");
+  } finally { f.close(); }
+});
+
+test("subprocess cancellation stops ordinary descendants before releasing the request", { timeout: 5_000 }, async () => {
+  const f = fixture(), controller = new AbortController();
+  try {
+    const running = runSubprocess(process.execPath, [f.script], { timeoutMs: 3_000, signal: controller.signal,
+      env: { ...envFor(f), RAW_FIXTURE_DESCENDANT: '1' } });
+    await ready(f); controller.abort();
+    assert.equal((await running).reason, "cancelled");
+    await delay(800); assert.equal(fs.existsSync(f.marker), false, "descendant must not act after cancellation");
+  } finally { f.close(); }
+});
+
+for (const cancel of [false, true]) test("MCP external CLI terminal result waits for termination; cancel=" + cancel, { timeout: 6_000 }, async () => {
+  const f = fixture();
+  const client = mcpClient(path.resolve(import.meta.dirname, '../mcp/raw-browser-mcp.mjs'), {
+    ...envFor(f), RAW_HOME: f.home, RAW_CLI: f.script, RAW_MCP_TIMEOUT_MS: cancel ? '3000' : '250',
+  });
+  try {
+    const request = client.request('tools/call', { name: 'raw_tabs', arguments: {} });
+    if (cancel) { await ready(f); client.cancel(request.id); }
+    const response = (await request.promise).result;
+    assert.equal(response.isError, true);
+    assert.match(response.content[0].text, cancel ? /CANCELLED/ : /DEADLINE_EXCEEDED/);
+    assert.match(response.content[0].text, /SIDE_EFFECT_UNKNOWN/);
+    assert.deepEqual((await client.call('ping')).result, {});
+    await delay(800); assert.equal(fs.existsSync(f.marker), false);
+  } finally { await client.close(); f.close(); }
+});
