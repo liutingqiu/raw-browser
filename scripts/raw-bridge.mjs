@@ -347,7 +347,7 @@ function keySpec(chord) {
 
 const TAB_SCOPED = new Set([
   "goto", "eval", "title", "url", "text", "html", "snapshot", "click", "fill",
-  "press", "scroll", "select", "screenshot", "cookies", "proxy", "history", "frames", "notify",
+  "press", "scroll", "select", "screenshot", "cookies", "proxy", "history", "frames", "notify", "page-api",
 ]);
 
 /** close a WebSocket and wait for the close handshake, so process.exit()
@@ -883,7 +883,7 @@ export function createBridgeClient({
     const present = await channel.send(
       "Runtime.evaluate",
       {
-        expression: `typeof window.__mai !== 'undefined' && globalThis.__rawHelpersVer === ${JSON.stringify(PAGE_HELPERS_VERSION)}`,
+        expression: `typeof window.__mai !== 'undefined' && window.__mai.contractVersion === 2 && globalThis.__rawHelpersVer === ${JSON.stringify(PAGE_HELPERS_VERSION)}`,
         returnByValue: true,
       },
       ctx.timeoutMs,
@@ -922,7 +922,7 @@ export function createBridgeClient({
       return result?.result?.value;
     }
     const verLiteral = JSON.stringify(PAGE_HELPERS_VERSION);
-    const fused = `(() => { if (typeof window.__mai === 'undefined' || globalThis.__rawHelpersVer !== ${verLiteral}) return { __rawNeedHelpers: true }; return { __rawOk: true, value: (${bodyExpr}) }; })()`;
+    const fused = `(() => { if (typeof window.__mai === 'undefined' || window.__mai.contractVersion !== 2 || globalThis.__rawHelpersVer !== ${verLiteral}) return { __rawNeedHelpers: true }; return { __rawOk: true, value: (${bodyExpr}) }; })()`;
     const r = await channel.send(
       "Runtime.evaluate",
       {
@@ -1028,6 +1028,64 @@ export function createBridgeClient({
   }
 
   const commands = {
+    /** Same PageHandle implementation as CLI scripts, using this call's pinned transport. */
+    async 'page-api'(ctx, tabId, name, rawArgs = []) {
+      const { resolvePageOperation } = await import('../dist/page-operations.js');
+      const method = resolvePageOperation(name);
+      if (!method) throw targetError('PAGE_METHOD_UNSUPPORTED', 'unsupported tab-bound page operation: ' + name);
+      const args = typeof rawArgs === 'string' ? JSON.parse(rawArgs) : rawArgs;
+      if (!Array.isArray(args)) throw new Error('page-api arguments must be an array');
+      const id = await resolveTab(tabId, ctx);
+      return await withPage(id, async (channel) => {
+        const { channel: browserChannel } = acquireChannel('browser', null, ctx);
+        browserChannel.inFlight++;
+        const deadline = Date.now() + ctx.timeoutMs;
+        const unsubscribers = [];
+        const transport = (socket) => ({
+          send: (operation, params = {}, timeoutMs = ctx.timeoutMs) => {
+            if (ctx.signal?.aborted) throw targetError('CANCELLED', 'page operation was cancelled');
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) throw targetError('DEADLINE_EXCEEDED', 'page operation deadline exceeded');
+            return socket.send(operation, params, Math.min(timeoutMs, remaining), ctx.signal);
+          },
+          on: (event, listener) => {
+            const off = socket.on(event, listener);
+            unsubscribers.push(off);
+            return off;
+          },
+        });
+        try {
+          const { createPageHandleForTransport } = await import('../dist/browser.js');
+          const page = createPageHandleForTransport({
+            pageTransport: transport(channel), browserTransport: transport(browserChannel),
+            targetId: id, externalBridge: true, signal: ctx.signal,
+            downloadDirectory: env.RAW_DOWNLOAD_DIR || path.join(env.RAW_HOME || path.join(os.homedir(), '.raw'), 'downloads'),
+          });
+          // A detached target must fail here; never silently use the active tab.
+          await channel.send('Page.enable', {}, Math.max(1, deadline - Date.now()), ctx.signal);
+          if (method === 'frameResolve') {
+            const frame = await page.frame(args[0]);
+            return { id: frame.id, url: frame.url, loaderId: frame.loaderId };
+          }
+          if (method === 'frameOperation') {
+            const [scope, operation, frameArgs = []] = args;
+            if (!scope || typeof scope.id !== 'string' || typeof scope.url !== 'string') throw new Error('frame operation requires a resolved immutable descriptor');
+            const frameMethod = resolvePageOperation(operation);
+            if (!frameMethod || !Array.isArray(frameArgs)) throw new Error('invalid frame operation');
+            const frame = await page.frame(scope);
+            if (typeof frame[frameMethod] !== 'function') throw targetError('FRAME_METHOD_UNSUPPORTED', 'operation is not available in frame scope');
+            return await frame[frameMethod](...frameArgs);
+          }
+          if (typeof page[method] !== 'function') throw targetError('PAGE_METHOD_UNSUPPORTED', 'page operation is unavailable: ' + method);
+          return await page[method](...args);
+        } finally {
+          for (const off of unsubscribers) off();
+          browserChannel.inFlight = Math.max(0, browserChannel.inFlight - 1);
+          browserChannel.lastUsedAt = Date.now();
+          if (!pooling) await browserChannel.close();
+        }
+      }, ctx);
+    },
     async status(ctx) {
       const cfg = ctx.target;
       const version = cfg.version ?? await httpRequest("/json/version", {}, ctx);
@@ -1127,9 +1185,10 @@ export function createBridgeClient({
     },
 
     async text(ctx, tabId, selector) {
+      if (typeof selector === 'string' && selector.trim().startsWith('{')) selector = JSON.parse(selector);
       const id = await resolveTab(tabId, ctx);
       return await withPage(id, async (channel) => {
-        if (!selector) {
+        if (selector === undefined || selector === null) {
           return await evaluateChannel(channel, "document.body ? document.body.innerText : ''", ctx);
         }
         const expression = `(() => { const el = window.__mai.find(${JSON.stringify(selector)}); return el ? (el.innerText || el.textContent || '') : null; })()`;
@@ -1138,10 +1197,11 @@ export function createBridgeClient({
     },
 
     async html(ctx, tabId, selector) {
+      if (typeof selector === 'string' && selector.trim().startsWith('{')) selector = JSON.parse(selector);
       const id = await resolveTab(tabId, ctx);
       return await withPage(id, async (channel) => {
         let value;
-        if (!selector) {
+        if (selector === undefined || selector === null) {
           value = await evaluateChannel(channel, "document.documentElement.outerHTML", ctx);
         } else {
           const expression = `(() => { const el = window.__mai.find(${JSON.stringify(selector)}); return el ? el.outerHTML : null; })()`;
@@ -1152,12 +1212,13 @@ export function createBridgeClient({
     },
 
     /** a compact, numbered list of interactive elements plus page text */
-    async snapshot(ctx, tabId) {
+    async snapshot(ctx, tabId, rawOptions) {
+      const options = rawOptions ? (typeof rawOptions === 'string' ? JSON.parse(rawOptions) : rawOptions) : {};
       const id = await resolveTab(tabId, ctx);
       return await withPage(id, async (channel) => {
         const data = await evalWithHelpers(
           channel,
-          "({ snapshot: window.__mai.snapshot({ scope: 'full' }), title: document.title, url: location.href })",
+          `window.__mai.snapshotData(${JSON.stringify({scope: 'full', ...options})})`,
           ctx,
         );
         const snapshot = data?.snapshot ?? "";
@@ -1169,15 +1230,17 @@ export function createBridgeClient({
           type: match[3] ?? "",
           label: match[4],
         }));
-        return { title, url, elements, snapshot };
+        return { title, url, elements: data?.elements ?? elements, snapshot, ...(data?.snapshotId ? {snapshotId: data.snapshotId, documentId: data.documentId, truncated: data.truncated} : {}) };
       }, ctx, { idempotent: true });
     },
 
-    async click(ctx, tabId, selector) {
+    async click(ctx, tabId, selector, rawOptions) {
+      if (typeof selector === 'string' && selector.trim().startsWith('{')) selector = JSON.parse(selector);
+      const options = rawOptions ? (typeof rawOptions === 'string' ? JSON.parse(rawOptions) : rawOptions) : {};
       const id = await resolveTab(tabId, ctx);
       return await withPage(id, async (channel) => {
         const click = () => channel.send("Raw.click", {
-          selector, helpersVersion: PAGE_HELPERS_VERSION,
+          selector, options, helpersVersion: PAGE_HELPERS_VERSION,
           ...(channel.helpersInstalled ? {} : { helpersSource: getHelpersSource() }),
         }, ctx.timeoutMs, ctx.signal);
         let result = await click();
@@ -1185,7 +1248,7 @@ export function createBridgeClient({
         // navigation dropped the locator engine; only that case is replayable.
         if (result?.helpersRequired === true) { channel.helpersInstalled = false; result = await click(); }
         if (result?.helpersRequired === true) throw new Error("page helpers could not be installed for click");
-        if (result?.clicked !== selector || !Number.isFinite(result?.at?.x) || !Number.isFinite(result?.at?.y)) {
+        if (JSON.stringify(result?.clicked) !== JSON.stringify(selector) || !Number.isFinite(result?.at?.x) || !Number.isFinite(result?.at?.y)) {
           throw new Error("Raw.click returned an invalid result; update the Raw host and extension together");
         }
         channel.helpersInstalled = true;
@@ -1194,6 +1257,7 @@ export function createBridgeClient({
     },
 
     async fill(ctx, tabId, selector, value) {
+      if (typeof selector === 'string' && selector.trim().startsWith('{')) selector = JSON.parse(selector);
       const id = await resolveTab(tabId, ctx);
       return await withPage(id, async (channel) => {
         const written = await evalWithHelpers(
@@ -1261,12 +1325,13 @@ export function createBridgeClient({
     },
 
     async select(ctx, tabId, selector, value) {
+      if (typeof selector === 'string' && selector.trim().startsWith('{')) selector = JSON.parse(selector);
       const id = await resolveTab(tabId, ctx);
       return await withPage(id, async (channel) => {
         const valueOut = await evalWithHelpers(
           channel,
           `(() => {
-            const el = window.__mai.find(${JSON.stringify(selector)});
+            const el = window.__mai.find(${JSON.stringify(selector)}, {strict: true});
             if (!el || el.tagName !== 'SELECT') return { error: 'element not found or not a select' };
             const wanted = ${JSON.stringify(String(value ?? ""))};
             const option = [...el.options].find((item) => item.value === wanted || item.label === wanted || item.text === wanted);

@@ -58,7 +58,7 @@ export async function identityBridge(profileId, token = 'fixture-token') {
         if (message.method === 'Raw.cancelRequest') continue;
         let result = {};
         if (message.method === 'Runtime.evaluate') {
-          const isUrl = message.params?.expression?.includes('return (location.href)');
+          const isUrl = message.params?.expression === 'location.href' || message.params?.expression?.includes('return (location.href)');
           if (isUrl) state.onUrl?.();
           result = { result: { value: isUrl ? 'https://' + profileId + '.test/' : true } };
         }

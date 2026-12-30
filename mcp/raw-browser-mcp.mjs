@@ -11,6 +11,7 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { runIsolatedPageScript } from "./page-script.mjs";
+import { PAGE_OPERATIONS, PAGE_ALIASES, resolvePageOperation } from '../dist/page-operations.js';
 import { runSubprocess } from "./subprocess.mjs";
 import { createCleanupQuarantine } from "./quarantine.mjs";
 import { createTraceWriter, traceResultCode, consumeTraceDiagnostics } from "./trace.mjs";
@@ -87,6 +88,16 @@ const bridgeClient = isBuiltinCli(RAW_CLI)
   : null;
 
 const MAX_IMAGE_BYTES = Number(process.env.RAW_MCP_MAX_IMAGE_BYTES || 8_000_000);
+const LOCATOR_SCHEMA = {
+  anyOf: [
+    { type: 'string' }, { type: 'integer', minimum: 0 },
+    { type: 'object', properties: {
+      selector: { anyOf: [{ type: 'string' }, { type: 'integer', minimum: 0 }] },
+      ref: { type: 'integer', minimum: 0 }, snapshotId: { type: 'string' },
+      root: { type: 'string' }, exact: { type: 'boolean' }, nth: { type: 'integer', minimum: 0 }, strict: { type: 'boolean' },
+    }, additionalProperties: false },
+  ],
+};
 
 const tools = [
   {
@@ -195,7 +206,7 @@ const tools = [
     inputSchema: {
       type: "object",
       properties: {
-        selector: { type: "string", description: "Optional locator (CSS, XPath, text=, role=, #index)" },
+        selector: { ...LOCATOR_SCHEMA, description: "Optional locator or scoped snapshot reference" },
         tabId: { type: "string" },
       },
       additionalProperties: false,
@@ -207,7 +218,7 @@ const tools = [
     inputSchema: {
       type: "object",
       properties: {
-        selector: { type: "string", description: "Optional locator" },
+        selector: { ...LOCATOR_SCHEMA, description: "Optional locator" },
         tabId: { type: "string" },
       },
       additionalProperties: false,
@@ -231,17 +242,18 @@ const tools = [
     description: "Return a numbered interactive-element snapshot plus page text. Indices work with #N locators.",
     inputSchema: {
       type: "object",
-      properties: { tabId: { type: "string" } },
+      properties: { tabId: { type: "string" }, scope: {type: 'string', enum: ['full', 'viewport']}, root: {type: 'string'}, max: {type: 'integer', minimum: 1, maximum: 2000} },
       additionalProperties: false,
     },
   },
   {
     name: "raw_click",
-    description: "Click the first element matching a locator using a real mouse event.",
+    description: "Wait for a unique actionable locator and click it once using real mouse input.",
     inputSchema: {
       type: "object",
       properties: {
-        selector: { type: "string", description: "CSS, XPath, text=, role=, or #index from raw_snapshot" },
+        selector: { ...LOCATOR_SCHEMA, description: "CSS, XPath, text=, role=, #index, or scoped snapshot reference" },
+        options: {type: 'object', properties: {timeoutMs: {type: 'number'}, strict: {type: 'boolean'}}, additionalProperties: false},
         tabId: { type: "string" },
       },
       required: ["selector"],
@@ -254,7 +266,7 @@ const tools = [
     inputSchema: {
       type: "object",
       properties: {
-        selector: { type: "string" },
+        selector: LOCATOR_SCHEMA,
         value: { type: "string" },
         tabId: { type: "string" },
       },
@@ -293,7 +305,7 @@ const tools = [
     inputSchema: {
       type: "object",
       properties: {
-        selector: { type: "string" },
+        selector: LOCATOR_SCHEMA,
         value: { type: "string", description: "Option value or visible label" },
         tabId: { type: "string" },
       },
@@ -307,7 +319,7 @@ const tools = [
     inputSchema: {
       type: "object",
       properties: {
-        selector: { type: "string" },
+        selector: LOCATOR_SCHEMA,
         state: { type: "string", enum: ["attached", "visible", "hidden", "detached"] },
         timeoutMs: { type: "number", description: "Default 15000, max 120000" },
         tabId: { type: "string" },
@@ -457,7 +469,7 @@ async function dispatchRawSubprocess(argv, timeoutMs = DEFAULT_TIMEOUT, requestI
   externalSignal?.addEventListener("abort", abort, { once: true });
   if (externalSignal?.aborted) abort();
   try {
-    const result = await runSubprocess(NODE, [RAW_CLI, ...bridgeArgs(), ...argv], {
+    const result = await runSubprocess(NODE, [RAW_CLI, ...bridgeArgs(), ...argv.map((arg) => arg && typeof arg === 'object' ? JSON.stringify(arg) : String(arg))], {
       timeoutMs, signal: controller.signal,
       env: { ...process.env, RAW_BRIDGE_BROWSER: selectedBrowser(), RAW_OWNER_LABEL: ownerLabel, RAW_TAB_BACKGROUND: "1",
         ...(isBuiltinCli(RAW_CLI) ? { RAW_MCP_TARGET_JSON: JSON.stringify(callContexts.getStore()?.target),
@@ -701,7 +713,7 @@ function sleepAbortable(ms, signal) {
 async function waitForSelector(tabId, selector, { state = "visible", timeoutMs = 15_000, requestId, signal } = {}) {
   const deadline = Date.now() + Math.max(100, Math.min(Number(timeoutMs) || 15_000, 120_000));
   const expression =
-    `(() => { const sel = ${JSON.stringify(String(selector))}; const state = ${JSON.stringify(String(state))};` +
+    `(() => { const sel = ${JSON.stringify(selector)}; const state = ${JSON.stringify(String(state))};` +
     ` const el = (window.__mai && window.__mai.find) ? window.__mai.find(sel) : document.querySelector(sel);` +
     ` const visible = (node) => { if (!node) return false; const r = node.getBoundingClientRect();` +
     ` if (r.width < 1 || r.height < 1) return false; const s = getComputedStyle(node);` +
@@ -714,7 +726,8 @@ async function waitForSelector(tabId, selector, { state = "visible", timeoutMs =
     const remaining = Math.max(50, deadline - Date.now());
     const result = await runRaw(["eval", String(tabId), expression], Math.min(15_000, remaining), requestId, signal);
     if (signal?.aborted) throw new Error("raw command cancelled");
-    if (result.ok && result.value === true) return `selector ${selector} is ${state}`;
+    if (!result.ok) throw new Error(asText(result.value ?? result.text));
+    if (result.value === true) return `selector ${JSON.stringify(selector)} is ${state}`;
     if (Date.now() >= deadline) throw new Error(`timed out waiting for ${selector} to be ${state}`);
     await sleepAbortable(Math.min(delay, Math.max(1, deadline - Date.now())), signal);
     delay = Math.min(150, delay * 2);
@@ -758,6 +771,24 @@ async function runPageScript(code, tabId, timeoutMs = 120_000, requestId) {
     waitFor: ([selector, opts], signal) => waitForSelector(tabId, selector,
       { ...(opts ?? {}), timeoutMs: Math.min(Number(opts?.timeoutMs) || 15_000, Math.max(1, deadline - Date.now())), requestId, signal }),
   };
+  // The bundled transport shares PageHandle's maintained operations with CLI
+  // scripts. External CLI adapters keep their existing, explicitly smaller API.
+  for (const name of [...Object.keys(PAGE_OPERATIONS), ...Object.keys(PAGE_ALIASES)]) {
+    if (!USE_IN_PROCESS_BRIDGE && Object.hasOwn(methods, name)) continue;
+    methods[name] = async (args, signal) => {
+      if (!USE_IN_PROCESS_BRIDGE) throw new Error('PAGE_METHOD_UNSUPPORTED: this operation requires the bundled in-process bridge');
+      assertWritable(tabId);
+      const operation = resolvePageOperation(name);
+      if (operation === 'goto') checkOrigin(args[0]);
+      if (operation === 'perform' && args[0]?.type === 'goto') checkOrigin(args[0].url);
+      if (PAGE_OPERATIONS[operation] !== 'read') mayHaveEffects = true;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0 || controller.signal.aborted || signal.aborted) throw new Error('raw_run cancelled or deadline exceeded before page operation');
+      const result = await runRaw(['page-api', tabId, operation, args], remaining, requestId, signal);
+      if (!result.ok) throw new Error(asText(result.value ?? result.text));
+      return result.value;
+    };
+  }
   for (const [name, method] of Object.entries(methods)) {
     methods[name] = (args, signal) => callContexts.run(context, () => method(args, signal));
   }
@@ -1227,7 +1258,7 @@ async function callTool(name, args = {}, requestId) {
       const tabId = targetTab(args.tabId);
       const argv = ["text"];
       if (tabId) argv.push(String(tabId));
-      if (args.selector) argv.push(String(args.selector));
+      if (args.selector !== undefined) argv.push(args.selector);
       const result = await runRaw(argv, DEFAULT_TIMEOUT, requestId);
       return { text: withNote(asText(result.value ?? result.text), tabId), isError: !result.ok };
     }
@@ -1235,7 +1266,7 @@ async function callTool(name, args = {}, requestId) {
       const tabId = targetTab(args.tabId);
       const argv = ["html"];
       if (tabId) argv.push(String(tabId));
-      if (args.selector) argv.push(String(args.selector));
+      if (args.selector !== undefined) argv.push(args.selector);
       const result = await runRaw(argv, DEFAULT_TIMEOUT, requestId);
       return { text: withNote(asText(result.value ?? result.text, 50_000), tabId), isError: !result.ok };
     }
@@ -1256,9 +1287,11 @@ async function callTool(name, args = {}, requestId) {
       const tabId = targetTab(args.tabId);
       const argv = ["snapshot"];
       if (tabId) argv.push(String(tabId));
+      if (args.scope || args.root || args.max) argv.push(JSON.stringify({scope: args.scope, root: args.root, max: args.max}));
       const result = await runRaw(argv, DEFAULT_TIMEOUT, requestId);
       const value = result.value;
-      const text = value && typeof value === "object" && value.snapshot !== undefined ? value.snapshot : asText(value ?? result.text);
+      const text = value && typeof value === "object" && value.snapshot !== undefined
+        ? (value.snapshotId ? 'snapshotId: ' + value.snapshotId + '\n' : '') + value.snapshot : asText(value ?? result.text);
       return { text: withNote(asText(text, 30_000), tabId), isError: !result.ok };
     }
     case "raw_click": {
@@ -1270,7 +1303,8 @@ async function callTool(name, args = {}, requestId) {
       }
       const argv = ["click"];
       if (tabId) argv.push(String(tabId));
-      argv.push(String(args.selector));
+      argv.push(args.selector);
+      if (args.options) argv.push(JSON.stringify(args.options));
       const result = await runRaw(argv, DEFAULT_TIMEOUT, requestId);
       return { text: withNote(asText(result.value ?? result.text), tabId), isError: !result.ok };
     }
@@ -1283,7 +1317,7 @@ async function callTool(name, args = {}, requestId) {
       }
       const argv = ["fill"];
       if (tabId) argv.push(String(tabId));
-      argv.push(String(args.selector), String(args.value ?? ""));
+      argv.push(args.selector, String(args.value ?? ""));
       const result = await runRaw(argv, DEFAULT_TIMEOUT, requestId);
       return { text: withNote(asText(result.value ?? result.text), tabId), isError: !result.ok };
     }
@@ -1318,7 +1352,7 @@ async function callTool(name, args = {}, requestId) {
       }
       if (args.selector === undefined) return { text: "raw_select needs selector", isError: true };
       const result = await runRaw(
-        ["select", tabId, String(args.selector), String(args.value ?? "")],
+        ["select", tabId, args.selector, String(args.value ?? "")],
         DEFAULT_TIMEOUT,
         requestId,
       );
@@ -1331,12 +1365,12 @@ async function callTool(name, args = {}, requestId) {
       } catch (error) {
         return { text: error.message, isError: true };
       }
-      if (!args.selector) return { text: "raw_wait needs selector", isError: true };
+      if (args.selector === undefined) return { text: "raw_wait needs selector", isError: true };
       const state = ["attached", "visible", "hidden", "detached"].includes(args.state) ? args.state : "visible";
       const controller = new AbortController();
       const unregister = registerCancel(requestId, () => controller.abort());
       try {
-        const text = await waitForSelector(tabId, String(args.selector), {
+        const text = await waitForSelector(tabId, args.selector, {
           state,
           timeoutMs: Number(args.timeoutMs ?? 15_000),
           requestId,

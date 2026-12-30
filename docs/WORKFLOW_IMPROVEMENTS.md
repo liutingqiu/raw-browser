@@ -49,3 +49,8 @@ separate from this source branch; source changes do not establish deployment.
   deadlines, and page control wrappers. Standalone Chrome smoke and 7/7 CDP
   page checks passed. The 1,200-button gate verifies unique references and all
   ordered labels, independent of pre-existing document reference numbers.
+- Stage 2 (transport): the bundled in-process MCP path dispatches the portable
+  registry through fixed page transports. Worker callbacks are revoked at the
+  owning deadline. Fixture and worker tests passed; real extension acceptance
+  checked a new receipt different from the pre-click condition, file upload,
+  frame fill, scoped pause/observe/resume, and a confirmed task download.

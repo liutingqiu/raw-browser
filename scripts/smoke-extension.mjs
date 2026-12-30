@@ -121,14 +121,24 @@ try {
   const display = await waitFor(() => /^\d+\s*$/.test(displayText) && ':' + displayText.trim(), 'isolated X display');
   const fixtureHtml = '<!doctype html><title>Raw isolated acceptance</title><label>Name<input id="name"></label>' +
     '<button id="apply">Apply</button><p id="result">Local fixture only</p><a id="download" href="/download" download>Download local receipt</a>' +
+    '<input id="upload" type="file"><button class="duplicate">Repeated</button><button class="duplicate">Repeated</button>' +
+    '<table id="records"><tr><th>Name</th><th>State</th></tr><tr><td>Fixture</td><td>Ready</td></tr></table>' +
+    '<div id="scroller" style="height:40px;overflow:auto"><div style="height:300px">Container contents</div></div>' +
+    '<iframe src="/frame" title="Local widget"></iframe>' +
     '<script>window.fixtureEvents=[];for(const type of ["pointerdown","mousedown","pointerup","mouseup","click"])' +
     'document.addEventListener(type,event=>fixtureEvents.push({type,target:event.target.id,trusted:event.isTrusted,x:event.clientX,y:event.clientY,at:performance.now(),visibility:document.visibilityState,focus:document.hasFocus()}),true);' +
     'document.querySelector("#apply").addEventListener("click",()=>{document.body.dataset.value=document.querySelector("#name").value;document.querySelector("#result").textContent=document.body.dataset.value;});</script>' ;
   const downloadBytes = Buffer.from('Raw isolated fixture receipt\n');
   fixture = http.createServer((req, res) => {
-    if (req.url === '/download') {
-      res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Disposition': 'attachment; filename=raw-acceptance.txt', 'Content-Length': downloadBytes.length });
+    const requestUrl = new URL(req.url, 'http://fixture.invalid');
+    if (requestUrl.pathname === '/download') {
+      const filename = requestUrl.searchParams.has('task') ? 'raw-task-receipt.txt' : 'raw-acceptance.txt';
+      res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Disposition': 'attachment; filename=' + filename, 'Content-Length': downloadBytes.length });
       res.end(downloadBytes); return;
+    }
+    if (requestUrl.pathname === '/frame') {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.end('<!doctype html><title>Widget</title><label>Widget<input id="widget"></label><p id="frame-receipt">Frame ready</p>'); return;
     }
     res.setHeader('Content-Type', 'text/html; charset=utf-8'); res.end(fixtureHtml);
   });
@@ -198,6 +208,7 @@ try {
       ...process.env, RAW_HOME: rawHome, RAW_BRIDGE_BROWSER: 'chrome', RAW_BROWSER_ACCOUNT: profile.profileId,
       RAW_BROWSER_PORT: '', RAW_CLI: path.join(packageRoot, 'scripts/raw-bridge.mjs'), RAW_MCP_SUBPROCESS: '0',
       RAW_PERMISSIONS_FILE: path.join(rawHome, 'permissions.json'), RAW_MCP_TIMEOUT_MS: '5000', RAW_BRIDGE_CONNECT_TIMEOUT_MS: '1000',
+      RAW_DOWNLOAD_DIR: path.join(homes[profileOrder.indexOf(profile.profileId)], 'Downloads'),
       RAW_TRACE_FILE: clients.length === 0 ? traceFile : '', RAW_TRACE_DURATIONS: '1',
     }, { timeoutMs: 20_000 });
     clients.push(client); await client.call('initialize'); return client;
@@ -246,6 +257,50 @@ try {
     assert.equal(intact.text, 'agent-' + owner);
   }
 
+  // Shared runtime contracts travel through real MCP, native host and MV3.
+  const runValue = async (client, code) => {
+    const result = await client.tool('raw_run', { code, timeoutMs: 15000 });
+    assert.equal(result.isError, false, result.text);
+    assert.match(result.text, /^returned: /);
+    return JSON.parse(result.text.slice('returned: '.length));
+  };
+  const uploadFile = path.join(root, 'fixture-upload.txt'); fs.writeFileSync(uploadFile, 'local upload fixture');
+  const shared = await runValue(clients[1],
+    'const old = await page.snapshotData(); await page.snapshotData();' +
+    'let stale=false, ambiguous=false;' +
+    'try { await page.click(old.elements[0].ref); } catch(e) { stale=e.message.includes("SNAPSHOT_STALE"); }' +
+    'try { await page.click(".duplicate"); } catch(e) { ambiguous=e.message.includes("LOCATOR_AMBIGUOUS"); }' +
+    'await page.setInputFiles("#upload", ' + JSON.stringify(uploadFile) + ');' +
+    'const table=await page.readTable("#records",{maxRows:1});' +
+    'const scroll=await page.scrollContainer("#scroller",{dy:60});' +
+    'const frame=page.frame(' + JSON.stringify(url + '/frame') + ');' +
+    'await frame.fill("#widget","frame-value"); const frameText=await frame.text("#frame-receipt");' +
+    'await page.fill("#name","second-receipt"); const before=await page.text("#result");' +
+    'const receipt=await page.perform({type:"click",selector:"#apply"},{expect:{type:"text",selector:"#result",text:"second-receipt",exact:true},timeoutMs:3000});' +
+    'return {stale,ambiguous,table,scroll,frameText,before,receipt,files:await page.eval(' + JSON.stringify('document.querySelector("#upload").files.length') + ')};');
+  assert.equal(shared.stale, true); assert.equal(shared.ambiguous, true); assert.equal(shared.files, 1);
+  assert.equal(shared.table.rows.some((row) => row.includes('Fixture')), true);
+  assert.equal(shared.scroll.after.top, 60); assert.equal(shared.frameText, 'Frame ready');
+  assert.equal(shared.before, 'agent-1');
+  assert.equal(shared.receipt.actionAccepted, true); assert.equal(shared.receipt.conditionMatched, true);
+  assert.equal(shared.receipt.evidence.text, 'second-receipt');
+  const scopedPause = await runValue(clients[1], 'return await page.pause("Local manual review");');
+  assert.equal(scopedPause.paused, true); assert.equal(scopedPause.persistence, 'session');
+  const refused = await clients[1].tool('raw_click', {selector:'#apply'});
+  assert.equal(refused.isError, true); assert.match(refused.text, /CONTROL_PAUSED/);
+  const unrelated = await clients[0].tool('raw_click', {selector:'#apply'});
+  assert.equal(unrelated.isError, false, unrelated.text);
+  const observed = await runValue(clients[1], 'return await page.controlState({resumeToken:' + JSON.stringify(scopedPause.resumeToken) + ',observe:true});');
+  assert.equal(observed.completePageState, false); assert.ok(observed.observationId);
+  const scopedResume = await runValue(clients[1], 'return await page.resume(' + JSON.stringify(scopedPause.resumeToken) + ',' + JSON.stringify(observed.observationId) + ');');
+  assert.equal(scopedResume.resumed, true); assert.equal(scopedResume.paused, false); assert.equal(scopedResume.replayed, false);
+  await clients[2].tool('raw_eval', {expression:'document.querySelector("#download").href=' + JSON.stringify(url + '/download?task=1')});
+  const taskDownload = await runValue(clients[2], 'return await page.waitForDownload(() => page.click("#download"), {timeoutMs:10000,filename:"raw-task-receipt.txt"});');
+  assert.equal(String(taskDownload.targetId), String(owned[2])); assert.ok(taskDownload.frameId);
+  assert.equal(taskDownload.bytes, downloadBytes.length);
+  assert.deepEqual(fs.readFileSync(taskDownload.path), downloadBytes);
+  await clients[2].tool('raw_eval', {expression:'document.querySelector("#download").href=' + JSON.stringify(url + '/download')});
+
   // Form recipe: a trusted click is followed by its fixture receipt and an
   // actual decodable screenshot, never by a real account transaction.
   const screenshotFile = path.join(root, 'receipt.png');
@@ -291,7 +346,7 @@ try {
   }
   if (process.platform !== 'win32') assert.equal(fs.statSync(traceFile).mode & 0o777, 0o600);
   const survivor = await clients[1].tool('raw_eval', { expression: 'document.body.dataset.value' });
-  assert.equal(survivor.text, 'agent-1', 'disconnecting one agent must not detach another');
+  assert.equal(survivor.text, 'second-receipt', 'disconnecting one agent must not detach another');
   for (const i of [0,1]) {
     const closed = await clients[1].tool('raw_close', { tabId: owned[i], ...(i === 0 ? { force: true } : {}) });
     assert.equal(closed.isError, false, closed.text);
@@ -384,7 +439,7 @@ try {
   await exerciseRealInstallTransaction({ root, rawHome, packageRoot, host, stableHost, token, profileOrder, homes, extensionId });
   console.log(JSON.stringify({ ok: true, chain: 'MCP -> HTTP/WS -> native host -> MV3 -> local fixture', profiles: 2, agents: 4,
     package: process.env.RAW_TEST_PACKAGE_ROOT ? 'unpacked' : 'checkout', screenshot,
-    recipes: ['research/scratch/release/close', 'form/trusted click/receipt/screenshot/download', 'parallel agents/pause/human takeover/resume snapshot'],
+    recipes: ['research/scratch/release/close', 'form/trusted click/receipt/screenshot/download', 'shared locators/upload/table/container/frame/postcondition', 'scoped pause/observe/resume', 'attributed page download', 'parallel agents/pause/human takeover/resume snapshot'],
     checks: ['hello readiness', 'same-label isolation', 'parallel trusted click/receipt', 'background tab unchanged', 'focus emulation restored', 'private metadata trace', 'foreign-write rejection', 'disconnect survivor', 'paused writes refused', 'human tabs preserved', 'confirmed closure', 'maintenance hold/ACK/reconnect', 'real installer upgrade/rollback'] }));
 } finally {
   await Promise.allSettled(clients.map((client) => client.close()));
