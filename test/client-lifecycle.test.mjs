@@ -71,7 +71,13 @@ function world(withWorker = false, options = {}) {
     navigator: { userAgent: "Mock Chrome" },
     crypto: { randomUUID: () => "test-profile" },
     fetch: async (url) => { calls.fetches.push(url); throw new Error("network must not be used for identity"); },
-    setTimeout: (fn, ms) => { const timer = setTimeout(fn, options.fastDeadlines && ms === 2500 ? 15 : ms); timer.unref(); return timer; },
+    setTimeout: (fn, ms) => {
+      const timer = setTimeout(fn, options.fastDeadlines && ms === 2500 ? 15 : ms);
+      // Short renderer-stability waits are part of the pending request. Only
+      // background reconnect/maintenance deadlines should let this fixture exit.
+      if (ms > 50) timer.unref();
+      return timer;
+    },
     clearTimeout, AbortController,
   });
   vm.runInContext(coreSource, context);
@@ -395,7 +401,7 @@ test("Worker cancellation reaches pending extension input, duplicate ids do not 
   const gate = deferred(), entered = deferred();
   chrome.debugger.sendCommand = async ({ tabId }, method, params) => {
     calls.commands.push({ tabId, method });
-    if (method === "Runtime.evaluate") { entered.resolve(); await gate.promise; return { result: { value: { x: 24, y: 18 } } }; }
+    if (method === "Runtime.evaluate") { entered.resolve(); await gate.promise; return { result: { value: { ok: true, code: "READY", box: { x: 24, y: 18, w: 20, h: 12 }, stableKey: "fixture-button" } } }; }
     return {};
   };
   const request = clickRequest("cancel-native");
@@ -424,7 +430,7 @@ test("Worker ignores stale-port cancel frames and still completes the current po
   const gate = deferred(), entered = deferred();
   const inputs = [];
   chrome.debugger.sendCommand = async (_target, method, params) => {
-    if (method === "Runtime.evaluate") { entered.resolve(); await gate.promise; return { result: { value: { x: 24, y: 18 } } }; }
+    if (method === "Runtime.evaluate") { entered.resolve(); await gate.promise; return { result: { value: { ok: true, code: "READY", box: { x: 24, y: 18, w: 20, h: 12 }, stableKey: "fixture-button" } } }; }
     if (method.startsWith("Input.")) inputs.push(params.type);
     return {};
   };
@@ -443,7 +449,7 @@ test("Native disconnect aborts outstanding input and suppresses departed-port re
   const gate = deferred(), entered = deferred();
   const inputs = [];
   chrome.debugger.sendCommand = async (_target, method, params) => {
-    if (method === "Runtime.evaluate") { entered.resolve(); await gate.promise; return { result: { value: { x: 24, y: 18 } } }; }
+    if (method === "Runtime.evaluate") { entered.resolve(); await gate.promise; return { result: { value: { ok: true, code: "READY", box: { x: 24, y: 18, w: 20, h: 12 }, stableKey: "fixture-button" } } }; }
     if (method.startsWith("Input.")) inputs.push(params.type);
     return {};
   };

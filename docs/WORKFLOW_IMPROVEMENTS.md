@@ -37,3 +37,10 @@ separate from this source branch; source changes do not establish deployment.
 
 - Stage 1: `node --test test/browser-input.test.mjs test/locator-contract.test.mjs`: 44 passed, 0 failed. Numbered references keep node identity; structured references additionally require the latest snapshot. Existing iframe geometry and input regressions pass.
 - Stage 2 groundwork: callback RPC arms a parent-side waiter before worker-side actions; cancellation stops subsequent callback steps. Worker/bridge/facade/locator subset: 39 passed. Integration remains in progress.
+
+- Stage 4 (extension core): tab/client pause, private resume token and a fresh,
+  bounded observation before resume. Session-backed tab controls are checked
+  after storage writes; in-flight writes and uncertain commits stay explicit.
+  Background clicks now recheck actionability and issue one input sequence.
+  Verified by the scoped handoff, input and lifecycle tests plus real Linux
+  Chrome (two temporary profiles, four MCP processes, one per test agent).

@@ -510,6 +510,119 @@
     const focusEmulation = new Map(); // latest successful explicit state on our debugger attachment
     const debuggerGenerations = new Map(); // retired commands settle before this tab can attach again
     const browserOperations = new Set(); // Includes browser APIs still pending after cancellation.
+    const scopedPauses = new Map(); // pause id -> capability-controlled tab/client pause
+    const tabEffects = new Map(); // retain dispatched writes until their underlying promise settles
+    const navigationRevisions = new Map();
+    let nextEffect = 0;
+    let persistControls = null;
+    let controlWrites = Promise.resolve();
+    let controlPersistenceFailed = false;
+    const CONTROL_OBSERVATION_TTL_MS = 60_000;
+
+    function opaqueControlId() {
+      if (!root.crypto?.randomUUID) throw new Error("HANDOFF_UNAVAILABLE: cryptographic random identifiers are unavailable");
+      return root.crypto.randomUUID();
+    }
+
+    function pausesFor(tabId, clientId) {
+      return [...scopedPauses.values()].filter((pause) => pause.tabId === tabId &&
+        (pause.scope === "tab" || pause.clientId === clientKey(clientId)));
+    }
+
+    function handoffError(code, message) { return new Error(code + ": " + message); }
+
+    function assertControlAllowed(tabId, clientId) {
+      if (controlPersistenceFailed) throw handoffError("HANDOFF_RECOVERY_REQUIRED", "paused-control storage could not be confirmed; repair extension storage before reconnecting");
+      if (pausesFor(tabId, clientId).length) throw handoffError("CONTROL_PAUSED", "this tab/client is paused for manual work; observe its state and explicitly resume with the pause token");
+    }
+
+    function assertAllControlsAllowed(clientId) {
+      assertControlAllowed(undefined, clientId); // Also fence malformed stored controls.
+      for (const pause of scopedPauses.values()) assertControlAllowed(pause.tabId, clientId);
+    }
+
+    // Arbitrary evaluation is mutating unless CDP itself rejects side effects.
+    // A method-name heuristic cannot prove a caller's expression read-only.
+    function readonlyCommand(method, params = {}) {
+      if ((method === "Runtime.evaluate" || method === "Runtime.callFunctionOn") && params.throwOnSideEffect === true) return true;
+      if (/^(?:DOM\.(?:get|query|describe|resolve|requestNode|collectClass)|Accessibility\.(?:get|query)|Network\.(?:get|enable|disable)|Page\.(?:get|captureScreenshot|printToPDF|enable|disable)|Runtime\.(?:enable|disable|getProperties)|Performance\.(?:get|enable|disable)|DOMSnapshot\.captureSnapshot)/.test(method)) return true;
+      return ["Log.enable", "Log.disable", "Inspector.enable", "Inspector.disable", "DOM.enable", "DOM.disable"].includes(method);
+    }
+
+    function activeEffects(tabId, clientId, scope = "tab") {
+      return [...tabEffects.values()].filter((effect) => (effect.tabId === tabId || effect.allTabs) &&
+        (scope === "tab" || effect.clientId === clientKey(clientId)))
+        .map(({ id, method, dispatchedAt }) => ({ id, method, dispatchedAt }));
+    }
+
+    function trackTabEffect(tabId, clientId, method, action, allTabs = false) {
+      const id = ++nextEffect;
+      tabEffects.set(id, { id, tabId, allTabs, clientId: clientKey(clientId), method, dispatchedAt: Date.now() });
+      let pending;
+      try { pending = Promise.resolve(action()); } catch (error) { pending = Promise.reject(error); }
+      pending.then(() => tabEffects.delete(id), () => tabEffects.delete(id));
+      return pending;
+    }
+
+    function exportedControls() {
+      return [...scopedPauses.values()].filter((pause) => pause.scope === "tab").map((pause) => ({
+        id: pause.id, tabId: pause.tabId, token: pause.token, scope: pause.scope, clientId: pause.clientId,
+        reason: pause.reason, createdAt: pause.createdAt, pendingAtPause: pause.pendingAtPause,
+      }));
+    }
+
+    async function saveControls() {
+      if (!persistControls) return false;
+      const records = exportedControls();
+      const operation = controlWrites.catch(() => {}).then(() => persistControls(records));
+      controlWrites = operation;
+      try {
+        await operation;
+        for (const pause of scopedPauses.values()) if (records.some((record) => record.id === pause.id)) pause.persisted = true;
+        return true;
+      } catch {
+        for (const pause of scopedPauses.values()) pause.persisted = false;
+        throw handoffError("HANDOFF_STORAGE_UNCONFIRMED", "pause remains active; extension storage could not confirm its state");
+      }
+    }
+
+    function controlRecord(params) {
+      const tabId = tabIdFrom(params.tabId ?? params.targetId);
+      if (typeof params.resumeToken !== "string" || params.resumeToken.length > 128) throw handoffError("HANDOFF_TOKEN_REQUIRED", "a valid pause resumeToken is required");
+      const pause = [...scopedPauses.values()].find((record) => record.tabId === tabId && record.token === params.resumeToken);
+      if (!pause) throw handoffError("HANDOFF_TOKEN_INVALID", "this token does not control a current pause on this tab");
+      return pause;
+    }
+
+    function publicControlState(tabId, clientId) {
+      const pauses = pausesFor(tabId, clientId);
+      return { tabId: String(tabId), paused: pauses.length > 0,
+        requiresObservation: pauses.length > 0,
+        pauses: pauses.map((pause) => ({ pauseId: pause.id, scope: pause.scope, reason: pause.reason, createdAt: pause.createdAt,
+          requiresObservation: true, pendingAtPause: pause.pendingAtPause })),
+        pending: activeEffects(tabId, clientId), sideEffectUnknown: pauses.some((pause) => pause.pendingAtPause.length > 0),
+        persisted: pauses.length > 0 && pauses.every((pause) => pause.persisted === true), recoveryRequired: controlPersistenceFailed };
+    }
+
+    async function observeControl(pause, client, signal) {
+      const tabId = pause.tabId;
+      await ensureAttached(tabId, client.id, "page", signal);
+      const generation = debuggerGenerations.get(tabId);
+      await sendDebuggerCommand(tabId, "Page.enable", {}, 10_000, generation, signal, client.id);
+      const revision = navigationRevisions.get(tabId) ?? 0;
+      const expression = "(() => ({ url: location.href, title: document.title, readyState: document.readyState, timeOrigin: performance.timeOrigin," +
+        "text: (document.body?.innerText || '').slice(0,6000)," +
+        "controls: Array.from(document.querySelectorAll('input,textarea,select')).slice(0,100).map(el => ({" +
+        "tag: el.tagName, name: el.name || el.id || '', type: el.type || ''," +
+        "value: el.type === 'password' ? '[redacted]' : String(el.value || '').slice(0,256), checked: el.checked === true })) }))()";
+      const value = await sendDebuggerCommand(tabId, "Runtime.evaluate", { expression, returnByValue: true, awaitPromise: false, throwOnSideEffect: true },
+        10_000, generation, signal, client.id);
+      if (value?.exceptionDetails || !value?.result || typeof value.result.value !== "object" || !value.result.value) {
+        throw handoffError("HANDOFF_OBSERVATION_FAILED", value?.exceptionDetails?.text ?? "the page state could not be observed");
+      }
+      if ((navigationRevisions.get(tabId) ?? 0) !== revision) throw handoffError("HANDOFF_STATE_CHANGED", "the page navigated while it was being observed; observe again");
+      return { snapshot: value.result.value, revision };
+    }
     const LEGACY_CLIENT = "legacy";
 
     function clientKey(value) {
@@ -559,8 +672,16 @@
       // The check and API dispatch share one turn. Once dispatched, cancellation
       // can stop follow-up work but cannot undo the browser's pending mutation.
       throwIfCancelled(signal);
+      if (effects.controlAllTabs) assertAllControlsAllowed(effects.clientId);
+      for (const tabId of effects.controlTabs ?? []) assertControlAllowed(tabId, effects.clientId);
       effects.dispatched = true;
-      const result = await waitWithSignal(trackBrowserOperation(action), signal);
+      const invoke = () => trackBrowserOperation(action);
+      const tracked = (effects.controlTabs ?? []).reduce((next, tabId) =>
+        () => trackTabEffect(tabId, effects.clientId, effects.method ?? "browser mutation", next), invoke);
+      const pending = effects.controlAllTabs
+        ? trackTabEffect(undefined, effects.clientId, effects.method ?? "browser mutation", tracked, true)
+        : tracked();
+      const result = await waitWithSignal(pending, signal);
       throwIfCancelled(signal);
       return result;
     }
@@ -906,6 +1027,7 @@
       const client = clients.get(id);
       if (!client) return {};
       clients.delete(id);
+      for (const [pauseId, pause] of scopedPauses) if (pause.scope === "client" && pause.clientId === id) scopedPauses.delete(pauseId);
       await Promise.all([...client.leases.values()].map(releaseLease));
       return {};
     }
@@ -1032,7 +1154,8 @@
       throwIfCancelled(signal);
       const generation = debuggerGenerations.get(tabId);
       const method = String(payload.method ?? "");
-      if (OVERLAY_CAPTURE_METHODS.has(method)) {
+      if (!readonlyCommand(method, payload.params)) assertControlAllowed(tabId, client.id);
+      if (pausesFor(tabId, client.id).length || OVERLAY_CAPTURE_METHODS.has(method)) {
         // Keep screenshots / PDFs completely clean: never trigger initial overlay
         // injection and cancel any trailing timer that could flash mid-capture.
         const pendingTimer = overlayTimers.get(tabId);
@@ -1059,78 +1182,105 @@
           assertGeneration(generation);
           if (!clientIsActive(client)) throw new Error("client was released before input dispatch");
           assertClientSession(tabId, client.id);
+          assertControlAllowed(tabId, client.id);
           if (method === "Raw.click") return await clickInBackground(tabId, client, payload.params ?? {}, timeoutMs, generation, signal);
           void paintAgentPointer(tabId, payload);
-          const result = await sendDebuggerCommand(tabId, method, payload.params ?? {}, timeoutMs, generation, signal);
+          const result = await sendDebuggerCommand(tabId, method, payload.params ?? {}, timeoutMs, generation, signal, client.id);
           assertGeneration(generation);
           if (method === "Emulation.setFocusEmulationEnabled") focusEmulation.set(tabId, payload.params?.enabled === true);
           return result;
         }, signal);
       }
       void paintAgentPointer(tabId, payload);
-      return await sendDebuggerCommand(tabId, method, payload.params ?? {}, timeoutMs, generation, signal);
+      return await sendDebuggerCommand(tabId, method, payload.params ?? {}, timeoutMs, generation, signal, client.id);
     }
 
-    async function sendDebuggerCommand(tabId, method, params, timeoutMs, generation = debuggerGenerations.get(tabId), signal) {
-      return await debuggerOperation(generation, () => chromeApi.debugger.sendCommand({ tabId }, method, params), `CDP ${method}`, timeoutMs, signal);
+    async function sendDebuggerCommand(tabId, method, params, timeoutMs, generation = debuggerGenerations.get(tabId), signal, clientId, cleanup = false) {
+      const mutating = !readonlyCommand(method, params);
+      if (mutating && !cleanup) assertControlAllowed(tabId, clientId);
+      const invoke = () => chromeApi.debugger.sendCommand({ tabId }, method, params);
+      return await debuggerOperation(generation, () => mutating ? trackTabEffect(tabId, clientId, method, invoke) : invoke(), `CDP ${method}`, timeoutMs, signal);
     }
 
     async function clickInBackground(tabId, client, params, timeoutMs, generation, signal) {
       throwIfCancelled(signal);
-      if (typeof params.selector !== "string" || typeof params.helpersVersion !== "string"
-        || (params.helpersSource !== undefined && typeof params.helpersSource !== "string")) {
-        throw new Error("Raw.click requires selector, helpersVersion and optional helpersSource strings");
+      if (!(typeof params.selector === "string" || typeof params.selector === "number" ||
+          (params.selector && typeof params.selector === "object" && !Array.isArray(params.selector))) ||
+          typeof params.helpersVersion !== "string" || (params.helpersSource !== undefined && typeof params.helpersSource !== "string")) {
+        throw new Error("Raw.click requires a locator, helpersVersion and optional helpersSource");
       }
+      const options = params.options ?? {};
+      if (!options || typeof options !== "object" || Array.isArray(options)) throw new Error("Raw.click options must be an object");
+      const deadline = Date.now() + Math.max(1, Math.min(Number(options.timeoutMs) || timeoutMs, timeoutMs));
+      const stableMs = Math.max(16, Math.min(Number(options.stableMs) || 32, 1000));
+      const remaining = () => {
+        const value = deadline - Date.now();
+        if (value <= 0) throw new Error("ACTION_TIMEOUT: element did not become stable and actionable before its deadline");
+        return value;
+      };
       const previous = focusEmulation.get(tabId) === true;
-      let result;
-      let failure;
-      let inputAttempted = false;
+      let result, failure, inputAttempted = false;
       try {
-        await sendDebuggerCommand(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true }, timeoutMs, generation, signal);
-        // Input acknowledgements alone do not mean the renderer has applied
-        // focus emulation. Resolve coordinates in that renderer before down.
-        const expression = `(() => {
-          const ready = () => typeof window.__mai !== 'undefined' && globalThis.__rawHelpersVer === ${JSON.stringify(params.helpersVersion)};
-          if (!ready()) { ${params.helpersSource ?? ""}; }
-          if (!ready()) return { helpersRequired: true };
-          const el = window.__mai.find(${JSON.stringify(params.selector)});
-          if (!el) throw new Error('element not found: ' + ${JSON.stringify(params.selector)});
-          const r = window.__mai.rect(el);
-          return { x: Math.round(r.x), y: Math.round(r.y) };
-        })()`;
-        const evaluated = await sendDebuggerCommand(tabId, "Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true, userGesture: true }, timeoutMs, generation, signal);
-        throwIfCancelled(signal);
-        if (evaluated?.exceptionDetails) throw new Error(evaluated.exceptionDetails.exception?.description ?? evaluated.exceptionDetails.text ?? "click coordinates could not be resolved");
-        const point = evaluated?.result?.value;
-        if (point?.helpersRequired === true) result = { helpersRequired: true };
-        else {
-          if (!Number.isFinite(point?.x) || !Number.isFinite(point?.y)) throw new Error("click coordinates could not be resolved");
+        await sendDebuggerCommand(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true }, remaining(), generation, signal, client.id);
+        // Coordinates are resolved after focus emulation in the renderer. Only
+        // preparation is retried; input is dispatched once, after stable samples.
+        const expression = "(() => {" +
+          "const ready=()=>window.__mai?.contractVersion===2 && globalThis.__rawHelpersVer===" + JSON.stringify(params.helpersVersion) + ";" +
+          "if(!ready()){ " + (params.helpersSource ?? "") + " }; if(!ready())return {helpersRequired:true};" +
+          "try { const el=window.__mai.find(" + JSON.stringify(params.selector) + ",{strict:true});" +
+          "if(el)window.__mai.rect(el);" +
+          "return window.__mai.actionability(" + JSON.stringify(params.selector) + ",{strict:true});" +
+          "}catch(error){return {ok:false,code:error.code||'LOCATOR_INVALID',detail:error.message};}})()";
+        let stableKey, stableAt = 0, point;
+        for (;;) {
+          assertControlAllowed(tabId, client.id);
+          const evaluated = await sendDebuggerCommand(tabId, "Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true, userGesture: true }, remaining(), generation, signal, client.id);
+          throwIfCancelled(signal);
+          if (evaluated?.exceptionDetails) throw new Error(evaluated.exceptionDetails.exception?.description ?? evaluated.exceptionDetails.text ?? "click coordinates could not be resolved");
+          const state = evaluated?.result?.value;
+          if (state?.helpersRequired === true) { result = { helpersRequired: true }; break; }
+          if (!state || typeof state.ok !== "boolean") throw new Error("ACTIONABILITY_INVALID: matching helper contract is required");
+          if (!state.ok) {
+            if (["LOCATOR_INVALID", "LOCATOR_AMBIGUOUS", "SNAPSHOT_STALE"].includes(state.code)) throw new Error(String(state.code) + ": " + (state.detail ?? "locator cannot be used"));
+            stableKey = undefined;
+            stableAt = 0;
+          } else {
+            if (!state.box || !Number.isFinite(state.box.x) || !Number.isFinite(state.box.y) || typeof state.stableKey !== "string") throw new Error("ACTIONABILITY_INVALID: missing coordinates or stable identity");
+            if (stableKey === state.stableKey && Date.now() - stableAt >= stableMs) {
+              point = { x: Math.round(state.box.x), y: Math.round(state.box.y) };
+              break;
+            }
+            if (stableKey !== state.stableKey) { stableKey = state.stableKey; stableAt = Date.now(); }
+          }
+          await waitWithSignal(new Promise((resolve) => setTimeout(resolve, Math.min(50, stableMs, remaining()))), signal);
+        }
+        if (point) {
           throwIfCancelled(signal);
           assertGeneration(generation);
           if (!clientIsActive(client)) throw new Error("client was released before click input");
           assertClientSession(tabId, client.id);
-          // Once down is accepted, finish its matching up even if the client
-          // disconnects. Leaving a held button behind would affect later input.
+          assertControlAllowed(tabId, client.id);
           for (const type of ["mousePressed", "mouseReleased"]) {
-            if (type === "mousePressed") throwIfCancelled(signal);
+            if (type === "mousePressed") { throwIfCancelled(signal); remaining(); }
             const event = { type, x: point.x, y: point.y, button: "left", buttons: type === "mousePressed" ? 1 : 0, clickCount: 1 };
             void paintAgentPointer(tabId, { method: "Input.dispatchMouseEvent", params: event });
             inputAttempted = true;
-            await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", event, timeoutMs, generation);
+            // Finish matching up after down even when pause/disconnect arrives.
+            await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", event, Math.max(1, deadline - Date.now()), generation, undefined, client.id, type === "mouseReleased");
           }
           throwIfCancelled(signal);
           result = { clicked: params.selector, at: point };
         }
       } catch (error) { failure = error; }
       try {
-        await sendDebuggerCommand(tabId, "Emulation.setFocusEmulationEnabled", { enabled: previous }, timeoutMs, generation);
+        await sendDebuggerCommand(tabId, "Emulation.setFocusEmulationEnabled", { enabled: previous }, 1000, generation, undefined, client.id, true);
       } catch (error) {
-        throw new Error(`${failure ? String(failure.message ?? failure) + '; ' : ''}FOCUS_RESTORE_FAILED: ${String(error.message ?? error)}; SIDE_EFFECT_UNKNOWN: inspect the page before retrying`);
+        throw new Error((failure ? String(failure.message ?? failure) + "; " : "") + "FOCUS_RESTORE_FAILED: " + String(error.message ?? error) + "; SIDE_EFFECT_UNKNOWN: inspect the page before retrying");
       }
       if (!failure && signal?.aborted) failure = cancellationError();
       if (failure) {
         if (inputAttempted && !String(failure.message ?? failure).includes("SIDE_EFFECT_UNKNOWN")) {
-          throw new Error(`${String(failure.message ?? failure)}; SIDE_EFFECT_UNKNOWN: inspect the page before retrying`);
+          throw new Error(String(failure.message ?? failure) + "; SIDE_EFFECT_UNKNOWN: inspect the page before retrying");
         }
         throw failure;
       }
@@ -1139,6 +1289,7 @@
 
     async function activate(value, signal, effects) {
       const tab = await browserRead(signal, () => chromeApi.tabs.get(tabIdFrom(value)));
+      effects.controlTabs = [tab.id];
       await browserWrite(signal, effects, () => chromeApi.tabs.update(tab.id, { active: true }));
       await browserWrite(signal, effects, () => chromeApi.windows.update(tab.windowId, { focused: true }));
     }
@@ -1166,7 +1317,84 @@
       if (payload.sessionId) assertClientSession(payload.sessionId, client.id);
       const method = String(payload.method ?? "");
       const params = payload.params ?? {};
+      effects.clientId = client.id;
+      effects.method = method;
+      const scopedMethods = new Set(["Target.closeTarget", "Target.activateTarget", "Raw.updateTab", "Raw.insertCSS", "Raw.removeCSS"]);
+      const explicitTab = params.tabId ?? params.targetId ?? params.sessionId;
+      if (scopedMethods.has(method) && explicitTab !== undefined && explicitTab !== null && explicitTab !== "") {
+        effects.controlTabs = [tabIdFrom(explicitTab)];
+      } else if (["Raw.groupTabs", "Raw.ungroupTabs"].includes(method) && Array.isArray(params.tabIds)) {
+        effects.controlTabs = params.tabIds.map(tabIdFrom);
+      } else if (method === "Raw.closeBrowser") {
+        effects.controlAllTabs = true;
+      }
+      if (effects.controlAllTabs) assertAllControlsAllowed(client.id);
+      if (effects.controlTabs) for (const tabId of effects.controlTabs) assertControlAllowed(tabId, client.id);
       switch (method) {
+        case "Raw.pause": {
+          const tabId = tabIdFrom(params.tabId ?? params.targetId);
+          if (params.scope !== undefined && params.scope !== "tab" && params.scope !== "client") throw handoffError("HANDOFF_SCOPE_INVALID", "scope must be tab or client");
+          const scope = params.scope ?? "tab";
+          const existing = [...scopedPauses.values()].find((pause) => pause.tabId === tabId && pause.clientId === client.id && pause.scope === scope);
+          if (existing?.resuming) throw handoffError("HANDOFF_RESUME_PENDING", "this pause is being resumed; wait for its result and query control state before pausing again");
+          if (existing) return { ...publicControlState(tabId, client.id), pauseId: existing.id, resumeToken: existing.token, scope: existing.scope,
+            persistence: existing.scope === "client" ? "memory" : existing.persisted ? "session" : persistControls ? "unconfirmed" : "memory" };
+          if (scopedPauses.size >= 128) throw handoffError("HANDOFF_LIMIT", "too many unresolved tab pauses");
+          const pause = { id: opaqueControlId(), token: opaqueControlId(), tabId, clientId: client.id, scope,
+            reason: String(params.reason ?? "manual handoff").slice(0, 256), createdAt: Date.now(), pendingAtPause: activeEffects(tabId, client.id, scope) };
+          // No await before admission closes. Previously dispatched work is
+          // reported; queued and later writes see this pause before dispatch.
+          scopedPauses.set(pause.id, pause);
+          effects.controlStateChanged = true;
+          let persistence = "memory";
+          try { if (scope === "tab" && await saveControls()) persistence = "session"; } catch { persistence = "unconfirmed"; }
+          return { ...publicControlState(tabId, client.id), pauseId: pause.id, resumeToken: pause.token, scope, persistence };
+        }
+        case "Raw.controlState": {
+          const tabId = tabIdFrom(params.tabId ?? params.targetId);
+          const state = publicControlState(tabId, client.id);
+          if (params.observe !== true) return state;
+          const pause = controlRecord(params);
+          if (activeEffects(pause.tabId, pause.clientId, pause.scope).length) throw handoffError("HANDOFF_IN_FLIGHT", "previously dispatched writes have not settled; wait before observing the paused page");
+          const observed = await observeControl(pause, client, signal);
+          const observationId = opaqueControlId();
+          pause.observation = { id: observationId, at: Date.now(), revision: observed.revision, signature: JSON.stringify(observed.snapshot) };
+          return { ...publicControlState(tabId, client.id), observationId, snapshot: observed.snapshot, observationExpiresInMs: CONTROL_OBSERVATION_TTL_MS,
+            observationBounds: { textChars: 6000, formControls: 100, valueChars: 256 }, completePageState: false };
+        }
+        case "Raw.resume": {
+          const pause = controlRecord(params);
+          if (pause.resuming) throw handoffError("HANDOFF_RESUME_PENDING", "this pause is already being resumed");
+          if (activeEffects(pause.tabId, pause.clientId, pause.scope).length) throw handoffError("HANDOFF_IN_FLIGHT", "previously dispatched writes have not settled; inspect the page and wait before resuming");
+          const observation = pause.observation;
+          if (!observation || params.observationId !== observation.id || Date.now() - observation.at > CONTROL_OBSERVATION_TTL_MS) {
+            throw handoffError("HANDOFF_OBSERVATION_REQUIRED", "observe the paused page with this token immediately before resuming");
+          }
+          throwIfCancelled(signal);
+          if (scopedPauses.get(pause.id) !== pause || pause.resuming) throw handoffError("HANDOFF_RESUME_PENDING", "this pause changed while observing it");
+          pause.resuming = true;
+          // Confirm the conservative paused record before committing the live
+          // transition. Clearing that record is cleanup: a late storage write
+          // must never turn a reported failed resume into a durable unpause.
+          try {
+            if (pause.scope === "tab") await saveControls();
+            const observed = await observeControl(pause, client, signal);
+            if (observed.revision !== observation.revision || JSON.stringify(observed.snapshot) !== observation.signature ||
+                pause.observation !== observation || Date.now() - observation.at > CONTROL_OBSERVATION_TTL_MS) {
+              pause.observation = undefined;
+              throw handoffError("HANDOFF_STATE_CHANGED", "page state changed after observation; observe again before resuming");
+            }
+            throwIfCancelled(signal);
+            if (scopedPauses.get(pause.id) !== pause) throw handoffError("HANDOFF_STATE_CHANGED", "this pause changed while verifying its state");
+            if (activeEffects(pause.tabId, pause.clientId, pause.scope).length) throw handoffError("HANDOFF_IN_FLIGHT", "previously dispatched writes have not settled");
+          } catch (error) { pause.resuming = false; throw error; }
+          scopedPauses.delete(pause.id);
+          effects.controlStateChanged = true;
+          let resumePersistence = "memory";
+          try { if (pause.scope === "tab" && await saveControls()) resumePersistence = "session"; } catch { resumePersistence = "unconfirmed"; }
+          return { ...publicControlState(pause.tabId, client.id), resumed: true, requiresFreshSnapshot: true, replayed: false,
+            resumePersistence, restartMayRequireResume: resumePersistence === "unconfirmed" };
+        }
         case "Target.getTargets": {
           const tabs = await browserRead(signal, () => chromeApi.tabs.query({}));
           return { targetInfos: tabs.map((tab) => ({ ...targetInfo(tab), attached: attachedClientIds(tab.id).includes(client.id) })) };
@@ -1402,6 +1630,7 @@
         }
         case "Raw.updateTab": {
           const tab = await tabFor(params, true, signal);
+          effects.controlTabs = [tab.id];
           const update = params.update ?? {};
           if (Object.keys(update).length === 0) {
             throw new Error("Raw.updateTab needs an update object, e.g. { pinned: true } or { muted: true }");
@@ -1439,6 +1668,7 @@
         }
         case "Raw.insertCSS": {
           const tab = await tabFor(params, true, signal);
+          effects.controlTabs = [tab.id];
           await browserWrite(signal, effects, () => chromeApi.scripting.insertCSS({
             target: { tabId: tab.id, allFrames: params.allFrames === true },
             css: String(params.css ?? ""),
@@ -1447,6 +1677,7 @@
         }
         case "Raw.removeCSS": {
           const tab = await tabFor(params, true, signal);
+          effects.controlTabs = [tab.id];
           await browserWrite(signal, effects, () => chromeApi.scripting.removeCSS({
             target: { tabId: tab.id, allFrames: params.allFrames === true },
             css: String(params.css ?? ""),
@@ -1485,12 +1716,15 @@
 
     async function execute(request, { signal } = {}) {
       throwIfCancelled(signal);
-      const effects = { dispatched: false };
+      const effects = { dispatched: false, clientId: clientKey(request.payload?.clientId), method: request.op };
       try {
         const result = await executeRequest(request, signal, effects);
         throwIfCancelled(signal);
         return result;
       } catch (error) {
+        if (effects.controlStateChanged && !String(error?.message ?? error).includes("CONTROL_STATE_UNKNOWN")) {
+          throw new Error(`${String(error?.message ?? error)}; CONTROL_STATE_UNKNOWN: pause/resume may have committed; query Raw.controlState before retrying; SIDE_EFFECT_UNKNOWN: control state changed before request completion`);
+        }
         if (effects.dispatched && !String(error?.message ?? error).includes("SIDE_EFFECT_UNKNOWN")) {
           throw new Error(`${String(error?.message ?? error)}; SIDE_EFFECT_UNKNOWN: a browser operation was dispatched; inspect its state before retrying`);
         }
@@ -1509,11 +1743,13 @@
           return serializableTab(await browserWrite(signal, effects, () => chromeApi.tabs.create({ url: payload.url || "about:blank", active: payload.active !== false })));
         case "closeTab": {
           const tabId = tabIdFrom(payload.tabId);
+          effects.controlTabs = [tabId];
           await browserWrite(signal, effects, () => chromeApi.tabs.remove(tabId));
           noteDetached(tabId);
           return {};
         }
         case "activateTab":
+          effects.controlTabs = [tabIdFrom(payload.tabId)];
           await activate(payload.tabId, signal, effects);
           return {};
         case "restoreClosedTab":
@@ -1562,14 +1798,39 @@
       releaseAllClients,
       attachedClientIds,
       controlSnapshot,
+      exportControlState: exportedControls,
+      setControlPersistence(persist) { persistControls = typeof persist === "function" ? persist : null; },
+      restoreControlState(records) {
+        if (!Array.isArray(records) || records.length > 128) { controlPersistenceFailed = true; throw handoffError("HANDOFF_RECOVERY_REQUIRED", "stored paused controls are invalid"); }
+        const restored = [];
+        for (const pause of records) {
+          if (!pause || typeof pause.id !== "string" || typeof pause.token !== "string" ||
+              !/^[a-f0-9-]{36}$/i.test(pause.id) || !/^[a-f0-9-]{36}$/i.test(pause.token) || pause.scope !== "tab" ||
+              !Number.isInteger(pause.tabId) || pause.tabId <= 0 || typeof pause.createdAt !== "number" || !Array.isArray(pause.pendingAtPause)) {
+            controlPersistenceFailed = true; throw handoffError("HANDOFF_RECOVERY_REQUIRED", "stored paused controls are invalid");
+          }
+          restored.push({ ...pause, pendingAtPause: pause.pendingAtPause.slice(0, 128), observation: undefined, resuming: false, persisted: true });
+        }
+        for (const pause of restored) scopedPauses.set(pause.id, pause);
+        controlPersistenceFailed = false;
+      },
       maintenanceIdle: () => browserOperations.size === 0 && tabQueues.size === 0 &&
         [...debuggerGenerations.values()].every((generation) => generation.pending.size === 0 && generation.state === "active"),
       discoverClientIds: () => subscriptionClientIds("discover"),
       autoAttachClientIds: () => subscriptionClientIds("autoAttach"),
       downloadClientIds: () => subscriptionClientIds("downloads"),
       noteDetached,
+      noteRemoved(value) {
+        const tabId = tabIdFrom(value);
+        noteDetached(tabId);
+        navigationRevisions.delete(tabId);
+        for (const [id, pause] of scopedPauses) if (pause.tabId === tabId) scopedPauses.delete(id);
+        void saveControls().catch(() => {});
+      },
       noteNavigated(value) {
         const tabId = tabIdFrom(value);
+        navigationRevisions.set(tabId, (navigationRevisions.get(tabId) ?? 0) + 1);
+        for (const pause of scopedPauses.values()) if (pause.tabId === tabId) pause.observation = undefined;
         bumpOverlayEpoch(tabId);
         glowCssTabs.delete(tabId);
         lastOverlayRefresh.delete(tabId);

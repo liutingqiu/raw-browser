@@ -7,6 +7,7 @@ import vm from "node:vm";
 const source = fs.readFileSync(new URL("../edge-bridge/extension/bridge-core.js", import.meta.url), "utf8");
 const turn = () => new Promise((resolve) => setImmediate(resolve));
 const plain = (value) => JSON.parse(JSON.stringify(value));
+const ready = () => ({ result: { value: { ok: true, code: "READY", box: { x: 24, y: 18, w: 20, h: 12 }, stableKey: "fixture-button" } } });
 function world(onCommand = async () => {}, options = {}) {
   const calls = [];
   const lifecycle = [];
@@ -22,7 +23,7 @@ function world(onCommand = async () => {}, options = {}) {
       sendCommand: async ({ tabId }, method, params) => {
         calls.push({ tabId, method, params: plain(params) });
         const result = await onCommand(method, params);
-        return result ?? (method === "Runtime.evaluate" ? { result: { value: { x: 24, y: 18 } } } : {});
+        return result ?? (method === "Runtime.evaluate" ? ready() : {});
       },
     },
   };
@@ -37,11 +38,16 @@ function world(onCommand = async () => {}, options = {}) {
 test("Background click enables focus, resolves locator coordinates as renderer barrier, sends trusted protocol input and restores focus", async () => {
   const { calls, click } = world();
   assert.deepEqual(plain(await click()), { clicked: "iframe >> button", at: { x: 24, y: 18 } });
-  assert.deepEqual(calls.map((call) => call.method), ["Emulation.setFocusEmulationEnabled", "Runtime.evaluate", "Input.dispatchMouseEvent", "Input.dispatchMouseEvent", "Emulation.setFocusEmulationEnabled"]);
+  assert.deepEqual(calls.filter((call) => call.method !== "Runtime.evaluate").map((call) => call.method), ["Emulation.setFocusEmulationEnabled", "Input.dispatchMouseEvent", "Input.dispatchMouseEvent", "Emulation.setFocusEmulationEnabled"]);
+  const observations = calls.filter((call) => call.method === "Runtime.evaluate");
+  assert.ok(observations.length >= 2, "trusted input requires separate stable renderer observations");
+  assert.ok(calls.slice(1, calls.findIndex((call) => call.method === "Input.dispatchMouseEvent")).every((call) => call.method === "Runtime.evaluate"));
   assert.equal(calls[0].params.enabled, true);
   assert.equal(calls.at(-1).params.enabled, false);
-  assert.equal(calls[1].params.expression.includes('window.__mai.find("iframe >> button")'), true);
+  assert.equal(calls[1].params.expression.includes('window.__mai.find("iframe >> button",{strict:true})'), true);
   assert.equal(calls[1].params.expression.includes('window.__mai.rect(el)'), true, "existing iframe and hit testing engine must determine coordinates");
+  assert.equal(calls[1].params.expression.includes('window.__mai.actionability("iframe >> button",{strict:true})'), true);
+  assert.equal(calls[1].params.expression.includes('window.__mai?.contractVersion===2'), true);
   assert.deepEqual(calls.filter((call) => call.method === "Input.dispatchMouseEvent").map((call) => call.params), [
     { type: "mousePressed", x: 24, y: 18, button: "left", buttons: 1, clickCount: 1 },
     { type: "mouseReleased", x: 24, y: 18, button: "left", buttons: 0, clickCount: 1 },
@@ -247,7 +253,7 @@ test("A timed-out mouse down is never followed by late mouse up or focus restora
   const { click, command, calls } = world(async (method, params) => {
     if (first && method === "Input.dispatchMouseEvent" && params.type === "mousePressed") { first = false; await gate.promise; }
   });
-  await assert.rejects(click("A", "button", { timeoutMs: 15 }), /timed out.*SIDE_EFFECT_UNKNOWN/);
+  await assert.rejects(click("A", "button", { timeoutMs: 100 }), /timed out.*SIDE_EFFECT_UNKNOWN/);
   await assert.rejects(command("B", "Runtime.enable"), /DEBUGGER_QUARANTINED/);
   gate.resolve(); await turn(); await turn();
   assert.deepEqual(inputTypes(calls), ["mousePressed"]);

@@ -1,6 +1,7 @@
 const HOST = "com.raw.edge_bridge";
 const KEEPALIVE_ALARM = "raw-bridge-keepalive";
 const MAINTENANCE_STORAGE_KEY = "rawMaintenanceHold";
+const SCOPED_CONTROLS_STORAGE_KEY = "rawScopedControls";
 importScripts("bridge-core.js");
 
 let nativePort;
@@ -16,6 +17,17 @@ let hostCapabilities = [];
 let hostEpoch = "";
 let connectionCode = "STARTING";
 const bridge = RawEdgeBridgeCore.createBridgeExecutor(chrome);
+let scopedControlWrites = Promise.resolve();
+if (chrome.storage.session) bridge.setControlPersistence((records) => {
+  const snapshot = JSON.parse(JSON.stringify(records));
+  const operation = scopedControlWrites.catch(() => {}).then(async () => {
+    await chrome.storage.session.set({ [SCOPED_CONTROLS_STORAGE_KEY]: snapshot });
+    const stored = await chrome.storage.session.get(SCOPED_CONTROLS_STORAGE_KEY);
+    if (!sameStoredJson(stored[SCOPED_CONTROLS_STORAGE_KEY], snapshot)) throw new Error("paused controls were not saved");
+  });
+  scopedControlWrites = operation;
+  return withDeadline(operation, 2500, "paused controls storage timed out");
+});
 const controlReferences = new Map();
 const nativeRequests = new Map();
 let nextControlReference = 0;
@@ -25,6 +37,19 @@ let maintenanceWrites = Promise.resolve();
 let browserEventOperations = 0;
 let bootstrapReady = false;
 let bootstrapInFlight;
+
+// Chrome storage preserves JSON values, but may reorder object properties.
+// Confirm every field while keeping array order and primitive values exact.
+function sameStoredJson(actual, expected) {
+  if (actual === expected) return true;
+  if (!actual || !expected || typeof actual !== "object" || typeof expected !== "object") return false;
+  if (Array.isArray(actual) !== Array.isArray(expected)) return false;
+  if (Array.isArray(expected)) return actual.length === expected.length && expected.every((value, index) => sameStoredJson(actual[index], value));
+  const actualKeys = Object.keys(actual).sort();
+  const expectedKeys = Object.keys(expected).sort();
+  return actualKeys.length === expectedKeys.length && expectedKeys.every((key, index) =>
+    key === actualKeys[index] && sameStoredJson(actual[key], expected[key]));
+}
 
 function maintenanceRemaining() {
   return maintenanceHold ? Math.max(0, maintenanceHold.holdUntil - Date.now()) : 0;
@@ -355,6 +380,7 @@ async function emitLifecycleEvents(message, sourcePort, signal) {
 
 chrome.debugger.onEvent.addListener((source, method, params) => {
   if (!source.tabId) return;
+  if (method === "Page.frameNavigated" || method === "Page.navigatedWithinDocument") bridge.noteNavigated(source.tabId);
   const clientIds = bridge.attachedClientIds(source.tabId);
   if (clientIds.length === 0) return;
   // One frame carries both identities; the host fans it out to page and
@@ -425,7 +451,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  bridge.noteDetached(tabId);
+  bridge.noteRemoved(tabId);
   if (!bridge.shouldEmitTargetEvents()) return;
   post({ kind: "browserEvent", clientIds: bridge.discoverClientIds(), method: "Target.targetDestroyed", params: { targetId: String(tabId) } });
 });
@@ -529,7 +555,8 @@ async function restoreBootstrap() {
     const state = await withDeadline(chrome.storage.local.get({ paused: false }), 2500, "pause storage timed out");
     paused = state.paused === true;
     if (chrome.storage.session) {
-      const stored = await withDeadline(chrome.storage.session.get(MAINTENANCE_STORAGE_KEY), 750, "maintenance storage timed out");
+      const stored = await withDeadline(chrome.storage.session.get([MAINTENANCE_STORAGE_KEY, SCOPED_CONTROLS_STORAGE_KEY]), 2500, "paused controls storage timed out");
+      bridge.restoreControlState(stored[SCOPED_CONTROLS_STORAGE_KEY] ?? []);
       const hold = stored[MAINTENANCE_STORAGE_KEY];
       if (hold && Number.isFinite(hold.holdUntil) && hold.holdUntil > Date.now() && hold.holdUntil <= Date.now() + 10_000 &&
         hold.profileId === (await profileIdentity()).profileId) {
