@@ -15,6 +15,8 @@ const HELP = `raw - browser automation runtime
 Usage:
   raw doctor [--json]
   raw profiles list [--json]
+  raw profiles select --browser chrome|edge --profile-id ID [--dry-run] [--json]
+  raw setup --browser chrome|edge [--dry-run] [--json]
   raw status
   raw run [options] < script.js
   raw run -e "console.log(await page.title())"
@@ -33,14 +35,43 @@ Options:
 
 The profile config at ~/.raw/browser-profiles/current.json selects direct CDP
 mode or an extension bridge (mode "edge-extension" / "chrome-extension").
-When several profiles are connected, set "account" there to the email or
-profile id that raw should drive.
+When several profiles are connected, list them and select the intended profile
+ID. Selection verifies its live bridge before updating current.json. Setup
+prepares an installation plan and never installs or replaces policy files.
 `;
 
 function takeValue(args: string[], index: number, option: string): string {
   const value = args[index + 1];
   if (!value || value.startsWith("--")) throw new Error(`${option} requires a value`);
   return value;
+}
+
+function onboardingOptions(input: string[], selecting: boolean) {
+  let browser = "";
+  let profileId = "";
+  let dryRun = false;
+  const seen = new Set<string>();
+  for (let index = 0; index < input.length; index++) {
+    const option = input[index];
+    if (seen.has(option)) throw new Error("duplicate onboarding option");
+    seen.add(option);
+    if (option === "--json") continue;
+    if (option === "--dry-run") dryRun = true;
+    else if (option === "--browser") { browser = takeValue(input, index, option); index++; }
+    else if (option === "--profile-id" && selecting) { profileId = takeValue(input, index, option); index++; }
+    else throw new Error("unknown onboarding option; use --help");
+  }
+  if (!browser || (selecting && !profileId)) throw new Error(selecting
+    ? "usage: raw profiles select --browser chrome|edge --profile-id ID [--dry-run] [--json]"
+    : "usage: raw setup --browser chrome|edge [--dry-run] [--json]");
+  return { browser, profileId, dryRun };
+}
+
+function displayCommand(command: string[]) {
+  const text = command.map((part) => process.platform === "win32"
+    ? "'" + part.replaceAll("'", "''") + "'"
+    : "'" + part.replaceAll("'", "'\"'\"'") + "'").join(" ");
+  return process.platform === "win32" ? "& " + text : text;
 }
 
 const args = process.argv.slice(2);
@@ -97,6 +128,43 @@ function configureBrowser() {
 
 if (command === "help" || args.includes("-h") || args.includes("--help")) {
   process.stdout.write(HELP);
+} else if (command === "setup" || (command === "profiles" && args[0] === "select")) {
+  const json = args.includes("--json");
+  try {
+    const selecting = command === "profiles";
+    const options = onboardingOptions(selecting ? args.slice(1) : args, selecting);
+    const diagnostics = await import("./cli-diagnostics.ts");
+    if (selecting) {
+      const result = await diagnostics.selectProfile(rawHome, options);
+      if (json) process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+      else {
+        process.stdout.write("Raw profile selection: " + (result.applied ? "applied" : "verified preview") + "\n");
+        process.stdout.write(result.browser + " " + result.profileId + " on local port " + result.port + "\n");
+        process.stdout.write("configuration: " + result.configFile + "\n");
+        if (result.backup) process.stdout.write("backup: " + result.backup + "\n");
+        if (result.environmentOverrides.account || result.environmentOverrides.port) process.stdout.write("Environment overrides are set; clear them to use the saved profile selection.\n");
+        process.stdout.write(result.nextAction + "\n");
+      }
+    } else {
+      const result = await diagnostics.setupPlan(rawHome, options);
+      if (json) process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+      else {
+        process.stdout.write("Raw setup plan (no changes): " + result.browser + "\n");
+        for (const step of result.steps) process.stdout.write(step.id + ": " + step.status + ("path" in step ? " · " + step.path : "") + "\n  " + step.action + "\n");
+        for (const issue of result.issues) process.stdout.write(issue.code + ": " + issue.message + (issue.recovery ? " " + issue.recovery : "") + "\n");
+        process.stdout.write("Preview installer: " + displayCommand(result.installerPreviewCommand) + "\n");
+        process.stdout.write("Install explicitly: " + displayCommand(result.installerCommand) + "\n" + result.nextAction + "\n");
+      }
+      if (!result.ok) process.exitCode = 1;
+    }
+  } catch (error: any) {
+    const code = typeof error?.code === "string" ? error.code : "RAW_ONBOARDING_FAILED";
+    const detail = error instanceof Error ? error.message : "Onboarding could not complete.";
+    const message = error?.applied === true ? "Profile selection was applied, but cleanup failed: " + detail : detail;
+    if (json) process.stdout.write(JSON.stringify({ version: 1, ok: false, applied: error?.applied === true, error: { code, message, recovery: typeof error?.recovery === "string" ? error.recovery : "Use --help or raw doctor to inspect the issue." } }, null, 2) + "\n");
+    else process.stderr.write("raw: " + message + "\n");
+    process.exitCode = typeof error?.code === "string" ? 1 : 2;
+  }
 } else if (command === "doctor" || command === "profiles") {
   try {
     const json = args.includes("--json");
