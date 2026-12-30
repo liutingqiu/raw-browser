@@ -132,7 +132,7 @@ function readLiveSessions(rawHome, browserKind) {
   const file = path.join(rawHome, `${browserKind}-sessions.json`);
   const { ok, data: parsed } = readJsonCached(file);
   if (!ok || !parsed) return [];
-  return (parsed?.sessions ?? []).filter(
+  return (Array.isArray(parsed.sessions) ? parsed.sessions : []).filter(
     (session) =>
       Number.isInteger(session?.pid) &&
       Number.isInteger(session?.port) &&
@@ -140,6 +140,37 @@ function readLiveSessions(rawHome, browserKind) {
       session.port <= 65535 &&
       pidAlive(session.pid),
   );
+}
+
+function targetError(code, message) {
+  return Object.assign(new Error(`${code}: ${message}`), { code });
+}
+
+/** Validate native-host hello identity before any browser command is sent. */
+export function validateBridgeTarget(target, version) {
+  const actualProfile = version?.["Raw-Profile-Id"] ?? "";
+  const actualEpoch = version?.["Raw-Bridge-Epoch"] ?? "";
+  const strict = Boolean(target.profileId || target.requestedAccount);
+  if (strict && (!version?.["Raw-Extension-Version"] || version?.["Raw-Ready"] === false)) {
+    throw targetError("PROFILE_NOT_READY", "the selected profile has not completed its extension handshake");
+  }
+  if (target.profileId && actualProfile !== target.profileId) {
+    throw targetError(actualProfile ? "PROFILE_MISMATCH" : "PROFILE_NOT_READY",
+      "the connected bridge does not identify the selected profile; reconnect that profile before retrying");
+  }
+  if (!target.profileId && target.requestedAccount &&
+      target.requestedAccount !== actualProfile && !stringEq(target.requestedAccount, version?.["Raw-Account"])) {
+    throw targetError("PROFILE_MISMATCH", "the connected bridge does not identify the selected account");
+  }
+  // Older hosts have no epoch field. Identity checks still apply to those hosts.
+  if (target.bridgeEpoch && actualEpoch && target.bridgeEpoch !== actualEpoch) {
+    throw targetError("BRIDGE_RESTARTED", "the selected bridge restarted; resolve its target again before retrying");
+  }
+  return Object.freeze({
+    ...target,
+    ...(actualProfile ? { profileId: actualProfile } : {}),
+    ...(actualEpoch ? { bridgeEpoch: actualEpoch } : {}),
+  });
 }
 
 export function resolveBridgeConfig({
@@ -164,41 +195,46 @@ export function resolveBridgeConfig({
   const fallbackPort = Number(parsed.port) || defaultPort;
 
   const configuredPort = env.RAW_BROWSER_PORT;
+  let explicitPort;
   if (configuredPort !== undefined && String(configuredPort).trim() !== "") {
     const port = Number(configuredPort);
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       throw new Error(`invalid RAW_BROWSER_PORT "${configuredPort}" (expected 1-65535)`);
     }
-    return { token: parsed.token, port, browser: browserKind, configPath };
+    explicitPort = port;
   }
 
   const sessions = readLiveSessions(rawHome, browserKind);
-  if (sessions.length > 0) {
-    const wanted = readConfiguredAccount(rawHome, browserKind, env);
-    let selected = null;
-    if (wanted) {
-      selected =
-        sessions.find((session) => session.email === wanted || session.profileId === wanted) ??
-        sessions.find((session) => typeof session.email === "string" && stringEq(session.email, wanted)) ??
-        null;
-    } else {
-      selected = sessions.find((session) => session.port === fallbackPort) ?? sessions[0];
+  const wanted = readConfiguredAccount(rawHome, browserKind, env);
+  const candidates = wanted
+    ? sessions.filter((session) => session.profileId === wanted || stringEq(session.email, wanted))
+    : explicitPort === undefined ? sessions : sessions.filter((session) => session.port === explicitPort);
+  if (wanted && candidates.length === 0) {
+    throw targetError("PROFILE_NOT_FOUND", "the selected browser account/profile is not connected; select a connected profile before retrying");
+  }
+  if (candidates.length > 1) {
+    throw targetError("PROFILE_AMBIGUOUS", "several connected profiles match; select a unique profile id or port");
+  }
+  if (candidates.length === 1) {
+    const selected = candidates[0];
+    if (explicitPort !== undefined && selected.port !== explicitPort) {
+      throw targetError("PROFILE_MISMATCH", "RAW_BROWSER_PORT does not belong to the selected browser account/profile");
     }
-    if (selected) {
-      const token =
-        typeof selected.token === "string" && selected.token.length > 0 ? selected.token : parsed.token;
-      return {
-        token,
-        port: selected.port,
-        browser: browserKind,
-        configPath,
-        profileId: selected.profileId ?? "",
-        email: selected.email ?? "",
-      };
-    }
+    const token =
+      typeof selected.token === "string" && selected.token.length > 0 ? selected.token : parsed.token;
+    return {
+      token,
+      port: selected.port,
+      browser: browserKind,
+      configPath,
+      profileId: selected.profileId ?? "",
+      email: selected.email ?? "",
+      ...(selected.bridgeEpoch ? { bridgeEpoch: selected.bridgeEpoch } : {}),
+      ...(wanted ? { requestedAccount: wanted } : {}),
+    };
   }
 
-  return { token: parsed.token, port: fallbackPort, browser: browserKind, configPath };
+  return { token: parsed.token, port: explicitPort ?? fallbackPort, browser: browserKind, configPath };
 }
 
 /**
@@ -362,7 +398,8 @@ export function createBridgeClient({
     reaper.unref?.();
   }
 
-  function getConfig(browserOverride) {
+  function getConfig(browserOverride, target) {
+    if (target) return target;
     const b = browserOverride ? (stringEq(browserOverride, "chrome") ? "chrome" : "edge") : currentBrowser;
     return resolveBridgeConfig({ browser: b, env });
   }
@@ -376,7 +413,7 @@ export function createBridgeClient({
   }
 
   function httpRequest(pathname, init = {}, ctx = {}) {
-    const cfg = getConfig(ctx.browser);
+    const cfg = getConfig(ctx.browser, ctx.target);
     const { bridgeName, installHint } = bridgeMeta(cfg);
     const reqTimeout = ctx.timeoutMs ?? defaultTimeoutMs;
     const signal = ctx.signal;
@@ -405,6 +442,7 @@ export function createBridgeClient({
           agent,
           headers: {
             "X-Raw-Bridge-Token": cfg.token,
+            ...(cfg.bridgeEpoch ? { "X-Raw-Bridge-Epoch": cfg.bridgeEpoch } : {}),
             ...(init.headers ?? {}),
           },
         },
@@ -472,7 +510,8 @@ export function createBridgeClient({
       ? (cfg.browser === "chrome" ? "/devtools/browser/raw-chrome" : "/devtools/browser/raw-edge")
       : `/devtools/page/${encodeURIComponent(tabId)}`;
     const url = `ws://127.0.0.1:${cfg.port}${route}?token=${encodeURIComponent(cfg.token)}`;
-    const socket = new WebSocket(url);
+    const socketUrl = cfg.bridgeEpoch ? `${url}&bridgeEpoch=${encodeURIComponent(cfg.bridgeEpoch)}` : url;
+    const socket = new WebSocket(socketUrl);
     let counter = 0;
     let closed = false;
     let opened = false;
@@ -687,8 +726,8 @@ export function createBridgeClient({
   }
 
   function acquireChannel(kind, tabId, ctx = {}, fresh = false) {
-    const cfg = getConfig(ctx.browser);
-    const key = `${cfg.port}|${kind}|${kind === "browser" ? "" : String(tabId)}`;
+    const cfg = getConfig(ctx.browser, ctx.target);
+    const key = channelKey(cfg, kind, tabId);
     if (pooling && !fresh) {
       const existing = wsPool.get(key);
       if (
@@ -711,8 +750,8 @@ export function createBridgeClient({
 
   function evictTab(tabId, ctx = {}) {
     try {
-      const cfg = getConfig(ctx.browser);
-      const key = `${cfg.port}|page|${String(tabId)}`;
+      const cfg = getConfig(ctx.browser, ctx.target);
+      const key = channelKey(cfg, "page", tabId);
       const entry = wsPool.get(key);
       if (entry) {
         wsPool.delete(key);
@@ -721,6 +760,20 @@ export function createBridgeClient({
     } catch {
       /* ignore */
     }
+  }
+
+  function channelKey(cfg, kind, tabId) {
+    return JSON.stringify([cfg.browser, cfg.port, cfg.profileId ?? "", cfg.bridgeEpoch ?? "", cfg.token, kind, kind === "browser" ? "" : String(tabId)]);
+  }
+
+  /** Resolve once, verify hello, then pass the immutable target to run/execute. */
+  async function resolveTarget(opts = {}) {
+    const target = opts.target ?? getConfig(opts.browser);
+    if (opts.browser && target.browser !== opts.browser) {
+      throw targetError("PROFILE_MISMATCH", "the pinned target belongs to a different browser");
+    }
+    const version = await httpRequest("/json/version", {}, { ...opts, target });
+    return Object.freeze({ ...validateBridgeTarget(target, version), version });
   }
 
   /** Run an expression, allowing top-level await and returning its value. */
@@ -936,8 +989,8 @@ export function createBridgeClient({
 
   const commands = {
     async status(ctx) {
-      const cfg = getConfig(ctx.browser);
-      const version = await httpRequest("/json/version", {}, ctx);
+      const cfg = ctx.target;
+      const version = cfg.version ?? await httpRequest("/json/version", {}, ctx);
       return {
         bridge: version.Browser,
         protocol: version["Protocol-Version"],
@@ -1316,6 +1369,10 @@ export function createBridgeClient({
       signal: opts.signal ?? null,
       background: opts.background ?? defaultBackground,
     };
+    const target = opts.target ?? getConfig(ctx.browser);
+    ctx.target = target.profileId || target.requestedAccount || target.bridgeEpoch || opts.target
+      ? await resolveTarget({ ...ctx, target })
+      : Object.freeze({ ...target });
     return TAB_SCOPED.has(command)
       ? await handler(ctx, tabId, ...args)
       : await handler(ctx, ...args);
@@ -1336,6 +1393,7 @@ export function createBridgeClient({
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       const value = { error: message };
+      if (error?.code) value.code = error.code;
       let cachedText;
       return {
         ok: false,
@@ -1374,6 +1432,7 @@ export function createBridgeClient({
   return {
     run,
     execute,
+    resolveTarget,
     setBrowser,
     evictTab,
     close,

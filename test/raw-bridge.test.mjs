@@ -8,7 +8,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 
-import { resolveBridgeConfig, resolveHelpersPath } from "../scripts/raw-bridge.mjs";
+import { createBridgeClient, resolveBridgeConfig, resolveHelpersPath } from "../scripts/raw-bridge.mjs";
 
 const repo = path.resolve(import.meta.dirname, "..");
 const BRIDGE_CLI = path.join(repo, "scripts", "raw-bridge.mjs");
@@ -74,13 +74,11 @@ test("raw-bridge: resolveBridgeConfig honors RAW_HOME, sessions.json, RAW_BROWSE
   assert.equal(byProfileId.port, 9335);
   assert.equal(byProfileId.token, "base-token");
 
-  // Unknown or dead account falls back compatibly to chrome-bridge.json.
-  const fallback = resolveBridgeConfig({
+  // A disconnected explicit account must never fall back to another profile.
+  assert.throws(() => resolveBridgeConfig({
     browser: "chrome",
     env: { RAW_HOME: home, RAW_BROWSER_ACCOUNT: "dead@example.com" },
-  });
-  assert.equal(fallback.port, 9334);
-  assert.equal(fallback.token, "base-token");
+  }), { code: "PROFILE_NOT_FOUND" });
 
   // current.json account applies when mode matches browser.
   fs.mkdirSync(path.join(home, "browser-profiles"), { recursive: true });
@@ -211,4 +209,151 @@ test("raw-bridge CLI: tabs preserves windowId, groupId, discarded and status and
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+async function targetFixture(t, { profileId = 'profile-a', epoch, onVersion } = {}) {
+  const home = makeHome();
+  const requests = [];
+  const hello = {
+    Browser: 'RawChromeBridge/test',
+    'Raw-Extension-Version': 'test',
+    'Raw-Profile-Id': profileId,
+    'Raw-Account': 'work@example.test',
+    ...(epoch ? { 'Raw-Bridge-Epoch': epoch } : {}),
+  };
+  const server = http.createServer((req, res) => {
+    requests.push({ method: req.method, url: req.url, epoch: req.headers['x-raw-bridge-epoch'] });
+    if (req.headers['x-raw-bridge-token'] !== 'fixture-token') {
+      res.writeHead(401).end();
+      return;
+    }
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/json/version') {
+      onVersion?.();
+      res.end(JSON.stringify(hello));
+    } else if (req.url?.startsWith('/json/new')) {
+      res.end(JSON.stringify({ id: '1', url: 'about:blank', title: 'Fixture' }));
+    } else {
+      res.writeHead(404).end();
+    }
+  });
+  const upgrades = [];
+  server.on('upgrade', (req, socket) => { upgrades.push(req.url); socket.destroy(); });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  fs.writeFileSync(path.join(home, 'chrome-bridge.json'), JSON.stringify({ token: 'fixture-token', port }));
+  function sessions(entries) {
+    fs.writeFileSync(path.join(home, 'chrome-sessions.json'), JSON.stringify({
+      sessions: entries.map((entry) => ({ pid: process.pid, port, profileId: 'profile-a', email: 'work@example.test', ...entry })),
+    }));
+  }
+  const clients = [];
+  function client(extraEnv = {}) {
+    const result = createBridgeClient({ browser: 'chrome', env: { RAW_HOME: home, ...extraEnv }, timeoutMs: 1000 });
+    clients.push(result);
+    return result;
+  }
+  t.after(async () => {
+    await Promise.all(clients.map((item) => item.close()));
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  return { home, port, requests, upgrades, hello, sessions, client };
+}
+
+test('target selection rejects missing accounts before contacting even an explicit port', async (t) => {
+  const fixture = await targetFixture(t);
+  fixture.sessions([{ profileId: 'profile-a' }]);
+  const client = fixture.client({ RAW_BROWSER_ACCOUNT: 'missing', RAW_BROWSER_PORT: String(fixture.port) });
+  const result = await client.run(['new', 'about:blank']);
+  assert.equal(result.ok, false);
+  assert.equal(result.value.code, 'PROFILE_NOT_FOUND');
+  assert.deepEqual(fixture.requests, []);
+  fixture.sessions([]);
+  assert.equal((await client.run(['new', 'about:blank'])).value.code, 'PROFILE_NOT_FOUND');
+  assert.deepEqual(fixture.requests, []);
+});
+
+test('target selection rejects duplicate accounts and requires disambiguation for several profiles', async (t) => {
+  const fixture = await targetFixture(t);
+  fixture.sessions([{ profileId: 'profile-a' }, { profileId: 'profile-b', port: fixture.port + 1 }]);
+  for (const extraEnv of [{}, { RAW_BROWSER_ACCOUNT: 'WORK@example.test' }]) {
+    const result = await fixture.client(extraEnv).run(['new', 'about:blank']);
+    assert.equal(result.value.code, 'PROFILE_AMBIGUOUS');
+  }
+  assert.deepEqual(fixture.requests, []);
+  const byId = fixture.client({ RAW_BROWSER_ACCOUNT: 'profile-a' });
+  assert.equal((await byId.run(['new', 'about:blank'])).ok, true);
+});
+
+test('an explicit port must agree with the selected account', async (t) => {
+  const fixture = await targetFixture(t);
+  fixture.sessions([{ port: fixture.port + 1 }]);
+  const result = await fixture.client({ RAW_BROWSER_ACCOUNT: 'profile-a', RAW_BROWSER_PORT: String(fixture.port) })
+    .run(['new', 'about:blank']);
+  assert.equal(result.value.code, 'PROFILE_MISMATCH');
+  assert.deepEqual(fixture.requests, []);
+});
+
+test('stale profile routing cannot send HTTP mutations or open page sockets on the wrong host', async (t) => {
+  const fixture = await targetFixture(t, { profileId: 'profile-b' });
+  fixture.sessions([{ profileId: 'profile-a' }]);
+  const client = fixture.client({ RAW_BROWSER_ACCOUNT: 'profile-a' });
+  for (const command of [['new', 'about:blank'], ['eval', '1', 'globalThis.mutated = true']]) {
+    const result = await client.run(command);
+    assert.equal(result.value.code, 'PROFILE_MISMATCH');
+  }
+  assert.deepEqual(fixture.requests.map((entry) => entry.url), ['/json/version', '/json/version']);
+  assert.deepEqual(fixture.upgrades, []);
+});
+
+test('a selected profile must complete hello before browser actions', async (t) => {
+  const fixture = await targetFixture(t);
+  fixture.sessions([{}]);
+  fixture.hello['Raw-Extension-Version'] = null;
+  const result = await fixture.client().run(['new', 'about:blank']);
+  assert.equal(result.value.code, 'PROFILE_NOT_READY');
+  assert.deepEqual(fixture.requests.map((entry) => entry.url), ['/json/version']);
+});
+
+test('a command pins its route even if the sessions file changes during hello', async (t) => {
+  let first;
+  const second = await targetFixture(t, { profileId: 'profile-b' });
+  first = await targetFixture(t, { onVersion: () => first.sessions([{ profileId: 'profile-b', port: second.port }]) });
+  first.sessions([{}]);
+  const result = await first.client().run(['new', 'about:blank']);
+  assert.equal(result.ok, true, result.text);
+  assert.deepEqual(first.requests.map((entry) => entry.url), ['/json/version', '/json/new?about%3Ablank']);
+  assert.deepEqual(second.requests, []);
+});
+
+test('a caller can pin a verified target across commands while each command rechecks hello', async (t) => {
+  const fixture = await targetFixture(t, { epoch: 'epoch-a' });
+  fixture.sessions([{}]);
+  const client = fixture.client();
+  const target = await client.resolveTarget();
+  assert.equal(Object.isFrozen(target), true);
+  assert.equal(target.profileId, 'profile-a');
+  assert.equal(target.bridgeEpoch, 'epoch-a');
+  fixture.sessions([{ port: fixture.port + 1, profileId: 'profile-b' }]);
+  assert.equal((await client.run(['new', 'about:blank'], { target })).ok, true);
+  assert.equal(fixture.requests.at(-1).epoch, 'epoch-a');
+  fixture.hello['Raw-Bridge-Epoch'] = 'epoch-b';
+  const result = await client.run(['new', 'about:blank'], { target });
+  assert.equal(result.value.code, 'BRIDGE_RESTARTED');
+  assert.equal(fixture.requests.filter((entry) => entry.url.startsWith('/json/new')).length, 1);
+});
+
+test('legacy single hosts work without profile, readiness, or epoch fields', async (t) => {
+  const fixture = await targetFixture(t);
+  delete fixture.hello['Raw-Profile-Id'];
+  delete fixture.hello['Raw-Extension-Version'];
+  assert.equal((await fixture.client().run(['new', 'about:blank'])).ok, true);
+});
+
+test('old hosts with a verified profile need no new readiness or epoch fields', async (t) => {
+  const fixture = await targetFixture(t);
+  fixture.sessions([{ bridgeEpoch: 'known-epoch' }]);
+  const result = await fixture.client({ RAW_BROWSER_ACCOUNT: 'profile-a' }).run(['new', 'about:blank']);
+  assert.equal(result.ok, true, result.text);
 });
