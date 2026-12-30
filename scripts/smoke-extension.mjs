@@ -10,15 +10,20 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { inflateSync } from "node:zlib";
 import { mcpClient } from "../test-support/mcp-client.mjs";
 
 if (process.platform !== 'linux') throw new Error('This isolated extension smoke currently requires Linux/Xvfb.');
 const host = process.env.RAW_TEST_HOST;
 if (!host || !fs.existsSync(host)) throw new Error('Set RAW_TEST_HOST to a self-contained native host executable.');
 const repo = path.resolve(import.meta.dirname, '..');
+const packageRoot = path.resolve(process.env.RAW_TEST_PACKAGE_ROOT || repo);
+for (const file of ['mcp/raw-browser-mcp.mjs', 'scripts/raw-bridge.mjs', 'dist/page-helpers.js', 'edge-bridge/extension/manifest.json']) {
+  assert.equal(fs.existsSync(path.join(packageRoot, file)), true, 'Missing acceptance package file: ' + file);
+}
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'raw-extension-e2e-'));
 const rawHome = path.join(root, 'raw'); fs.mkdirSync(rawHome, { mode: 0o700 });
-const extension = path.join(root, 'extension'); fs.cpSync(path.join(repo, 'edge-bridge/extension'), extension, { recursive: true });
+const extension = path.join(root, 'extension'); fs.cpSync(path.join(packageRoot, 'edge-bridge/extension'), extension, { recursive: true });
 const manifest = JSON.parse(fs.readFileSync(path.join(extension, 'manifest.json'), 'utf8'));
 const extensionId = crypto.createHash('sha256').update(Buffer.from(manifest.key, 'base64')).digest('hex').slice(0, 32)
   .split('').map((c) => String.fromCharCode(97 + Number.parseInt(c, 16))).join('');
@@ -26,7 +31,7 @@ const token = crypto.randomBytes(32).toString('hex');
 const free = http.createServer(); await new Promise((r) => free.listen(0, '127.0.0.1', r));
 const port = free.address().port; await new Promise((r) => free.close(r));
 fs.writeFileSync(path.join(rawHome, 'chrome-bridge.json'), JSON.stringify({ token, port }), { mode: 0o600 });
-const browsers = []; const clients = []; let displayServer; let fixture;
+const browsers = []; const clients = []; const controls = []; const homes = []; const profileOrder = []; let displayServer; let fixture;
 const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
 async function waitFor(probe, description, timeout = 30_000) {
   const deadline = Date.now() + timeout;
@@ -46,12 +51,54 @@ function cdpPipe(child) {
       message.error ? entry.reject(new Error(message.error.message)) : entry.resolve(message.result);
     }
   });
-  return (method, params = {}) => new Promise((resolve, reject) => {
+  return (method, params = {}, sessionId) => new Promise((resolve, reject) => {
     const id = ++seq;
     const timer = setTimeout(() => { pending.delete(id); reject(new Error('CDP pipe deadline: ' + method)); }, 10_000);
     pending.set(id, {resolve,reject,timer});
-    child.stdio[3].write(JSON.stringify({id,method,params}) + '\0');
+    child.stdio[3].write(JSON.stringify({id,method,params,...(sessionId ? {sessionId} : {})}) + '\0');
   });
+}
+
+function verifyPng(bytes) {
+  assert.deepEqual(bytes.subarray(0, 8), Buffer.from([137,80,78,71,13,10,26,10]), 'screenshot PNG signature');
+  const chunks = []; let offset = 8;
+  while (offset < bytes.length) {
+    const length = bytes.readUInt32BE(offset);
+    assert.ok(offset + 12 + length <= bytes.length, 'PNG chunk stays within file');
+    chunks.push({ type: bytes.toString('ascii', offset + 4, offset + 8), data: bytes.subarray(offset + 8, offset + 8 + length) });
+    offset += 12 + length;
+  }
+  assert.equal(chunks[0].type, 'IHDR');
+  assert.equal(chunks.at(-1).type, 'IEND');
+  const header = chunks[0].data, width = header.readUInt32BE(0), height = header.readUInt32BE(4);
+  assert.ok(width > 0 && height > 0 && width <= 4096 && height <= 4096, 'PNG has bounded nonzero dimensions');
+  assert.equal(header[8], 8, 'PNG uses 8-bit samples');
+  const channels = { 0: 1, 2: 3, 4: 2, 6: 4 }[header[9]];
+  assert.ok(channels, 'PNG has a supported grayscale or RGB color type');
+  assert.equal(header[12], 0, 'PNG is noninterlaced');
+  const stride = width * channels + 1;
+  const raw = inflateSync(Buffer.concat(chunks.filter((chunk) => chunk.type === 'IDAT').map((chunk) => chunk.data)), { maxOutputLength: stride * height });
+  assert.equal(raw.length, stride * height, 'PNG image data matches dimensions');
+  for (let row = 0; row < height; row++) assert.ok(raw[row * stride] <= 4, 'PNG scanline uses a valid filter');
+  return { width, height, bytes: bytes.length };
+}
+
+async function extensionPage(index) {
+  const pipe = controls[index];
+  const { targetId } = await pipe('Target.createTarget', { url: 'chrome-extension://' + extensionId + '/popup.html', background: true });
+  const { sessionId } = await pipe('Target.attachToTarget', { targetId, flatten: true });
+  await waitFor(async () => {
+    const probe = await pipe('Runtime.evaluate', { expression: 'typeof chrome !== "undefined" && chrome.runtime?.id', returnByValue: true }, sessionId);
+    return probe.result?.value === extensionId;
+  }, 'extension popup context');
+  return {
+    async evaluate(expression) {
+      const response = await pipe('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, sessionId);
+      assert.equal(response.exceptionDetails, undefined, JSON.stringify(response.exceptionDetails));
+      return response.result.value;
+    },
+    close: () => pipe('Target.closeTarget', { targetId }),
+  };
 }
 async function stop(child) {
   if (!child || child.exitCode !== null || child.signalCode !== null) return;
@@ -68,15 +115,25 @@ try {
   displayServer.on('error', () => {});
   const display = await waitFor(() => /^\d+\s*$/.test(displayText) && ':' + displayText.trim(), 'isolated X display');
   const fixtureHtml = '<!doctype html><title>Raw isolated acceptance</title><label>Name<input id="name"></label>' +
-    '<button id="apply">Apply</button><p id="result">Local fixture only</p>' +
+    '<button id="apply">Apply</button><p id="result">Local fixture only</p><a id="download" href="/download" download>Download local receipt</a>' +
     '<script>window.fixtureEvents=[];for(const type of ["pointerdown","mousedown","pointerup","mouseup","click"])' +
     'document.addEventListener(type,event=>fixtureEvents.push({type,target:event.target.id,trusted:event.isTrusted,x:event.clientX,y:event.clientY,at:performance.now(),visibility:document.visibilityState,focus:document.hasFocus()}),true);' +
     'document.querySelector("#apply").addEventListener("click",()=>{document.body.dataset.value=document.querySelector("#name").value;document.querySelector("#result").textContent=document.body.dataset.value;});</script>' ;
-  fixture = http.createServer((_req, res) => { res.setHeader('Content-Type', 'text/html; charset=utf-8'); res.end(fixtureHtml); });
+  const downloadBytes = Buffer.from('Raw isolated fixture receipt\n');
+  fixture = http.createServer((req, res) => {
+    if (req.url === '/download') {
+      res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Disposition': 'attachment; filename=raw-acceptance.txt', 'Content-Length': downloadBytes.length });
+      res.end(downloadBytes); return;
+    }
+    res.setHeader('Content-Type', 'text/html; charset=utf-8'); res.end(fixtureHtml);
+  });
   await new Promise((r) => fixture.listen(0, '127.0.0.1', r));
   const url = 'http://127.0.0.1:' + fixture.address().port;
   for (let i = 0; i < 2; i++) {
-    const home = path.join(root, 'home-' + i); fs.mkdirSync(home);
+    const home = path.join(root, 'home-' + i); fs.mkdirSync(home); homes.push(home);
+    const downloadDir = path.join(home, 'Downloads'); fs.mkdirSync(downloadDir);
+    const defaultProfile = path.join(home, 'profile/Default'); fs.mkdirSync(defaultProfile, { recursive: true });
+    fs.writeFileSync(path.join(defaultProfile, 'Preferences'), JSON.stringify({ download: { default_directory: downloadDir, prompt_for_download: false } }));
     const nativeDir = path.join(home, '.config/google-chrome/NativeMessagingHosts'); fs.mkdirSync(nativeDir, { recursive: true });
     const launcher = path.join(home, 'raw-test-native');
     fs.writeFileSync(launcher, '#!/bin/sh\nexport RAW_HOME=' + quote(rawHome) + '\nexport RAW_BRIDGE_BROWSER=chrome\nexec ' + quote(path.resolve(host)) + ' "$@"\n', { mode: 0o700 });
@@ -91,13 +148,14 @@ try {
     const child = spawn(process.env.RAW_TEST_CHROME || 'google-chrome', [
       '--ozone-platform=x11', '--no-sandbox', '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--disable-sync',
       '--disable-background-networking', '--disable-component-update', '--password-store=basic',
-      '--enable-unsafe-extension-debugging', '--user-data-dir=' + path.join(home, 'profile'), '--remote-debugging-pipe', 'about:blank',
+      '--enable-unsafe-extension-debugging', '--user-data-dir=' + path.join(home, 'profile'), '--remote-debugging-pipe', url + '/human',
     ], { detached: true, stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'], env: {
       ...process.env, HOME: home, XDG_CONFIG_HOME: path.join(home, '.config'), DISPLAY: display, WAYLAND_DISPLAY: '', RAW_HOME: rawHome,
     } });
     let errors = ''; child.stderr.on('data', (b) => { errors = (errors + b).slice(-3_000); });
     child.on('error', () => {}); browsers.push(child);
     const pipe = cdpPipe(child);
+    controls.push(pipe);
     const loaded = await pipe('Extensions.loadUnpacked', { path: extension });
     assert.equal(loaded.id, extensionId, 'loaded extension identity must match native registration');
     const session = await waitFor(async () => {
@@ -117,8 +175,10 @@ try {
       return ready.length === i + 1 ? ready : null;
     }, 'real extension/native hello for profile ' + i, 45_000);
     assert.equal(session.length, i + 1);
+    profileOrder.push(session.find((item) => !profileOrder.includes(item.profileId)).profileId);
   }
-  const sessions = JSON.parse(fs.readFileSync(path.join(rawHome, 'chrome-sessions.json'), 'utf8')).sessions;
+  let sessions = JSON.parse(fs.readFileSync(path.join(rawHome, 'chrome-sessions.json'), 'utf8')).sessions;
+  sessions.sort((a,b) => profileOrder.indexOf(a.profileId) - profileOrder.indexOf(b.profileId));
   assert.equal(sessions.length, 2); assert.notEqual(sessions[0].profileId, sessions[1].profileId);
   const tabState = async (session) => {
     const response = await fetch('http://127.0.0.1:' + session.port + '/json/list', {
@@ -128,18 +188,24 @@ try {
     return await response.json();
   };
   const owned = [];
+  const createClient = async (profile) => {
+    const client = mcpClient(path.join(packageRoot, 'mcp/raw-browser-mcp.mjs'), {
+      ...process.env, RAW_HOME: rawHome, RAW_BRIDGE_BROWSER: 'chrome', RAW_BROWSER_ACCOUNT: profile.profileId,
+      RAW_BROWSER_PORT: '', RAW_CLI: path.join(packageRoot, 'scripts/raw-bridge.mjs'), RAW_MCP_SUBPROCESS: '0',
+      RAW_PERMISSIONS_FILE: path.join(rawHome, 'permissions.json'), RAW_MCP_TIMEOUT_MS: '5000', RAW_BRIDGE_CONNECT_TIMEOUT_MS: '1000',
+    }, { timeoutMs: 20_000 });
+    clients.push(client); await client.call('initialize'); return client;
+  };
   for (let i = 0; i < 4; i++) {
     const profile = sessions[Math.floor(i / 2)];
-    const client = mcpClient(path.join(repo, 'mcp/raw-browser-mcp.mjs'), {
-      ...process.env, RAW_HOME: rawHome, RAW_BRIDGE_BROWSER: 'chrome', RAW_BROWSER_ACCOUNT: profile.profileId,
-      RAW_BROWSER_PORT: '', RAW_CLI: '', RAW_MCP_SUBPROCESS: '0', RAW_PERMISSIONS_FILE: path.join(rawHome, 'permissions.json'),
-    }, { timeoutMs: 20_000 });
-    clients.push(client); await client.call('initialize');
+    const client = await createClient(profile);
     const claim = await client.tool('raw_claim', { label: 'fixture-agent', group: 'acceptance', url });
     assert.equal(claim.isError, false, claim.text); owned.push(claim.data.tabId);
   }
   const before = await Promise.all(sessions.map(tabState));
-  for (const tabs of before) for (const tab of tabs.filter((item) => item.url.startsWith(url))) {
+  const humans = before.map((tabs) => tabs.find((item) => item.url === url + '/human'));
+  assert.equal(humans.every(Boolean), true, 'each profile has a pre-existing local human fixture tab');
+  for (const tabs of before) for (const tab of tabs.filter((item) => item.url === url + '/')) {
     assert.equal(tab.active, false, 'fixture tabs must start in the background');
   }
   const receipts = await Promise.allSettled(clients.map(async (client, i) => {
@@ -173,12 +239,89 @@ try {
     const intact = await clients[owner].tool('raw_eval', { expression: 'document.body.dataset.value' });
     assert.equal(intact.text, 'agent-' + owner);
   }
+
+  // Form recipe: a trusted click is followed by its fixture receipt and an
+  // actual decodable screenshot, never by a real account transaction.
+  const screenshotFile = path.join(root, 'receipt.png');
+  const shot = await clients[1].call('tools/call', { name: 'raw_screenshot', arguments: { out: screenshotFile } });
+  assert.equal(shot.result?.isError, false, JSON.stringify(shot));
+  const png = fs.readFileSync(screenshotFile);
+  const screenshot = verifyPng(png);
+  const inline = shot.result.content.find((item) => item.type === 'image');
+  assert.equal(inline?.mimeType, 'image/png');
+  assert.deepEqual(Buffer.from(inline.data, 'base64'), png, 'MCP inline screenshot matches its saved artifact');
+  const downloaded = await clients[2].tool('raw_click', { selector: '#download' });
+  assert.equal(downloaded.isError, false, downloaded.text);
+  const downloadFile = path.join(homes[1], 'Downloads/raw-acceptance.txt');
+  await waitFor(() => fs.existsSync(downloadFile), 'local fixture download completion', 15_000);
+  assert.deepEqual(fs.readFileSync(downloadFile), downloadBytes);
+
+  // Research recipe: scratch visit closes itself, while a released result page
+  // stays available until explicitly closed later. Pre-existing human tabs stay.
+  const researchBefore = await tabState(sessions[1]);
+  const research = await clients[3].tool('raw_visit', { url: url + '/research', expression: '({title:document.title,ref:location.href})' });
+  assert.equal(research.isError, false, research.text);
+  assert.equal(research.data.page.ref, url + '/research');
+  const researchAfter = await tabState(sessions[1]);
+  assert.deepEqual(researchAfter.map((tab) => tab.id).sort(), researchBefore.map((tab) => tab.id).sort(), 'research scratch tab is closed');
+  const kept = await clients[3].tool('raw_release', { tabId: owned[3] });
+  assert.equal(kept.isError, false, kept.text);
+  const keptTabs = await clients[3].tool('raw_tabs');
+  const keptPage = keptTabs.data.find((tab) => String(tab.id) === String(owned[3]));
+  assert.equal(keptPage?.owned, false, 'released result remains open without its former claim');
+
   await clients[0].close();
   const survivor = await clients[1].tool('raw_eval', { expression: 'document.body.dataset.value' });
   assert.equal(survivor.text, 'agent-1', 'disconnecting one agent must not detach another');
-  for (let i = 1; i < clients.length; i++) assert.equal((await clients[i].tool('raw_close', { tabId: owned[i] })).isError, false);
+  for (const i of [0,1]) {
+    const closed = await clients[1].tool('raw_close', { tabId: owned[i], ...(i === 0 ? { force: true } : {}) });
+    assert.equal(closed.isError, false, closed.text);
+    assert.equal(String(closed.data.closed), String(owned[i]));
+  }
+
+  // Handoff recipe: exercise the same extension messages as the popup, refuse
+  // new Raw actions while paused, and reconnect with a fresh snapshot.
+  const popup = await extensionPage(1);
+  try {
+    const downloadState = await popup.evaluate('chrome.downloads.search({state:"complete"})');
+    assert.equal(downloadState.some((item) => item.url === url + '/download' && item.filename === downloadFile), true, 'browser confirms local download completion');
+    const paused = await popup.evaluate('chrome.runtime.sendMessage({type:"raw-disconnect"})');
+    assert.equal(paused.ok, true);
+    assert.equal(paused.paused, true);
+    const pausedStatus = await popup.evaluate('chrome.runtime.sendMessage({type:"raw-status"})');
+    assert.equal(pausedStatus.nativeConnected, false);
+    const blocked = await clients[2].tool('raw_fill', { selector: '#name', text: 'must-not-run-while-paused' });
+    assert.equal(blocked.isError, true, blocked.text);
+    const human = await popup.evaluate('chrome.scripting.executeScript({target:{tabId:' + Number(owned[2]) + '},world:"MAIN",func:()=>{const name=document.querySelector("#name");const previous=name.value;name.value="human-reviewed";document.querySelector("#result").textContent="Human review checkpoint";return {previous,current:name.value};}})');
+    assert.equal(human[0].result.previous, 'agent-2', 'paused action did not alter the fixture');
+    assert.equal(human[0].result.current, 'human-reviewed');
+    await Promise.all([clients[2].close(), clients[3].close()]);
+    const resumed = await popup.evaluate('chrome.runtime.sendMessage({type:"raw-reconnect"})');
+    assert.equal(resumed.ok, true);
+    await waitFor(async () => (await popup.evaluate('chrome.runtime.sendMessage({type:"raw-status"})')).hostReady === true, 'resumed profile hello', 15_000);
+    const previousEpoch = sessions[1].bridgeEpoch;
+    sessions[1] = JSON.parse(fs.readFileSync(path.join(rawHome, 'chrome-sessions.json'), 'utf8')).sessions.find((item) => item.profileId === profileOrder[1]);
+    assert.ok(sessions[1], 'resumed profile keeps its stable identity');
+    assert.notEqual(sessions[1].bridgeEpoch, previousEpoch, 'reconnection uses a new host epoch');
+    const replacement = await createClient(sessions[1]);
+    const snapshot = await replacement.tool('raw_snapshot', { tabId: owned[2] });
+    assert.equal(snapshot.isError, false, snapshot.text);
+    assert.match(snapshot.text, /Human review checkpoint/, 'new snapshot observes the human takeover before any new action');
+    for (const i of [2,3]) {
+      const closed = await replacement.tool('raw_close', { tabId: owned[i], force: true });
+      assert.equal(closed.isError, false, closed.text);
+      assert.equal(String(closed.data.closed), String(owned[i]));
+    }
+  } finally { await popup.close(); }
+  const finalTabs = await Promise.all(sessions.map(tabState));
+  for (let i = 0; i < sessions.length; i++) {
+    assert.equal(finalTabs[i].some((tab) => tab.id === humans[i].id && tab.url === url + '/human'), true, 'pre-existing human fixture tab remains open');
+    assert.equal(finalTabs[i].some((tab) => owned.slice(i * 2, i * 2 + 2).map(String).includes(String(tab.id))), false, 'explicitly closed task tabs are absent');
+  }
   console.log(JSON.stringify({ ok: true, chain: 'MCP -> HTTP/WS -> native host -> MV3 -> local fixture', profiles: 2, agents: 4,
-    checks: ['hello readiness', 'same-label isolation', 'parallel trusted click/receipt', 'background tab unchanged', 'focus emulation restored', 'foreign-write rejection', 'disconnect survivor', 'confirmed closure'] }));
+    package: process.env.RAW_TEST_PACKAGE_ROOT ? 'unpacked' : 'checkout', screenshot,
+    recipes: ['research/scratch/release/close', 'form/trusted click/receipt/screenshot/download', 'parallel agents/pause/human takeover/resume snapshot'],
+    checks: ['hello readiness', 'same-label isolation', 'parallel trusted click/receipt', 'background tab unchanged', 'focus emulation restored', 'foreign-write rejection', 'disconnect survivor', 'paused writes refused', 'human tabs preserved', 'confirmed closure'] }));
 } finally {
   await Promise.allSettled(clients.map((client) => client.close()));
   await Promise.allSettled(browsers.map(stop)); await stop(displayServer);
