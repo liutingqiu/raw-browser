@@ -196,7 +196,8 @@ test("snapshot refs preserve identity after a move and never retarget a replacem
   original.isConnected = false;
   assert.equal(mai.find("0"), null, "a matching replacement must not inherit the ref");
   mai.snapshot();
-  assert.equal(mai.find(0), state.matched[0], "a fresh snapshot can reference the replacement");
+  assert.equal(mai.find(0), null, "fresh snapshots must never recycle the old number");
+  assert.equal(mai.find(1), state.matched[0], "a fresh snapshot gives the replacement a new reference");
 });
 
 test("snapshot refs reject disconnected, navigated, and inaccessible embedding frames", () => {

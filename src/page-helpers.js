@@ -4,7 +4,7 @@
  */
 (() => {
   const HELPERS_VER = '0.9.2';
-  if (window.__mai && globalThis.__rawHelpersVer === HELPERS_VER) return 'ready';
+  if (window.__mai?.contractVersion === 2 && globalThis.__rawHelpersVer === HELPERS_VER) return 'ready';
 
   const textOf = (el) => {
     const labelled = (el.getAttribute('aria-labelledby') || '')
@@ -164,8 +164,30 @@
     return out;
   };
 
-  /** element references handed out by snapshot(), kept out of the DOM */
-  const refs = new Map();
+  // Keep reference identity across helper reinjection, but never recycle an
+  // index for another node in this document. A second observer taking a
+  // snapshot must not silently redirect an earlier observer's numbered target.
+  const snapshotState = window.__rawSnapshotStateV1 || {
+    refs: new Map(), nodeRefs: new WeakMap(), nextRef: 0, sequence: 0,
+    documentId: typeof globalThis.crypto?.randomUUID === 'function'
+      ? globalThis.crypto.randomUUID() : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2),
+    snapshotId: null,
+  };
+  if (!window.__rawSnapshotStateV1) Object.defineProperty(window, '__rawSnapshotStateV1', { value: snapshotState, configurable: true });
+  const refs = snapshotState.refs;
+  const actionNodes = new WeakMap();
+  let nextActionNode = 0;
+  const locatorError = (code, message, extra = {}) => Object.assign(new Error(code + ': ' + message), { code, ...extra });
+  const normalizeText = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+  const accessibleNameOf = (el) => {
+    const aria = el.getAttribute('aria-label');
+    if (aria) return normalizeText(aria);
+    const ids = (el.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean);
+    const labelled = ids.map((id) => el.ownerDocument.getElementById(id)?.textContent || '').join(' ');
+    if (normalizeText(labelled)) return normalizeText(labelled);
+    const labels = el.labels ? [...el.labels].map((label) => label.innerText || label.textContent || '').join(' ') : '';
+    return normalizeText(labels || el.innerText || el.textContent || el.value || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt'));
+  };
 
   // A node can still be connected to a document whose iframe was removed or
   // navigated. Validate the entire embedding chain before using its geometry.
@@ -186,12 +208,13 @@
   };
 
   /** every locator syntax: number | css | css= | xpath= | text= | :has-text() | role= */
-  const findAll = (sel) => {
-    if (typeof sel === 'number' || (typeof sel === 'string' && /^\d+$/.test(sel.trim()) && !sel.includes('='))) {
-      const index = Number(sel);
+  const findAllPrimitive = (sel, exact = false) => {
+    if (typeof sel === 'number' || (typeof sel === 'string' && /^#?\d+$/.test(sel.trim()))) {
+      const index = Number(String(sel).trim().replace(/^#/, ''));
       const el = refs.get(index);
       if (el && !refConnected(el)) {
         refs.delete(index);
+        snapshotState.nodeRefs.delete(el);
         return [];
       }
       return el ? [el] : [];
@@ -219,7 +242,7 @@
       return queryAll(TEXTY)
         .filter(visible)
         .map((el) => ({ el, text: textOf(el) }))
-        .filter((item) => item.text.toLowerCase().includes(lower))
+        .filter((item) => exact ? normalizeText(item.el.innerText || item.el.textContent || item.el.value).toLowerCase() === lower : item.text.toLowerCase().includes(lower))
         .sort((a, b) => a.text.length - b.text.length)
         .map((item) => item.el);
     }
@@ -230,7 +253,7 @@
       const role = roleMatch[1].toLowerCase();
       const name = (roleMatch[2] || '').toLowerCase();
       return queryAll(roleSelector(role)).filter(
-        (el) => visible(el) && (!name || textOf(el).toLowerCase().includes(name)),
+        (el) => visible(el) && (!name || (exact ? accessibleNameOf(el).toLowerCase() === name : textOf(el).toLowerCase().includes(name))),
       );
     }
 
@@ -241,7 +264,61 @@
     }
   };
 
-  const find = (sel) => findAll(sel)[0] || null;
+  const isLocatorObject = (sel) => sel !== null && typeof sel === 'object' && !Array.isArray(sel);
+  const normalizeLocator = (sel) => {
+    if (!isLocatorObject(sel)) return { selector: sel };
+    const keys = new Set(['selector', 'ref', 'root', 'exact', 'nth', 'strict', 'snapshotId']);
+    const selector = sel.selector ?? sel.ref;
+    if (Object.keys(sel).some((key) => !keys.has(key)) || !['string', 'number'].includes(typeof selector) ||
+        (sel.ref !== undefined && (!Number.isSafeInteger(sel.ref) || sel.ref < 0)) ||
+        (sel.ref !== undefined && sel.selector !== undefined && Number(String(sel.selector).trim().replace(/^#/, '')) !== sel.ref) ||
+        (sel.exact !== undefined && typeof sel.exact !== 'boolean') ||
+        (sel.strict !== undefined && typeof sel.strict !== 'boolean') ||
+        (sel.nth !== undefined && (!Number.isSafeInteger(sel.nth) || sel.nth < 0)) ||
+        (sel.snapshotId !== undefined && typeof sel.snapshotId !== 'string')) {
+      throw locatorError('LOCATOR_INVALID', 'expected selector or numeric ref, optional root/exact/nth/strict/snapshotId');
+    }
+    if (sel.snapshotId !== undefined && sel.snapshotId !== snapshotState.snapshotId) {
+      throw locatorError('SNAPSHOT_STALE', 'take a fresh snapshot before acting', { snapshotId: snapshotState.snapshotId });
+    }
+    return { ...sel, selector };
+  };
+  const withinRoot = (el, root) => {
+    const seen = new Set();
+    for (let node = el; node && !seen.has(node);) {
+      if (node === root) return true;
+      seen.add(node);
+      const parent = composedParentOf(node);
+      if (parent) node = parent;
+      else {
+        try { node = node.ownerDocument?.defaultView?.frameElement; } catch { return false; }
+      }
+    }
+    return false;
+  };
+  const findAll = (sel, depth = 0) => {
+    if (depth > 8) throw locatorError('LOCATOR_INVALID', 'root nesting exceeds 8');
+    const locator = normalizeLocator(sel);
+    let matches = findAllPrimitive(locator.selector, locator.exact === true);
+    if (locator.root !== undefined) {
+      const roots = findAll(locator.root, depth + 1);
+      if (roots.length !== 1) throw locatorError(roots.length ? 'LOCATOR_AMBIGUOUS' : 'LOCATOR_ROOT_NOT_FOUND', 'root must match exactly one element', { matches: roots.length });
+      matches = matches.filter((el) => withinRoot(el, roots[0]));
+    }
+    return locator.nth === undefined ? matches : matches.slice(locator.nth, locator.nth + 1);
+  };
+  const resolve = (sel, opts = {}) => {
+    const locator = normalizeLocator(sel);
+    const matches = findAll(sel);
+    const strict = locator.strict ?? opts.strict ?? false;
+    if (strict && matches.length > 1) {
+      throw locatorError('LOCATOR_AMBIGUOUS', 'matched ' + matches.length + ' elements; narrow the root or use an explicit nth', {
+        matches: matches.length, candidates: matches.slice(0, 5).map((el) => ({ tag: String(el.tagName || '').toLowerCase(), text: textOf(el).slice(0, 100) })),
+      });
+    }
+    return matches[0] || null;
+  };
+  const find = (sel, opts) => resolve(sel, opts);
 
   const isFixedContainingBlock = (style) => {
     if (style.transform && style.transform !== 'none') return true;
@@ -347,7 +424,7 @@
     let bottom = r.bottom === undefined ? r.top + r.height : r.bottom;
     const layers = [];
     const elView = (el.ownerDocument && el.ownerDocument.defaultView) || window;
-    if (forAction && frames.length) {
+    if (forAction) {
       ({ left, top, right, bottom } = clipByAncestors(el, { left, top, right, bottom }, elView, false));
     }
     let win = el.ownerDocument && el.ownerDocument.defaultView;
@@ -377,12 +454,12 @@
       }
       win = frame.ownerDocument && frame.ownerDocument.defaultView;
     }
-    if (forAction && frames.length) {
+    if (forAction) {
       if (Number.isFinite(window.innerWidth)) {
         left = Math.max(0, left); right = Math.min(window.innerWidth, right);
         top = Math.max(0, top); bottom = Math.min(window.innerHeight, bottom);
       }
-      if (right <= left || bottom <= top) throw new Error('iframe target is fully clipped');
+      if (right <= left || bottom <= top) throw new Error((frames.length ? 'iframe target' : 'target') + ' is fully clipped');
       let px = (left + right) / 2;
       let py = (top + bottom) / 2;
       for (let i = layers.length - 1; i >= 0; i--) {
@@ -400,13 +477,44 @@
       if (innerDoc && typeof innerDoc.elementFromPoint === 'function') {
         const innerHit = deepElementFromPoint(innerDoc, px, py);
         if (!matchesHitTarget(innerHit, el)) {
-          throw new Error('iframe target is occluded or not hit-testable at computed coordinates');
+          throw new Error((frames.length ? 'iframe target' : 'target') + ' is occluded or not hit-testable at computed coordinates');
         }
       }
     }
     return { x: (left + right) / 2, y: (top + bottom) / 2, w: right - left, h: bottom - top };
   };
   const rect = (el, forAction = true) => absoluteRect(el, true, forAction);
+
+  // Observation only: callers may compare stableKey across two samples under
+  // one deadline. Scrolling and input dispatch remain separate explicit actions.
+  const actionability = (sel, opts = {}) => {
+    const base = { ok: false, documentId: snapshotState.documentId, snapshotId: snapshotState.snapshotId };
+    let el;
+    try { el = resolve(sel, { strict: opts.strict ?? true }); }
+    catch (error) {
+      return { ...base, code: error.code || 'LOCATOR_INVALID', detail: error.message, matches: error.matches, candidates: error.candidates };
+    }
+    if (!el) return { ...base, code: 'ELEMENT_NOT_FOUND', matches: 0, visible: false };
+    const shown = visible(el);
+    let disabled = el.disabled === true;
+    for (let node = el; node; node = composedParentOf(node)) {
+      if (node.getAttribute?.('aria-disabled') === 'true' || (node.tagName === 'FIELDSET' && node.disabled)) disabled = true;
+    }
+    try { if (el.matches?.(':disabled')) disabled = true; } catch { /* optional DOM API */ }
+    const readOnly = el.readOnly === true || el.getAttribute('aria-readonly') === 'true';
+    const editable = el.isContentEditable === true || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName) ||
+      el.getAttribute('role') === 'textbox' || !!closestTo(el, '.monaco-editor,.cm-editor,.CodeMirror');
+    const flags = { ...base, matches: findAll(sel).length, visible: shown, enabled: !disabled, disabled, readOnly, editable };
+    if (!shown) return { ...flags, code: 'ELEMENT_NOT_VISIBLE' };
+    if (disabled) return { ...flags, code: 'ELEMENT_DISABLED' };
+    if (opts.editable && readOnly) return { ...flags, code: 'ELEMENT_READ_ONLY' };
+    if (opts.editable && !editable) return { ...flags, code: 'ELEMENT_NOT_EDITABLE' };
+    let box;
+    try { box = absoluteRect(el, false, true); }
+    catch (error) { return { ...flags, code: /clipped/.test(error.message) ? 'ELEMENT_OUTSIDE_VIEWPORT' : 'ELEMENT_OCCLUDED', detail: error.message }; }
+    if (!actionNodes.has(el)) actionNodes.set(el, ++nextActionNode);
+    return { ...flags, ok: true, code: 'READY', box, stableKey: JSON.stringify([snapshotState.documentId, actionNodes.get(el), box.x, box.y, box.w, box.h, disabled, readOnly]) };
+  };
 
   /** interactive elements from a document and its same-origin frames/shadow roots */
   const collect = (root, out) => {
@@ -440,12 +548,12 @@
     return out;
   };
 
-  const snapshot = (opts) => {
+  const snapshotData = (opts) => {
     opts = opts || {};
     const scope = opts.scope || 'full';
     const max = Math.max(1, Math.min(Number(opts.max) || 400, 2000));
-    const root = opts.root ? document.querySelector(opts.root) : null;
-    if (opts.root && !root) return '(snapshot root not found: ' + opts.root + ')';
+    const root = opts.root ? resolve(opts.root, { strict: true }) : null;
+    if (opts.root && !root) throw locatorError('LOCATOR_ROOT_NOT_FOUND', 'snapshot root not found');
     const { visible, box } = visibilityReader();
 
     const inViewport = (el) => {
@@ -458,7 +566,12 @@
     // Remove indices left by an older build; numbering now lives in `refs`
     // so snapshotting never mutates the page's DOM or trips its observers.
     queryAll('[data-mai]').forEach((e) => e.removeAttribute('data-mai'));
-    refs.clear();
+    // Bound retained references without ever reassigning a removed number.
+    for (const [index, node] of refs) {
+      if (!refConnected(node)) { refs.delete(index); snapshotState.nodeRefs.delete(node); }
+    }
+    snapshotState.snapshotId = snapshotState.documentId + ':' + (++snapshotState.sequence);
+    const elements = [];
     lines.push('# ' + (document.title || '').replace(/\s+/g, ' ').trim());
     lines.push('# ' + location.href);
     lines.push('# scope=' + scope + (opts.root ? ' root=' + opts.root : ''));
@@ -466,27 +579,35 @@
     lines.push('## elements');
 
     const candidates = root ? collect(root, []) : collect(document, []);
-    let i = 0;
+    let i = 0, truncated = false;
     for (const el of candidates) {
       if (!visible(el) || !inViewport(el)) continue;
+      if (i >= max) { truncated = true; break; }
       const tag = el.tagName.toLowerCase();
       const type = el.getAttribute('type');
-      const index = i;
-      refs.set(index, el);
-      lines.push('[' + index + '] ' + tag + (type ? ':' + type : '') + ' "' + textOf(el).slice(0, 120) + '"');
-      if (++i >= max) {
-        lines.push('(element list truncated at ' + max + ')');
-        break;
+      let index = snapshotState.nodeRefs.get(el);
+      if (index === undefined) {
+        index = snapshotState.nextRef++;
+        snapshotState.nodeRefs.set(el, index);
       }
+      refs.set(index, el);
+      const label = textOf(el).slice(0, 120);
+      elements.push({ index, tag, type: type || '', label, ref: { ref: index, selector: index, snapshotId: snapshotState.snapshotId } });
+      lines.push('[' + index + '] ' + tag + (type ? ':' + type : '') + ' "' + label + '"');
+      i++;
     }
+    if (truncated) lines.push('(element list truncated at ' + max + ')');
     if (!i) lines.push('(no interactive elements found)');
 
     lines.push('');
     lines.push('## text');
     const bodies = root ? [root] : documents().map((doc) => doc.body).filter(Boolean);
     lines.push(bodies.map((body) => body.innerText || '').join('\n\n').replace(/\n{3,}/g, '\n\n').slice(0, 6000));
-    return lines.join('\n');
+    while (refs.size > 10_000) refs.delete(refs.keys().next().value);
+    return { snapshotId: snapshotState.snapshotId, documentId: snapshotState.documentId, title: document.title || '', url: location.href, elements,
+      truncated, snapshot: lines.join('\n') };
   };
+  const snapshot = (opts) => snapshotData(opts).snapshot;
 
   const describe = (el) => ({
     tag: el.tagName.toLowerCase(),
@@ -508,6 +629,55 @@
       };
     })(),
   });
+
+  const boundedInteger = (value, fallback, min, max) => Number.isFinite(Number(value)) ? Math.max(min, Math.min(Math.floor(Number(value)), max)) : fallback;
+  const scrollInfo = (sel) => {
+    const el = sel === undefined ? (document.scrollingElement || document.documentElement) : resolve(sel, { strict: true });
+    if (!el) throw locatorError('ELEMENT_NOT_FOUND', 'scroll container not found');
+    const top = Number(el.scrollTop) || 0, left = Number(el.scrollLeft) || 0;
+    const width = Number(el.clientWidth) || 0, height = Number(el.clientHeight) || 0;
+    const scrollWidth = Number(el.scrollWidth) || 0, scrollHeight = Number(el.scrollHeight) || 0;
+    return { top, left, width, height, scrollWidth, scrollHeight,
+      atTop: top <= 0, atBottom: top + height >= scrollHeight - 1, atLeft: left <= 0, atRight: left + width >= scrollWidth - 1 };
+  };
+  const scrollContainer = (sel, opts = {}) => {
+    const el = sel === undefined ? (document.scrollingElement || document.documentElement) : resolve(sel, { strict: true });
+    if (!el) throw locatorError('ELEMENT_NOT_FOUND', 'scroll container not found');
+    const dx = Math.max(-100_000, Math.min(Number(opts.dx) || 0, 100_000));
+    const dy = Math.max(-100_000, Math.min(opts.dy === undefined ? 800 : Number(opts.dy) || 0, 100_000));
+    const before = scrollInfo(sel);
+    if (typeof el.scrollBy === 'function') el.scrollBy({ left: dx, top: dy, behavior: 'instant' });
+    else { el.scrollLeft = before.left + dx; el.scrollTop = before.top + dy; }
+    return { before, after: scrollInfo(sel) };
+  };
+  const readTable = (sel, opts = {}) => {
+    const el = resolve(sel, { strict: true });
+    if (!el) throw locatorError('ELEMENT_NOT_FOUND', 'table not found');
+    const maxRows = boundedInteger(opts.maxRows, 100, 1, 2000);
+    const maxColumns = boundedInteger(opts.maxColumns, 50, 1, 200);
+    const maxCellChars = boundedInteger(opts.maxCellChars, 1000, 1, 10_000);
+    const maxChars = boundedInteger(opts.maxChars, 100_000, 1, 1_000_000);
+    const rows = []; let headers = []; let observedRows = 0, usedChars = 0, truncated = false;
+    for (const row of el.querySelectorAll('tr,[role=row]')) {
+      if (opts.includeHidden !== true && !visible(row)) continue;
+      const cells = [...row.querySelectorAll('th,td,[role=columnheader],[role=rowheader],[role=cell],[role=gridcell]')];
+      if (!cells.length) continue;
+      observedRows++;
+      if (rows.length >= maxRows || usedChars >= maxChars) { truncated = true; continue; }
+      const values = cells.slice(0, maxColumns).map((cell) => {
+        const text = normalizeText(cell.innerText || cell.textContent);
+        const remaining = Math.max(0, maxChars - usedChars);
+        const value = text.slice(0, Math.min(maxCellChars, remaining));
+        if (value.length < text.length) truncated = true;
+        usedChars += value.length;
+        return value;
+      });
+      if (cells.length > maxColumns) truncated = true;
+      if (!headers.length && cells.every((cell) => cell.tagName === 'TH' || cell.getAttribute('role') === 'columnheader')) headers = values;
+      else rows.push(values);
+    }
+    return { headers, rows, observedRows, truncated, renderedOnly: true };
+  };
 
   /* ------------------------------------------------------------------ *
    * rich text injection
@@ -641,7 +811,7 @@
   const setValue = (sel, value, opts) => {
     opts = opts || {};
     const text = String(value === undefined || value === null ? '' : value);
-    const el = find(sel);
+    const el = resolve(sel, { strict: true });
     if (!el) return { ok: false, strategy: 'none', detail: 'element not found: ' + String(sel) };
 
     const tag = (el.tagName || '').toLowerCase();
@@ -727,7 +897,7 @@
   };
 
   Object.defineProperty(window, '__mai', {
-    value: { find, findAll, describe, visible, textOf, rect, snapshot, setValue },
+    value: { contractVersion: 2, find, findAll, resolve, describe, visible, textOf, rect, actionability, snapshot, snapshotData, scrollInfo, scrollContainer, readTable, setValue },
     configurable: true,
   });
   globalThis.__rawHelpersVer = HELPERS_VER;
