@@ -11,7 +11,6 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import readline from "node:readline";
 import vm from "node:vm";
 
 import { createBridgeClient, resolveBridgeConfig, resolveHelpersPath, PAGE_HELPERS_VERSION } from "../scripts/raw-bridge.mjs";
@@ -854,7 +853,7 @@ test(
       const port = await host.ready();
       assert.notEqual(port, configuredPort, "native host must fall back when the configured port is occupied");
 
-      child.stdin.write(nativeFrame({ kind: "hello", extensionId: "test", version: "0.9.2", protocolVersion: "1", userAgent: "Test/1" }));
+      child.stdin.write(nativeFrame({ kind: "hello", extensionId: "test", version: "0.9.2", protocolVersion: "1", profileId: "test-profile", capabilities: ["client-lifecycle-v1"], userAgent: "Test/1" }));
       child.stdin.write(nativeFrame([])); // wrong JSON root must not poison pooled buffers
       child.stdin.write(nativeFrame(null));
 
@@ -898,11 +897,21 @@ test(
         for (const p of pending.values()) p.reject(new Error("ws closed"));
         pending.clear();
       });
+      ws.addEventListener("error", () => {
+        for (const p of pending.values()) p.reject(new Error("ws error"));
+        pending.clear();
+      });
 
       const send = (id, method, params) =>
         new Promise((resolve, reject) => {
-          pending.set(id, { resolve, reject });
-          ws.send(JSON.stringify({ id, method, params }));
+          const timer = setTimeout(() => { pending.delete(id); reject(new Error("host WS reply deadline: " + method)); }, 5_000);
+          const entry = {
+            resolve(value) { clearTimeout(timer); resolve(value); },
+            reject(error) { clearTimeout(timer); reject(error); },
+          };
+          pending.set(id, entry);
+          try { ws.send(JSON.stringify({ id, method, params })); }
+          catch (error) { pending.delete(id); entry.reject(error); }
         });
 
       // 1. Send malformed JSON + wrong-typed field; connection must stay alive and keep serving.
@@ -962,7 +971,7 @@ test(
       host = startHost(root, "half-eof", token, await freePort());
       const { child } = host;
       const port = await host.ready();
-      child.stdin.write(nativeFrame({ kind: "hello", extensionId: "test", version: "0.9.2", protocolVersion: "1", userAgent: "Test/1" }));
+      child.stdin.write(nativeFrame({ kind: "hello", extensionId: "test", version: "0.9.2", protocolVersion: "1", profileId: "test-profile", capabilities: ["client-lifecycle-v1"], userAgent: "Test/1" }));
       ws = await openHostWebSocket(port, token);
       const pending = new Promise((resolve, reject) => {
         ws.addEventListener("message", (ev) => {
@@ -1100,7 +1109,7 @@ test("Review/P0-1: openSocket handshake timeout evicts dead socket and AbortSign
   }
 });
 
-test("Review/P0-2 & P2-4: MCP preserves implicit/explicit FIFO, raw_approve+raw_goto order, raw_visit barrier wait, and raw_wait cancellation", async () => {
+test("Review/P0-2 & P2-4: MCP preserves implicit/explicit FIFO, raw_approve+raw_goto order, raw_visit barrier wait, and raw_wait cancellation", { timeout: 20_000 }, async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "raw-p02-"));
   const token = "p02-token";
   const mock = await startMockBridge(token);
@@ -1111,32 +1120,10 @@ test("Review/P0-2 & P2-4: MCP preserves implicit/explicit FIFO, raw_approve+raw_
     JSON.stringify({ version: 1, defaultAccess: "ask", origins: {} }),
   );
 
-  // Use raw JSON-RPC stdin so we can send notifications/cancelled too.
-  const child = spawn(process.execPath, [MCP_SCRIPT], {
-    stdio: ["pipe", "pipe", "pipe"],
-    env: { ...process.env, HOME: home, USERPROFILE: home, RAW_HOME: home, RAW_BRIDGE_BROWSER: "chrome" },
-  });
-  const rl = readline.createInterface({ input: child.stdout });
-  let nextId = 1;
-  const pending = new Map();
-  rl.on("line", (line) => {
-    if (!line.trim()) return;
-    const msg = JSON.parse(line);
-    if (msg.id && pending.has(msg.id)) {
-      const fn = pending.get(msg.id);
-      pending.delete(msg.id);
-      fn(msg);
-    }
-  });
-  const sendRpc = (method, params = {}) => {
-    const id = nextId++;
-    const promise = new Promise((resolve) => { pending.set(id, resolve); });
-    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
-    return { id, promise };
-  };
-  const notify = (method, params = {}) => {
-    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`);
-  };
+  const client = mcpClient(MCP_SCRIPT, {
+    ...process.env, HOME: home, USERPROFILE: home, RAW_HOME: home, RAW_BRIDGE_BROWSER: "chrome",
+  }, { timeoutMs: 5_000 });
+  const sendRpc = client.request;
   const callTool = async (name, args = {}) => {
     const { promise } = sendRpc("tools/call", { name, arguments: args });
     const msg = await promise;
@@ -1184,19 +1171,14 @@ test("Review/P0-2 & P2-4: MCP preserves implicit/explicit FIFO, raw_approve+raw_
       arguments: { tabId: "201", selector: "#never-exists", state: "detached", timeoutMs: 10_000 },
     });
     // Wait for element that is always present -> waitForSelector keeps polling because genericEl exists.
-    setTimeout(() => notify("notifications/cancelled", { requestId: waitReq.id }), 60);
+    setTimeout(() => client.cancel(waitReq.id), 60);
     const waitReply = await waitReq.promise;
     const waitElapsed = performance.now() - waitStart;
     assert.equal(waitReply.result?.isError, true);
     assert.match(waitReply.result?.content?.[0]?.text ?? "", /cancelled/i);
     assert.ok(waitElapsed < 600, `raw_wait should cancel immediately, took ${waitElapsed.toFixed(1)}ms`);
   } finally {
-    try { child.stdin.end(); } catch { /* ignore */ }
-    await new Promise((r) => {
-      if (child.exitCode !== null) return r();
-      const t = setTimeout(() => { try { child.kill(); } catch { /* ignore */ } r(); }, 1000);
-      child.once("exit", () => { clearTimeout(t); r(); });
-    });
+    await client.close();
     await mock.close();
     fs.rmSync(home, { recursive: true, force: true });
   }
@@ -1562,6 +1544,8 @@ test(
       host = startHost(root, "p11", token, await freePort());
       const { child } = host;
       const port = await host.ready();
+
+      child.stdin.write(nativeFrame({ kind: "hello", extensionId: "test", version: "0.9.2", protocolVersion: "1", profileId: "test-profile", capabilities: ["client-lifecycle-v1"] }));
 
       // Close the socket with a 60s native request still in flight.
       ws = await openHostWebSocket(port, token);

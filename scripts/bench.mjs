@@ -15,7 +15,7 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import readline from "node:readline";
+import { mcpClient } from "../test-support/mcp-client.mjs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import vm from "node:vm";
 
@@ -262,6 +262,10 @@ function startMockBridge(token) {
         Browser: "RawChromeBridge/0.9.2",
         "Protocol-Version": "1.3",
         "Raw-Extension-Version": "0.9.2",
+        "Raw-Profile-Id": "benchmark-profile",
+        "Raw-Bridge-Epoch": "benchmark-lifetime",
+        "Raw-Ready": true,
+        "Raw-Capabilities": ["client-lifecycle-v1"],
       }));
       return;
     }
@@ -321,6 +325,17 @@ function startMockBridge(token) {
       };
 
       try {
+        if (method === "Raw.click") {
+          const tab = tabs.get(pageTabId) ?? [...tabs.values()][0];
+          if (!tab) return sendErr("tab not found");
+          if (!tab._vm.ctx.__mai || tab._vm.ctx.__rawHelpersVer !== params.helpersVersion) {
+            if (!params.helpersSource) return sendReply({ helpersRequired: true });
+            metrics.helpersInjections++;
+            tab._vm.installMockHelpers(params.helpersVersion);
+          }
+          metrics.evalCalls++;
+          return sendReply({ clicked: params.selector, at: { x: 120, y: 90 } });
+        }
         if (method === "Runtime.evaluate") {
           metrics.evalCalls++;
           let expr = String(params.expression ?? "");
@@ -419,55 +434,24 @@ function startMockBridge(token) {
 }
 
 function createMcpClient(home, extraEnv = {}) {
-  const child = spawn(process.execPath, [MCP_SCRIPT], {
-    stdio: ["pipe", "pipe", "pipe"],
-    env: {
-      ...process.env,
-      HOME: home,
-      USERPROFILE: home,
-      RAW_HOME: home,
-      RAW_BRIDGE_BROWSER: "chrome",
-      ...extraEnv,
+  const client = mcpClient(MCP_SCRIPT, {
+    ...process.env, HOME: home, USERPROFILE: home, RAW_HOME: home, RAW_BRIDGE_BROWSER: "chrome",
+    RAW_CLI: "", RAW_BROWSER_ACCOUNT: "", RAW_BROWSER_PORT: "", ...extraEnv,
+  }, { timeoutMs: 30_000 });
+  return {
+    call: async (method, params) => {
+      const message = await client.call(method, params);
+      if (message.error) throw new Error(message.error.message);
+      return message.result;
     },
-  });
-  const rl = readline.createInterface({ input: child.stdout });
-  let reqId = 1;
-  const pending = new Map();
-  let stderr = "";
-  child.stderr.on("data", (c) => { stderr += c; });
-  rl.on("line", (line) => {
-    if (!line.trim()) return;
-    let msg;
-    try { msg = JSON.parse(line); } catch { return; }
-    if (msg.id && pending.has(msg.id)) {
-      const { resolve, reject } = pending.get(msg.id);
-      pending.delete(msg.id);
-      if (msg.error) reject(new Error(msg.error.message || JSON.stringify(msg.error)));
-      else resolve(msg.result);
-    }
-  });
-  const call = (method, params = {}) =>
-    new Promise((resolve, reject) => {
-      const id = reqId++;
-      pending.set(id, { resolve, reject });
-      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
-    });
-  const tool = async (name, args = {}) => {
-    const res = await call("tools/call", { name, arguments: args });
-    if (res?.isError) {
-      throw new Error(`MCP tool ${name} failed: ${res.content?.[0]?.text ?? ""} (stderr: ${stderr})`);
-    }
-    return res;
+    tool: async (name, args) => {
+      const message = await client.call("tools/call", { name, arguments: args });
+      if (message.error) throw new Error(message.error.message);
+      if (message.result?.isError) throw new Error('MCP tool ' + name + ' failed: ' + message.result.content?.[0]?.text);
+      return message.result;
+    },
+    close: client.close,
   };
-  const close = async () => {
-    try { child.stdin.end(); } catch { /* ignore */ }
-    await new Promise((resolve) => {
-      if (child.exitCode !== null) return resolve();
-      const t = setTimeout(() => { try { child.kill(); } catch { /* ignore */ } resolve(); }, 1000);
-      child.once("exit", () => { clearTimeout(t); resolve(); });
-    });
-  };
-  return { call, tool, close };
 }
 
 /* ------------------------------------------------------------------ *
@@ -519,6 +503,7 @@ async function benchB1B2() {
       b1PerTool[name] = summarize(samples);
     }
     const b1WallMs = performance.now() - b1WallStart;
+    if (mock.metrics.evalCalls !== N_PER_TOOL * 4) throw new Error("B1 did not execute all expected page operations");
     const b1Aggregate = {
       ...summarize(b1All, b1WallMs, b1All.length),
       wsConnections: mock.metrics.wsConnections,
@@ -545,7 +530,10 @@ async function benchB1B2() {
     const b2aStart = performance.now();
     for (let i = 0; i < RUN_ITERS; i++) {
       const t0 = performance.now();
-      await mcp.tool("raw_run", { tabId, code: script20 });
+      const result = await mcp.tool("raw_run", { tabId, code: script20 });
+      if (!result.content?.some((entry) => /returned: 8(?:\s|$)/.test(entry.text ?? ""))) {
+        throw new Error("B2 script did not return its expected page evaluation total");
+      }
       b2aSamples.push(performance.now() - t0);
     }
     const b2aWall = performance.now() - b2aStart;
@@ -627,10 +615,15 @@ function runBridgeCli(args, env) {
     });
     let stdout = "";
     let stderr = "";
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error("Benchmark bridge CLI deadline exceeded"));
+    }, 30_000);
     child.stdout.on("data", (c) => { stdout += c; });
     child.stderr.on("data", (c) => { stderr += c; });
-    child.once("error", reject);
+    child.once("error", (error) => { clearTimeout(timer); reject(error); });
     child.once("close", (code) => {
+      clearTimeout(timer);
       if (code !== 0) reject(new Error(`raw-bridge failed (${code}): ${stdout || stderr}`));
       else resolve(stdout);
     });
@@ -687,6 +680,7 @@ async function benchB3() {
     }
     const wallMs = performance.now() - wallStart;
     if (client) await client.close();
+    if (mock.metrics.evalCalls !== CYCLES * ops.length) throw new Error("B3 did not execute all expected page operations");
 
     return {
       B3_bridge_helpers_loop: {
@@ -855,18 +849,34 @@ async function spawnHostInstance(port, token) {
       DOTNET_ROLL_FORWARD: "Major",
     },
   });
+  let startError;
+  let stderr = "";
+  child.once("error", (error) => { startError = error; });
+  child.stderr.on("data", (chunk) => { stderr = (stderr + chunk).slice(-4000); });
 
   // Wait for HTTP ready
   const deadline = Date.now() + 20_000;
+  let ready = false;
   while (Date.now() < deadline) {
+    if (startError || child.exitCode !== null) break;
     try {
       const res = await fetch(`http://127.0.0.1:${port}/json/version`, {
         headers: { "X-Raw-Bridge-Token": token },
         signal: AbortSignal.timeout(1000),
       });
-      if (res.ok) break;
+      if (res.ok) { ready = true; break; }
     } catch { /* retry */ }
     await new Promise((r) => setTimeout(r, 50));
+  }
+  if (!ready) {
+    try { child.kill(); } catch {}
+    await new Promise((resolve) => {
+      if (child.exitCode !== null || startError) return resolve();
+      const timer = setTimeout(resolve, 2000);
+      child.once("exit", () => { clearTimeout(timer); resolve(); });
+    });
+    fs.rmSync(root, { recursive: true, force: true });
+    throw new Error(`Benchmark host did not become ready: ${startError?.message ?? stderr}`);
   }
 
   child.stdin.write(nativeFrame({
@@ -874,6 +884,8 @@ async function spawnHostInstance(port, token) {
     extensionId: "bench",
     version: "0.9.2",
     protocolVersion: "1",
+    profileId: "benchmark-profile",
+    capabilities: ["client-lifecycle-v1"],
     userAgent: "RawBench/1",
   }));
 
@@ -915,32 +927,58 @@ function openHostWs(port, token, tabId = "101") {
     const ws = new WebSocket(`ws://127.0.0.1:${port}/devtools/page/${tabId}?token=${encodeURIComponent(token)}`);
     let nextId = 1;
     const pending = new Map();
+    let opened = false;
+    const fail = (error) => {
+      clearTimeout(openTimer);
+      for (const p of pending.values()) { clearTimeout(p.timer); p.reject(error); }
+      pending.clear();
+      if (!opened) reject(error);
+    };
+    const openTimer = setTimeout(() => {
+      fail(new Error("Benchmark host WebSocket open deadline exceeded"));
+      try { ws.close(); } catch {}
+    }, 5000);
     ws.addEventListener("message", (ev) => {
-      const msg = JSON.parse(String(ev.data));
+      let msg;
+      try { msg = JSON.parse(String(ev.data)); } catch {
+        fail(new Error("Benchmark host sent invalid JSON"));
+        try { ws.close(); } catch {}
+        return;
+      }
       const p = pending.get(msg.id);
       if (!p) return;
       pending.delete(msg.id);
+      clearTimeout(p.timer);
       if (msg.error) p.reject(new Error(msg.error.message));
       else p.resolve(msg.result);
     });
     ws.addEventListener("close", () => {
-      for (const p of pending.values()) p.reject(new Error("ws closed"));
-      pending.clear();
+      fail(new Error("Benchmark host WebSocket closed"));
     });
     ws.addEventListener("open", () => {
+      opened = true;
+      clearTimeout(openTimer);
       resolve({
         ws,
         send(method, params = {}, timeoutMs = 15_000) {
           const id = nextId++;
           return new Promise((res, rej) => {
-            pending.set(id, { resolve: res, reject: rej });
-            ws.send(JSON.stringify({ id, method, params, timeoutMs }));
+            const timer = setTimeout(() => {
+              pending.delete(id);
+              rej(new Error(`Benchmark host RPC ${method} exceeded ${timeoutMs + 1000}ms`));
+            }, timeoutMs + 1000);
+            pending.set(id, { resolve: res, reject: rej, timer });
+            try { ws.send(JSON.stringify({ id, method, params, timeoutMs })); } catch (error) {
+              clearTimeout(timer);
+              pending.delete(id);
+              rej(error);
+            }
           });
         },
-        close() { try { ws.close(); } catch { /* ignore */ } },
+        close() { fail(new Error("Benchmark connection closed")); try { ws.close(); } catch {} },
       });
     });
-    ws.addEventListener("error", (err) => reject(err));
+    ws.addEventListener("error", () => fail(new Error("Benchmark host WebSocket error")));
   });
 }
 
@@ -1069,6 +1107,7 @@ async function benchB6() {
   async function runWithExecuteScriptLatency(execLatencyMs) {
     let executeScriptCalls = 0;
     let insertCssCalls = 0;
+    let debuggerCommandCalls = 0;
     const chromeApi = {
       tabs: {
         async get(tabId) {
@@ -1082,6 +1121,7 @@ async function benchB6() {
         async attach() {},
         async detach() {},
         async sendCommand(_target, method) {
+          debuggerCommandCalls++;
           return { ok: true, method };
         },
       },
@@ -1101,11 +1141,16 @@ async function benchB6() {
 
     const bridge = createBridgeExecutor(chromeApi);
     // Initial attach command
-    await bridge.execute({ op: "cdp", payload: { tabId: 11, method: "Page.enable" } });
+    const payload = { tabId: 11, clientId: "benchmark-agent" };
+    const initial = await bridge.execute({ op: "cdp", payload: { ...payload, method: "Page.enable" } });
+    if (initial?.method !== "Page.enable" || debuggerCommandCalls !== 1 || executeScriptCalls < 2 || insertCssCalls !== 1) {
+      throw new Error("B6 initial attach/overlay did not execute the intended work");
+    }
     // Let any initial background overlay settle
     await new Promise((r) => setTimeout(r, 20));
     executeScriptCalls = 0;
     insertCssCalls = 0;
+    debuggerCommandCalls = 0;
 
     const N = 40;
     const samples = [];
@@ -1113,18 +1158,22 @@ async function benchB6() {
     for (let i = 0; i < N; i++) {
       const method = i % 5 === 0 ? "Page.captureScreenshot" : "Runtime.evaluate";
       const t0 = performance.now();
-      await bridge.execute({ op: "cdp", payload: { tabId: 11, method, params: { expression: "1+1" } } });
+      const result = await bridge.execute({ op: "cdp", payload: { ...payload, method, params: { expression: "1+1" } } });
+      if (result?.ok !== true || result.method !== method) throw new Error(`B6 ${method} did not execute`);
       samples.push(performance.now() - t0);
     }
     const wallMs = performance.now() - wallStart;
     await new Promise((r) => setTimeout(r, 20));
-
-    return {
+    if (debuggerCommandCalls !== N) throw new Error(`B6 expected ${N} debugger commands, got ${debuggerCommandCalls}`);
+    const result = {
       ...summarize(samples, wallMs, N),
       executeScriptCalls,
       insertCssCalls,
+      debuggerCommandCalls,
       executeScriptPerCmd: Number((executeScriptCalls / N).toFixed(2)),
     };
+    await bridge.execute({ op: "releaseClient", payload: { clientId: payload.clientId } });
+    return result;
   }
 
   return {
@@ -1177,8 +1226,8 @@ async function main() {
   console.log(fmtRow("B5b Host 1-WS 20x15ms batch", results.B5b_host_single_ws_20x15ms));
   console.log(fmtRow("B5c Host 4-WS 40x10ms batch", results.B5c_host_4ws_40x10ms));
   console.log(fmtRow("B5d Host native EOF fail-fast", results.B5d_host_eof_failfast));
-  console.log(fmtRow("B6a Ext CDP cmd (5ms execIPC)", results.B6a_ext_cdp_5ms_ipc, `execScript=${results.B6a_ext_cdp_5ms_ipc.executeScriptCalls} (${results.B6a_ext_cdp_5ms_ipc.executeScriptPerCmd}/cmd)`));
-  console.log(fmtRow("B6b Ext CDP cmd (0ms pure CPU)", results.B6b_ext_cdp_0ms_cpu, `execScript=${results.B6b_ext_cdp_0ms_cpu.executeScriptCalls} (${results.B6b_ext_cdp_0ms_cpu.executeScriptPerCmd}/cmd)`));
+  console.log(fmtRow("B6a Ext warm quiet CDP (5ms execIPC)", results.B6a_ext_cdp_5ms_ipc, `CDP=${results.B6a_ext_cdp_5ms_ipc.debuggerCommandCalls} execScript=${results.B6a_ext_cdp_5ms_ipc.executeScriptCalls} (${results.B6a_ext_cdp_5ms_ipc.executeScriptPerCmd}/cmd)`));
+  console.log(fmtRow("B6b Ext warm quiet CDP (0ms execIPC)", results.B6b_ext_cdp_0ms_cpu, `CDP=${results.B6b_ext_cdp_0ms_cpu.debuggerCommandCalls} execScript=${results.B6b_ext_cdp_0ms_cpu.executeScriptCalls} (${results.B6b_ext_cdp_0ms_cpu.executeScriptPerCmd}/cmd)`));
 
   if (jsonOut) {
     fs.mkdirSync(path.dirname(path.resolve(jsonOut)), { recursive: true });
