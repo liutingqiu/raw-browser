@@ -186,7 +186,7 @@ test("npm pack smoke: unpacked tarball runs raw-bridge (with dist/page-helpers.j
     // Must not contain src/ or bulky dev assets/scripts.
     assert.equal(fs.existsSync(path.join(pkgRoot, "src")), false, "tarball must not ship src/");
     assert.equal(fs.existsSync(path.join(pkgRoot, "dist", "page-helpers.js")), true);
-    for (const file of ["page-script.mjs", "page-script-worker.mjs", "subprocess.mjs"]) {
+    for (const file of ["page-script.mjs", "page-script-worker.mjs", "subprocess.mjs", "trace.mjs"]) {
       assert.equal(fs.existsSync(path.join(pkgRoot, "mcp", file)), true, "packed MCP runtime is missing " + file);
     }
     assert.equal(fs.existsSync(path.join(pkgRoot, "assets", "demo.gif")), false);
