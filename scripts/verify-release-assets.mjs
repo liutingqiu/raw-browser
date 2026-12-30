@@ -109,6 +109,7 @@ export function verifyPackageArchive(file, version) {
   for (const name of ["package.json", "dist/browser.js", "dist/browser-cli.js", "dist/page-helpers.js", "scripts/raw-bridge.mjs", "scripts/tab-owners.mjs", "scripts/permissions.mjs", "scripts/install-edge-bridge.mjs", "scripts/install-edge-bridge.ps1", "scripts/verify-release-assets.mjs", "mcp/raw-browser-mcp.mjs", "mcp/page-script.mjs", "mcp/page-script-worker.mjs", "mcp/subprocess.mjs", "mcp/subprocess-windows.ps1", "mcp/subprocess-windows.cs", "mcp/quarantine.mjs", "mcp/trace.mjs", "edge-bridge/extension/manifest.json"]) {
     if (!files.get("package/" + name)?.length) fail("missing npm runtime file: " + name);
   }
+  if (!files.get("package/scripts/install-readiness.mjs")?.length) fail("missing npm runtime file: scripts/install-readiness.mjs");
   const manifest = JSON.parse(files.get("package/package.json").toString("utf8"));
   if (manifest.name !== "raw-browser" || manifest.version !== version) fail("npm archive version/name mismatch");
   const extension = JSON.parse(files.get("package/edge-bridge/extension/manifest.json").toString("utf8"));

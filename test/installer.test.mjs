@@ -276,6 +276,8 @@ test('verified download extracts the requested release host', async (t) => {
 test('CLI local-host installation reports setup needed without claiming browser readiness', async (t) => {
   if (process.platform === 'win32') { t.skip('PowerShell installation uses the Windows registry'); return; }
   const fixture = installFixture(t);
+  // Isolate discovery from this computer's real loopback bridge services.
+  for (const config of [fixture.plan.edgeConfig, fixture.plan.chromeConfig]) fs.rmSync(config);
   const result = await new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [path.join(repo, 'scripts/install-edge-bridge.mjs'), '--host-path', fixture.staged, '--home', fixture.home, '--browser', 'chrome'], { stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = ''; let stderr = '';
@@ -287,7 +289,7 @@ test('CLI local-host installation reports setup needed without claiming browser 
   assert.equal(result.code, 0, result.stderr);
   const output = JSON.parse(result.stdout);
   assert.equal(output.Ready, false);
-  assert.equal(output.InstallationStatus, 'needs-extension-setup-or-browser-restart');
+  assert.equal(output.InstallationStatus, 'installed-pending');
   assert.equal(result.stdout.includes('preserved-chrome-token'), false);
 });
 

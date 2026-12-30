@@ -21,6 +21,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { readTarGz, verifyHostBinary } from "./verify-release-assets.mjs";
+import { assertInstallQuiescent, captureInstallBaseline, retireInstallProfile, scanInstallReadiness, waitInstallRetired, waitInstallProfiles, installError } from "./install-readiness.mjs";
 
 export const HOST_NAME = "com.raw.edge_bridge";
 export const EXPECTED_EXTENSION_ID = "gfpadofoapicldopjkghnfbnbkljihmk";
@@ -365,15 +366,27 @@ function registerManifests(plan) {
   return registered;
 }
 
-/** Install all persistent state as one rollback unit. checkpoint is for failure-injection tests. */
-export function installPreparedHost(plan, stagedHost, { checkpoint = () => {} } = {}) {
+/** Keep the rollback unit open until its caller confirms connection readiness. */
+export function beginPreparedHostInstall(plan, stagedHost, { checkpoint = () => {} } = {}) {
   if (plan.platform === "win32") throw new Error("Windows installation must use the PowerShell registry transaction");
   fs.mkdirSync(plan.installRoot, { recursive: true, mode: 0o700 });
   const lock = path.join(plan.installRoot, ".install.lock");
   const lockFd = fs.openSync(lock, "wx", 0o600);
   let backup;
-  let retainBackup = false;
   const snapshots = [];
+  let closed = false;
+  let mutated = false;
+  const close = ({ retain = false, reason } = {}) => {
+    if (closed) return;
+    closed = true;
+    try {
+      if (retain && backup) { try { writeJson(path.join(backup, "recovery-status.json"), { code: "RECOVERY_REQUIRED", reason: reason || "health recovery was not confirmed" }, 0o600); } catch { /* journal and lock remain authoritative */ } }
+      if (backup && !retain) fs.rmSync(backup, { recursive: true, force: true });
+    } finally {
+      fs.closeSync(lockFd);
+      if (!retain) fs.rmSync(lock, { force: true });
+    }
+  };
   try {
     backup = fs.mkdtempSync(path.join(plan.installRoot, ".rollback-"));
     const profileConfig = path.join(plan.rawHome, "browser-profiles", "current.json");
@@ -389,47 +402,133 @@ export function installPreparedHost(plan, stagedHost, { checkpoint = () => {} } 
       snapshots.push({ target, saved, exists });
     }
     writeJson(path.join(backup, "journal.json"), snapshots, 0o600);
-    try {
-      installHost(plan, stagedHost);
-      checkpoint("host");
-      const edgeConfig = ensureConfig(plan.edgeConfig, 9333);
-      const chromeConfig = ensureConfig(plan.chromeConfig, 9334);
-      checkpoint("config");
-      installManifests(plan, extensionId(plan));
-      checkpoint("manifests");
-      const registered = registerManifests(plan);
-      checkpoint("registration");
-      let selectedMode = null;
-      if (plan.browser !== "both") {
-        const current = fs.existsSync(profileConfig)
-          ? JSON.parse(fs.readFileSync(profileConfig, "utf8").replace(/^﻿/, "")) : {};
-        if (!current || typeof current !== "object" || Array.isArray(current)) throw new Error("invalid browser profile config");
-        selectedMode = current.mode || `${plan.browser}-extension`;
-        if (!current.mode) writeJson(profileConfig, { ...current, mode: selectedMode });
-      }
-      checkpoint("profile");
-      return { edgeConfig, chromeConfig, registered, selectedMode };
-    } catch (error) {
-      const rollbackErrors = [];
-      for (const { target, saved, exists } of snapshots.reverse()) {
-        try {
-          fs.rmSync(target, { recursive: true, force: true });
-          if (exists) {
-            fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
-            fs.cpSync(saved, target, { recursive: true, verbatimSymlinks: true, preserveTimestamps: true });
-          }
-        } catch (rollbackError) { rollbackErrors.push(rollbackError); }
-      }
-      if (rollbackErrors.length) {
-        retainBackup = true;
-        throw new AggregateError([error, ...rollbackErrors], `install rollback incomplete; recovery snapshot retained at ${backup}`);
-      }
-      throw error;
+    return {
+      backup,
+      get mutated() { return mutated; },
+      apply({ activationDeadline = Infinity } = {}) {
+        if (closed || mutated) throw new Error("installation transaction is not available");
+        const reached = (stage) => {
+          checkpoint(stage);
+          if (Date.now() + 2000 >= activationDeadline) throw installError("ACTIVATION_WINDOW_EXPIRED", "maintenance reconnect hold is expiring; restore the old installation");
+        };
+        reached("before-host");
+        mutated = true;
+        installHost(plan, stagedHost);
+        reached("host");
+        const edgeConfig = ensureConfig(plan.edgeConfig, 9333);
+        const chromeConfig = ensureConfig(plan.chromeConfig, 9334);
+        reached("config");
+        installManifests(plan, extensionId(plan));
+        reached("manifests");
+        const registered = registerManifests(plan);
+        reached("registration");
+        let selectedMode = null;
+        if (plan.browser !== "both") {
+          const current = fs.existsSync(profileConfig)
+            ? JSON.parse(fs.readFileSync(profileConfig, "utf8").replace(/^﻿/, "")) : {};
+          if (!current || typeof current !== "object" || Array.isArray(current)) throw new Error("invalid browser profile config");
+          selectedMode = current.mode || `${plan.browser}-extension`;
+          if (!current.mode) writeJson(profileConfig, { ...current, mode: selectedMode });
+        }
+        reached("profile");
+        return { edgeConfig, chromeConfig, registered, selectedMode };
+      },
+      rollback() {
+        const rollbackErrors = [];
+        if (!mutated) return;
+        for (const { target, saved, exists } of [...snapshots].reverse()) {
+          try {
+            fs.rmSync(target, { recursive: true, force: true });
+            if (exists) {
+              fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+              fs.cpSync(saved, target, { recursive: true, verbatimSymlinks: true, preserveTimestamps: true });
+            }
+          } catch (rollbackError) { rollbackErrors.push(rollbackError); }
+        }
+        if (rollbackErrors.length) {
+          throw new AggregateError(rollbackErrors, `install rollback incomplete; recovery snapshot retained at ${backup}`);
+        }
+      },
+      close,
+    };
+  } catch (error) {
+    close();
+    throw error;
+  }
+}
+
+/** Synchronous persistent-state API retained for local migration/tests. */
+export function installPreparedHost(plan, stagedHost, options = {}) {
+  const transaction = beginPreparedHostInstall(plan, stagedHost, options);
+  let committed = false;
+  try {
+    const result = transaction.apply();
+    committed = true;
+    transaction.close();
+    return result;
+  } catch (error) {
+    if (committed) throw installError("COMMITTED_CLEANUP_REQUIRED", "persistent installation committed; inspect remaining cleanup at " + transaction.backup);
+    try { transaction.rollback(); }
+    catch (rollbackError) { transaction.close({ retain: true, reason: "persistent state restoration failed" }); throw new AggregateError([error, rollbackError], rollbackError.message); }
+    transaction.close();
+    throw error;
+  }
+}
+
+/** A live upgrade commits only after the same profiles prove the exact artifact. */
+export async function installWithReadiness(plan, stagedHost, { checkpoint = () => {}, readiness = {}, verifyTimeoutMs = 18000 } = {}) {
+  const artifact = crypto.createHash("sha256").update(fs.readFileSync(stagedHost)).digest("hex");
+  const extensionVersion = JSON.parse(fs.readFileSync(path.join(plan.extensionPath, "manifest.json"), "utf8")).version;
+  const transaction = beginPreparedHostInstall(plan, stagedHost, { checkpoint });
+  const retired = []; let baseline; let candidateEpochs = []; let activationAttempted = false; let committed = false;
+  try {
+    baseline = await captureInstallBaseline({ rawHome: plan.rawHome, ...readiness });
+    for (const profile of baseline.profiles) { activationAttempted = true; retired.push(await retireInstallProfile(profile, readiness)); }
+    if (retired.length) await waitInstallRetired(retired, readiness);
+    await assertInstallQuiescent(baseline, readiness);
+    const activationDeadline = Math.min(...retired.map((profile) => profile.activationDeadline));
+    const result = transaction.apply({ activationDeadline });
+    if (!baseline.profiles.length) {
+      committed = true;
+      transaction.close();
+      return { ...result, Ready: false, InstallationStatus: "installed-pending" };
     }
-  } finally {
-    if (backup && !retainBackup) fs.rmSync(backup, { recursive: true, force: true });
-    fs.closeSync(lockFd);
-    fs.rmSync(lock, { force: true });
+    const active = await waitInstallProfiles(baseline, { ...readiness, hostVersion: plan.version, hostArtifactSha256: artifact, extensionVersion, timeoutMs: verifyTimeoutMs });
+    candidateEpochs = active.map((profile) => profile.bridgeEpoch);
+    checkpoint("readiness");
+    committed = true;
+    transaction.close();
+    return { ...result, Ready: true, InstallationStatus: "ready" };
+  } catch (error) {
+    if (committed) throw installError("COMMITTED_CLEANUP_REQUIRED", "installation was committed; cleanup could not finish. Preserve the current host and inspect " + transaction.backup);
+    if (!activationAttempted && !transaction.mutated) { transaction.close(); throw error; }
+    const recoveryErrors = [];
+    try {
+      if (baseline.profiles.length) {
+        const observed = await scanInstallReadiness({ rawHome: plan.rawHome, ...readiness });
+        const oldEpochs = baseline.profiles.map((profile) => profile.bridgeEpoch);
+        const candidates = observed.filter((profile) => !oldEpochs.includes(profile.bridgeEpoch) && profile.hostArtifactSha256 === artifact &&
+          baseline.profiles.some((previous) => previous.browser === profile.browser && previous.profileId === profile.profileId));
+        candidateEpochs = [...new Set([...candidateEpochs, ...candidates.map((profile) => profile.bridgeEpoch)])];
+        const stopping = [];
+        for (const profile of candidates) stopping.push(await retireInstallProfile(profile, readiness));
+        if (stopping.length) await waitInstallRetired(stopping, readiness);
+      }
+    } catch (recoveryError) { recoveryErrors.push(recoveryError); }
+    try { transaction.rollback(); } catch (recoveryError) { recoveryErrors.push(recoveryError); }
+    try {
+      if (baseline.profiles.length) await waitInstallProfiles(baseline, { ...readiness, phase: "recovery", retired: retired.map((profile) => profile.bridgeEpoch), excludedEpochs: candidateEpochs, timeoutMs: verifyTimeoutMs });
+    } catch (recoveryError) { recoveryErrors.push(recoveryError); }
+    if (recoveryErrors.length) {
+      transaction.close({ retain: true, reason: error.code || "upgrade failed" });
+      const failure = installError("RECOVERY_REQUIRED", "the old connection could not be fully confirmed; recovery snapshot and install lock retained at " + transaction.backup);
+      failure.cause = new AggregateError([error, ...recoveryErrors]);
+      throw failure;
+    }
+    transaction.close();
+    const failure = installError("UPGRADE_ROLLED_BACK", "the upgrade was not committed; persistent state and the previous healthy profile connections were restored (" + (error.code || "installation failed") + ")");
+    failure.cause = error;
+    throw failure;
   }
 }
 
@@ -518,7 +617,7 @@ Options:
   --host-path <file>            Install a host you built yourself
   --build-from-source           Require a local .NET 9 SDK build
   --prefer-prebuilt             Download the release host even with an SDK
-  --clean-legacy-hosts          Remove old host-* directories after a restart
+  --clean-legacy-hosts          Remove old host-* directories while browsers are stopped
   --home <dir>                  Test-only home override (macOS/Linux)
   --version <version>           Release version to download (default: package)
   --release-base <url>          Override the GitHub release download base
@@ -566,7 +665,7 @@ async function main() {
   fs.mkdirSync(staging, { recursive: true, mode: 0o700 });
   try {
     const stagedHost = await resolveHost(plan, options, staging);
-    const { edgeConfig, chromeConfig, registered, selectedMode } = installPreparedHost(plan, stagedHost);
+    const { edgeConfig, chromeConfig, registered, selectedMode, Ready, InstallationStatus } = await installWithReadiness(plan, stagedHost);
 
     const legacy = legacyHostDirs(plan);
     if (legacy.length) {
@@ -582,8 +681,8 @@ async function main() {
     }
 
     process.stdout.write(`${JSON.stringify({
-      Ready: false,
-      InstallationStatus: "needs-extension-setup-or-browser-restart",
+      Ready,
+      InstallationStatus,
       ExtensionId: id,
       ExtensionPath: plan.extensionPath,
       EdgeHost: plan.edgeHost,

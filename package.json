@@ -35,6 +35,7 @@
     "scripts/tab-owners.mjs",
     "scripts/permissions.mjs",
     "scripts/install-edge-bridge.mjs",
+    "scripts/install-readiness.mjs",
     "scripts/verify-release-assets.mjs",
     "scripts/install-edge-bridge.ps1",
     "mcp",

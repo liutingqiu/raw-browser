@@ -9,12 +9,12 @@ param(
   # Always build from the checkout, even when no .NET SDK is detected.
   [switch]$BuildFromSource,
   # Remove host-* directories left by installers before the stable-path layout.
-  # Run this only after the browser has been restarted.
+  # Run this only after all affected browsers have been explicitly stopped.
   [switch]$CleanLegacyHosts,
   [string]$Version,
   [string]$ReleaseBase = "https://github.com/liutingqiu/raw-browser/releases/download",
   [string]$TestHome,
-  [ValidateSet("", "host", "config", "manifests", "registration", "profile")]
+  [ValidateSet("", "host", "config", "manifests", "registration", "profile", "readiness")]
   [string]$FailureCheckpoint = ""
 )
 
@@ -33,6 +33,43 @@ $hostName = "com.raw.edge_bridge"
 $releaseRepo = $ReleaseBase.TrimEnd('/')
 $architecture = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
 $rid = if ($architecture -eq "ARM64") { "win-arm64" } else { "win-x64" }
+
+# Raw already requires Node. Resolve an application from PATH before any
+# persistent mutation; no alias, shell text, token or user path becomes code.
+$nodeCommand = Get-Command -Name node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1
+$nodePath = [IO.Path]::GetFullPath($nodeCommand.Source)
+$readinessModule = Join-Path $PSScriptRoot "install-readiness.mjs"
+if (-not (Test-Path -LiteralPath $readinessModule -PathType Leaf)) { throw "readiness policy module is missing" }
+function Invoke-InstallReadiness([string]$Operation, $Options, $Profile = $null, $Profiles = $null, $Baseline = $null) {
+  $start = [Diagnostics.ProcessStartInfo]::new()
+  $start.FileName = $nodePath
+  $start.Arguments = '"' + $readinessModule + '"'
+  $start.UseShellExecute = $false
+  $start.CreateNoWindow = $true
+  $start.RedirectStandardInput = $true
+  $start.RedirectStandardOutput = $true
+  $start.RedirectStandardError = $true
+  $start.StandardInputEncoding = [Text.UTF8Encoding]::new($false)
+  $start.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+  $process = [Diagnostics.Process]::new()
+  $process.StartInfo = $start
+  try {
+    if (-not $process.Start()) { throw "readiness policy could not start" }
+    $output = $process.StandardOutput.ReadToEndAsync()
+    $errors = $process.StandardError.ReadToEndAsync()
+    $payload = @{ operation = $Operation; options = $Options; profile = $Profile; profiles = $Profiles; baseline = $Baseline } | ConvertTo-Json -Depth 24 -Compress
+    $process.StandardInput.WriteLine($payload)
+    $process.StandardInput.Close()
+    if (-not $process.WaitForExit(45000)) { $process.Kill(); throw "READINESS_TIMEOUT: shared readiness policy did not finish" }
+    $result = $output.GetAwaiter().GetResult() | ConvertFrom-Json
+    if ($process.ExitCode -ne 0 -or -not $result.ok) {
+      $failure = [InvalidOperationException]::new(($result.code + ": " + $result.message))
+      $failure.Data["Code"] = $result.code
+      throw $failure
+    }
+    return $result.result
+  } finally { $process.Dispose() }
+}
 
 if ($PreferPrebuilt -and $BuildFromSource) {
   throw "use either -PreferPrebuilt or -BuildFromSource, not both"
@@ -178,18 +215,10 @@ if ($HostPath) {
 if (-not (Test-Path -LiteralPath $stagedEdge)) { throw "the bridge host is missing: $stagedEdge" }
 Copy-Item -LiteralPath $stagedEdge -Destination $stagedChrome -Force
 
-# Limit process control to the executable paths owned by this installation.
 $edgeHost = Join-Path $current "raw-edge-bridge.exe"
 $chromeHost = Join-Path $current "raw-chrome-bridge.exe"
-function Stop-OwnedHosts {
-  if ($TestHome) { return }
-  $owned = @([IO.Path]::GetFullPath($edgeHost), [IO.Path]::GetFullPath($chromeHost))
-  Get-CimInstance Win32_Process -Filter "Name = 'raw-edge-bridge.exe' OR Name = 'raw-chrome-bridge.exe'" | ForEach-Object {
-    if ($_.ExecutablePath -and ($owned -icontains [IO.Path]::GetFullPath($_.ExecutablePath))) {
-      Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop
-    }
-  }
-}
+$stagedArtifact = (Get-FileHash -LiteralPath $stagedEdge -Algorithm SHA256).Hash.ToLowerInvariant()
+$extensionVersion = Get-ManifestVersion (Join-Path $extension "manifest.json")
 $edgeConfigPath = Join-Path $configDir "edge-bridge.json"
 $chromeConfigPath = Join-Path $configDir "chrome-bridge.json"
 $edgeManifestPath = Join-Path $installRoot "$hostName.edge.json"
@@ -210,6 +239,18 @@ $backup = Join-Path $installRoot (".rollback-" + [Guid]::NewGuid().ToString("n")
 $lockPath = Join-Path $installRoot ".install.lock"
 $lock = [IO.File]::Open($lockPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
 $keepBackup = $false
+$baseline = $null
+$retired = @()
+$activationAttempted = $false
+$mutated = $false
+$installReady = $false
+$installationStatus = "installed-pending"
+$activationDeadline = [long]::MaxValue
+function Assert-ActivationWindow {
+  if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 2000 -ge $activationDeadline) {
+    throw "ACTIVATION_WINDOW_EXPIRED: maintenance reconnect hold is expiring; restore the old installation"
+  }
+}
 try {
   New-Item -ItemType Directory -Path $backup -Force | Out-Null
   $snapshots = @()
@@ -234,7 +275,17 @@ try {
   }
   Write-JsonWithoutBom (Join-Path $backup "journal.json") ([ordered]@{ Files = $snapshots; Registry = $registrySnapshots })
   try {
-    Stop-OwnedHosts
+    $baseline = Invoke-InstallReadiness "baseline" @{ rawHome = $configDir }
+    foreach ($profile in @($baseline.profiles)) {
+      $activationAttempted = $true
+      $receipt = Invoke-InstallReadiness "retire" @{} $profile
+      $retired += $receipt
+      $activationDeadline = [Math]::Min($activationDeadline, [long]$receipt.activationDeadline)
+    }
+    if ($retired.Count) { Invoke-InstallReadiness "retired" @{} $null $retired | Out-Null }
+    Invoke-InstallReadiness "quiescent" @{} $null $null $baseline | Out-Null
+    Assert-ActivationWindow
+    $mutated = $true
     New-Item -ItemType Directory -Path $current -Force | Out-Null
     if (Test-Path -LiteralPath $previous) { Remove-Item -LiteralPath $previous -Recurse -Force }
     New-Item -ItemType Directory -Path $previous -Force | Out-Null
@@ -243,19 +294,23 @@ try {
     Move-Item -LiteralPath $stagedEdge -Destination $edgeHost -Force
     Move-Item -LiteralPath $stagedChrome -Destination $chromeHost -Force
     Install-Checkpoint "host"
+    Assert-ActivationWindow
     New-Item -ItemType Directory -Path $configDir -Force | Out-Null
     $edgeConfig = Ensure-BridgeConfig $edgeConfigPath 9333
     $chromeConfig = Ensure-BridgeConfig $chromeConfigPath 9334
     Install-Checkpoint "config"
+    Assert-ActivationWindow
     $allowedOrigin = "chrome-extension://$extensionId/"
     Write-JsonWithoutBom $edgeManifestPath ([ordered]@{ name = $hostName; description = "Raw Edge bridge"; path = $edgeHost; type = "stdio"; allowed_origins = @($allowedOrigin) })
     Write-JsonWithoutBom $chromeManifestPath ([ordered]@{ name = $hostName; description = "Raw Chrome bridge"; path = $chromeHost; type = "stdio"; allowed_origins = @($allowedOrigin) })
     Install-Checkpoint "manifests"
+    Assert-ActivationWindow
     foreach ($key in $keys) {
       New-Item -Path $key -Force | Out-Null
       Set-Item -Path $key -Value $(if ($key -eq $edgeKey) { $edgeManifestPath } else { $chromeManifestPath })
     }
     Install-Checkpoint "registration"
+    Assert-ActivationWindow
     if ($Browser -ne "both") {
       $profileJson = if (Test-Path -LiteralPath $profileConfigPath) { Get-Content -LiteralPath $profileConfigPath -Raw } else { '{}' }
       $profileData = $profileJson | ConvertFrom-Json
@@ -267,41 +322,75 @@ try {
       }
     }
     Install-Checkpoint "profile"
+    Assert-ActivationWindow
+    if (@($baseline.profiles).Count) {
+      Invoke-InstallReadiness "verify" @{ hostVersion = $Version; hostArtifactSha256 = $stagedArtifact; extensionVersion = $extensionVersion } $null $null $baseline | Out-Null
+      Install-Checkpoint "readiness"
+      $installReady = $true
+      $installationStatus = "ready"
+    }
   } catch {
     $original = $_
+    if (-not $activationAttempted -and -not $mutated) { throw $original }
     $rollbackErrors = @()
-    try { Stop-OwnedHosts } catch { $rollbackErrors += $_ }
-    [array]::Reverse($snapshots)
-    foreach ($snapshot in $snapshots) {
-      try {
-        if (Test-Path -LiteralPath $snapshot.Target) { Remove-Item -LiteralPath $snapshot.Target -Recurse -Force }
-        if ($snapshot.Exists) {
-          New-Item -ItemType Directory -Path (Split-Path -Parent $snapshot.Target) -Force | Out-Null
-          Copy-Item -LiteralPath $snapshot.Saved -Destination $snapshot.Target -Recurse -Force
+    $candidateEpochs = @()
+    try {
+      if (@($baseline.profiles).Count) {
+        $observed = @(Invoke-InstallReadiness "scan" @{ rawHome = $configDir })
+        $oldEpochs = @($baseline.profiles | ForEach-Object { $_.bridgeEpoch })
+        $candidates = @($observed | Where-Object {
+          $candidate = $_
+          $_.bridgeEpoch -notin $oldEpochs -and $_.hostArtifactSha256 -eq $stagedArtifact -and
+            @($baseline.profiles | Where-Object { $_.browser -eq $candidate.browser -and $_.profileId -eq $candidate.profileId }).Count -gt 0
+        })
+        $stopping = @()
+        foreach ($profile in $candidates) {
+          $candidateEpochs += $profile.bridgeEpoch
+          $stopping += Invoke-InstallReadiness "retire" @{} $profile
         }
-      } catch { $rollbackErrors += $_ }
+        if ($stopping.Count) { Invoke-InstallReadiness "retired" @{} $null $stopping | Out-Null }
+      }
+    } catch { $rollbackErrors += $_ }
+    if ($mutated) {
+      [array]::Reverse($snapshots)
+      foreach ($snapshot in $snapshots) {
+        try {
+          if (Test-Path -LiteralPath $snapshot.Target) { Remove-Item -LiteralPath $snapshot.Target -Recurse -Force }
+          if ($snapshot.Exists) {
+            New-Item -ItemType Directory -Path (Split-Path -Parent $snapshot.Target) -Force | Out-Null
+            Copy-Item -LiteralPath $snapshot.Saved -Destination $snapshot.Target -Recurse -Force
+          }
+        } catch { $rollbackErrors += $_ }
+      }
+      foreach ($snapshot in $registrySnapshots) {
+        try {
+          if (-not $snapshot.Exists) {
+            if (Test-Path -LiteralPath $snapshot.Key) { Remove-Item -LiteralPath $snapshot.Key -Recurse -Force }
+          } elseif ($snapshot.HasDefault) {
+            New-Item -Path $snapshot.Key -Force | Out-Null
+            (Get-Item -LiteralPath $snapshot.Key).SetValue("", $snapshot.Value, $snapshot.Kind)
+          } else {
+            (Get-Item -LiteralPath $snapshot.Key).DeleteValue("", $false)
+          }
+        } catch { $rollbackErrors += $_ }
+      }
     }
-    foreach ($snapshot in $registrySnapshots) {
-      try {
-        if (-not $snapshot.Exists) {
-          if (Test-Path -LiteralPath $snapshot.Key) { Remove-Item -LiteralPath $snapshot.Key -Recurse -Force }
-        } elseif ($snapshot.HasDefault) {
-          New-Item -Path $snapshot.Key -Force | Out-Null
-          (Get-Item -LiteralPath $snapshot.Key).SetValue("", $snapshot.Value, $snapshot.Kind)
-        } else {
-          (Get-Item -LiteralPath $snapshot.Key).DeleteValue("", $false)
-        }
-      } catch { $rollbackErrors += $_ }
-    }
+    try {
+      if (@($baseline.profiles).Count) {
+        $retiredEpochs = @($retired | ForEach-Object { $_.bridgeEpoch })
+        Invoke-InstallReadiness "verify" @{ phase = "recovery"; retired = $retiredEpochs; excludedEpochs = $candidateEpochs } $null $null $baseline | Out-Null
+      }
+    } catch { $rollbackErrors += $_ }
     if ($rollbackErrors.Count) {
       $keepBackup = $true
-      throw "install failed and rollback incomplete; recovery snapshot retained at $backup. $original"
+      Write-JsonWithoutBom (Join-Path $backup "recovery-status.json") @{ code = "RECOVERY_REQUIRED"; reason = "persistent state or old healthy connection could not be confirmed" }
+      throw "RECOVERY_REQUIRED: installation was not committed; recovery snapshot and install lock retained at $backup. $original"
     }
-    throw $original
+    throw "UPGRADE_ROLLED_BACK: installation was not committed; persistent state and previous healthy profile connections were restored. $original"
   }
 } finally {
   $lock.Dispose()
-  Remove-Item -LiteralPath $lockPath -Force -ErrorAction SilentlyContinue
+  if (-not $keepBackup) { Remove-Item -LiteralPath $lockPath -Force -ErrorAction SilentlyContinue }
   Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
   if (-not $keepBackup) { Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue }
 }
@@ -309,8 +398,8 @@ if ($CleanLegacyHosts) {
   Get-ChildItem -LiteralPath $installRoot -Directory -Filter "host-*" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 }
 [pscustomobject]@{
-  Ready = $false
-  InstallationStatus = "needs-extension-setup-or-browser-restart"
+  Ready = $installReady
+  InstallationStatus = $installationStatus
   ExtensionId = $extensionId
   ExtensionPath = $extension
   EdgeHost = $edgeHost
