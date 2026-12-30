@@ -12,15 +12,16 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { isMainThread, parentPort, Worker } from "node:worker_threads";
+import { resolveBridgeConfig, validateBridgeTarget, type BridgeTarget, type BridgeVersion } from "../scripts/raw-bridge.mjs";
 import { truncate } from "./util.ts";
-import { BROWSER_PROFILE, CONFIG_DIR, DOWNLOAD_DIR, ensureDir } from "./paths.ts";
+import { BROWSER_PROFILE, DOWNLOAD_DIR, ensureDir } from "./paths.ts";
 
 export type ImagePart = { mime: string; data: string };
 
 const EXTERNAL_BRIDGE = process.env.RAW_BROWSER_EXTERNAL_BRIDGE === "1";
 
 /** `edge` (default) or `chrome`; selects the bridge config and default port. */
-export const BRIDGE_BROWSER = (process.env.RAW_BROWSER_BRIDGE_BROWSER ?? "edge").toLowerCase() === "chrome"
+export const BRIDGE_BROWSER = (process.env.RAW_BROWSER_BRIDGE_BROWSER ?? process.env.RAW_BRIDGE_BROWSER ?? "edge").toLowerCase() === "chrome"
   ? "chrome"
   : "edge";
 const BRIDGE_CONFIG_FILE = BRIDGE_BROWSER === "chrome" ? "chrome-bridge.json" : "edge-bridge.json";
@@ -48,71 +49,85 @@ export function readBridgeConfig(
   }
 }
 
-const BRIDGE_CONFIG = EXTERNAL_BRIDGE
-  ? readBridgeConfig(CONFIG_DIR, process.env.RAW_BRIDGE_CONFIG || BRIDGE_CONFIG_FILE)
-  : {};
-const BRIDGE_TOKEN = process.env.RAW_BROWSER_BRIDGE_TOKEN ?? BRIDGE_CONFIG.token;
-/** Base port. Each signed-in profile claims the next free port above it. */
-const BRIDGE_PORT = BRIDGE_CONFIG.port ?? (BRIDGE_BROWSER === "chrome" ? 9334 : 9333);
+// Match the MCP and standalone bridge resolver. This immutable selection is
+// retained by the runtime until closeBrowser() recreates it; config edits never
+// redirect an existing page handle to a different profile.
+const INITIAL_BRIDGE_TARGET = EXTERNAL_BRIDGE
+  ? Object.freeze(resolveBridgeConfig({ browser: BRIDGE_BROWSER, env: process.env }))
+  : null;
+let verifiedBridgeTarget: BridgeTarget | null = null;
+let bridgeIdentityRequest: Promise<DebuggerInfo> | null = null;
 const configuredPort = process.env.RAW_BROWSER_PORT;
-
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-type BridgeSession = { pid: number; port: number; profileId?: string; email?: string };
-
-function readLiveSessions(browser: string): BridgeSession[] {
-  try {
-    const file = path.join(CONFIG_DIR, `${browser}-sessions.json`);
-    const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as { sessions?: BridgeSession[] };
-    return (parsed.sessions ?? []).filter((session) =>
-      Number.isInteger(session?.pid) && Number.isInteger(session?.port) && pidAlive(session.pid));
-  } catch {
-    return [];
-  }
-}
-
-function resolveExternalPort(fallback: number): number {
-  if (configuredPort !== undefined) return Number(configuredPort);
-  const sessions = readLiveSessions(BRIDGE_BROWSER);
-  const wanted = process.env.RAW_BROWSER_ACCOUNT?.trim();
-  if (wanted) {
-    const match = sessions.find((session) => session.email === wanted || session.profileId === wanted);
-    if (!match) {
-      const known = sessions.map((session) => session.email || session.profileId || `port ${session.port}`).join(", ") || "none";
-      throw new Error(`no ${BRIDGE_BROWSER} bridge for account "${wanted}". Live sessions: ${known}`);
-    }
-    return match.port;
-  }
-  if (sessions.length <= 1 || process.env.RAW_BROWSER_STATUS === "1") return sessions[0]?.port ?? fallback;
-  const known = sessions.map((session) => `${session.email || session.profileId || "unknown"} on ${session.port}`).join(", ");
-  throw new Error(
-    `multiple ${BRIDGE_BROWSER} profiles are connected (${known}). Set "account" in ~/.raw/browser-profiles/current.json.`,
-  );
-}
-
-const PORT = configuredPort === undefined
-  ? (EXTERNAL_BRIDGE ? resolveExternalPort(BRIDGE_PORT) : 9222)
-  : Number(configuredPort);
+const PORT = INITIAL_BRIDGE_TARGET?.port ?? (configuredPort === undefined ? 9222 : Number(configuredPort));
 if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
-  throw new Error(`invalid RAW_BROWSER_PORT "${configuredPort}" (expected 1-65535)`);
+  throw new Error('invalid RAW_BROWSER_PORT (expected 1-65535)');
 }
-const BASE = `http://127.0.0.1:${PORT}`;
+const BASE = 'http://127.0.0.1:' + PORT;
 const HEADLESS = process.env.RAW_BROWSER_HEADLESS === "1";
 const PROFILE = process.env.RAW_BROWSER_PROFILE || BROWSER_PROFILE;
 const BROWSER_MARKER = path.join(PROFILE, ".raw-browser.json");
 const LAUNCH_TIMEOUT_MS = Number(process.env.RAW_BROWSER_LAUNCH_TIMEOUT_MS) || 30_000;
 
-function debuggerFetch(pathname: string, init: RequestInit = {}) {
+function bridgeTargetError(code: string, message: string): Error & { code: string } {
+  return Object.assign(new Error(code + ": " + message), { code });
+}
+function isBridgeTargetError(error: unknown): boolean {
+  const code = (error as { code?: unknown })?.code;
+  return typeof code === "string" && (code.startsWith("PROFILE_") || code.startsWith("BRIDGE_"));
+}
+
+async function debuggerFetch(pathname: string, init: RequestInit = {}): Promise<Response> {
+  if (EXTERNAL_BRIDGE && pathname !== "/json/version") await verifyBridgeIdentity();
+  const target = verifiedBridgeTarget ?? INITIAL_BRIDGE_TARGET;
   const headers = new Headers(init.headers);
-  if (BRIDGE_TOKEN) headers.set("X-Raw-Bridge-Token", BRIDGE_TOKEN);
-  return fetch(`${BASE}${pathname}`, { ...init, headers });
+  if (target) {
+    headers.set("X-Raw-Bridge-Token", target.token);
+    if (target.bridgeEpoch) headers.set("X-Raw-Bridge-Epoch", target.bridgeEpoch);
+  }
+  const response = await fetch(BASE + pathname, { ...init, headers });
+  if (target && !response.ok) {
+    if (response.status === 401) throw bridgeTargetError("BRIDGE_AUTH_FAILED", "the selected bridge rejected its credentials; run raw doctor");
+    const body = await response.clone().json().catch(() => null) as { code?: unknown } | null;
+    if (body?.code === "BRIDGE_RESTARTED") throw bridgeTargetError("BRIDGE_RESTARTED", "the selected bridge restarted; close the runtime and resolve its profile again");
+  }
+  return response;
+}
+
+async function verifyBridgeIdentity(): Promise<DebuggerInfo> {
+  if (!INITIAL_BRIDGE_TARGET) throw new Error("bridge identity is only available in extension mode");
+  if (bridgeIdentityRequest) return bridgeIdentityRequest;
+  const request = (async () => {
+    const response = await debuggerFetch("/json/version", { signal: AbortSignal.timeout(5000) });
+    if (!response.ok) throw bridgeTargetError("PROFILE_NOT_READY", "the selected bridge is unavailable; run raw doctor");
+    const info = await response.json() as DebuggerInfo;
+    if (!info || typeof info !== "object") throw bridgeTargetError("PROFILE_NOT_READY", "the selected bridge returned no identity");
+    if (info["Raw-Ready"] === false) throw bridgeTargetError("PROFILE_NOT_READY", "the selected profile has not completed its extension handshake");
+    const expected = verifiedBridgeTarget ?? INITIAL_BRIDGE_TARGET;
+    if (expected.bridgeEpoch && info["Raw-Bridge-Epoch"] !== expected.bridgeEpoch) {
+      throw bridgeTargetError("BRIDGE_RESTARTED", "the selected bridge identity changed; close the runtime and resolve its profile again");
+    }
+    verifiedBridgeTarget = validateBridgeTarget(expected, info);
+    return info;
+  })();
+  bridgeIdentityRequest = request;
+  try { return await request; }
+  finally { if (bridgeIdentityRequest === request) bridgeIdentityRequest = null; }
+}
+
+async function debuggerSocketUrl(value: string): Promise<string> {
+  if (!EXTERNAL_BRIDGE) return value;
+  await verifyBridgeIdentity();
+  const target = verifiedBridgeTarget!;
+  const url = new URL(value);
+  if (url.protocol !== "ws:" || !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname) ||
+      Number(url.port || 80) !== target.port || url.username || url.password) {
+    throw bridgeTargetError("PROFILE_MISMATCH", "the selected bridge returned a debugger endpoint outside its loopback target");
+  }
+  // Use the resolved host and credentials rather than trusting URL query data.
+  url.hostname = "127.0.0.1";
+  url.searchParams.set("token", target.token);
+  if (target.bridgeEpoch) url.searchParams.set("bridgeEpoch", target.bridgeEpoch);
+  return url.href;
 }
 
 /* ------------------------------------------------------------------ *
@@ -168,9 +183,10 @@ class Cdp {
     this.closeListeners.clear();
   }
 
-  static connect(url: string, timeoutMs = 15_000): Promise<Cdp> {
+  static async connect(url: string, timeoutMs = 15_000): Promise<Cdp> {
+    const verifiedUrl = await debuggerSocketUrl(url);
     return new Promise((resolve, reject) => {
-      const ws = new WebSocket(url);
+      const ws = new WebSocket(verifiedUrl);
       const endpoint = (() => {
         try {
           const parsed = new URL(url);
@@ -332,9 +348,10 @@ export function normalizeUrl(url: string): string {
   return `https://${value}`;
 }
 
-type DebuggerInfo = { Browser?: string; webSocketDebuggerUrl?: string };
+type DebuggerInfo = BridgeVersion & { Browser?: string; webSocketDebuggerUrl?: string };
 
 async function debuggerAlive(): Promise<DebuggerInfo | null> {
+  if (EXTERNAL_BRIDGE) return verifyBridgeIdentity();
   try {
     const res = await debuggerFetch("/json/version", { signal: AbortSignal.timeout(1500) });
     if (!res.ok) return null;
@@ -446,7 +463,8 @@ async function pickPageTarget(): Promise<string> {
           const j = (await created.json()) as { webSocketDebuggerUrl?: string };
           if (j.webSocketDebuggerUrl) return j.webSocketDebuggerUrl;
         }
-      } catch {
+      } catch (error) {
+        if (isBridgeTargetError(error)) throw error;
         /* try the other verb */
       }
     }
@@ -490,7 +508,8 @@ async function newPageTarget(url: string, active = true): Promise<TargetInfo> {
         signal: AbortSignal.timeout(5000),
       });
       if (res.ok) return (await res.json()) as TargetInfo;
-    } catch {
+    } catch (error) {
+      if (isBridgeTargetError(error)) throw error;
       /* try the other verb */
     }
   }
@@ -499,7 +518,7 @@ async function newPageTarget(url: string, active = true): Promise<TargetInfo> {
 
 function targetIdFromWebSocketUrl(wsUrl: string): string {
   const match = /\/devtools\/page\/([^/?#]+)/.exec(new URL(wsUrl).pathname);
-  if (!match) throw new Error(`cannot determine target id from debugger URL: ${wsUrl}`);
+  if (!match) throw new Error("cannot determine target id from debugger URL path");
   return decodeURIComponent(match[1]);
 }
 
@@ -528,6 +547,7 @@ async function targetHttpAction(action: "activate" | "close", targetId: string):
       if (res.ok) return;
       lastError = `${res.status} ${await res.text()}`.trim();
     } catch (error) {
+      if (isBridgeTargetError(error)) throw error;
       lastError = error instanceof Error ? error.message : String(error);
     }
   }
@@ -2344,7 +2364,8 @@ async function ensureSession(): Promise<Session> {
       return aDiscarded - bDiscarded;
     });
     candidates = pages.map((p) => p.webSocketDebuggerUrl as string);
-  } catch {
+  } catch (error) {
+    if (isBridgeTargetError(error)) throw error;
     /* fallback to pickPageTarget below */
   }
 
@@ -2352,7 +2373,8 @@ async function ensureSession(): Promise<Session> {
     try {
       session = await attachPage(wsUrl);
       return session;
-    } catch {
+    } catch (error) {
+      if (isBridgeTargetError(error)) throw error;
       // Tab may be frozen, sleeping, or detached; try next candidate
     }
   }
@@ -2363,13 +2385,8 @@ async function ensureSession(): Promise<Session> {
 }
 
 function describeBridgeProfile(): string {
-  const sessions = readLiveSessions(BRIDGE_BROWSER);
-  const mine = sessions.find((session) => session.port === PORT);
-  const label = mine?.email || mine?.profileId || "account not reported yet";
-  const others = sessions
-    .filter((session) => session.port !== PORT)
-    .map((session) => `${session.email || session.profileId || "unknown"} on ${session.port}`);
-  return others.length ? `${label} on ${PORT}; also ${others.join(", ")}` : `${label} on ${PORT}`;
+  const target = verifiedBridgeTarget ?? INITIAL_BRIDGE_TARGET;
+  return (target?.profileId ? 'profile ' + target.profileId : 'legacy identity (not reported)') + ' on ' + PORT;
 }
 
 async function browserStatusLocal(): Promise<string> {
@@ -2403,6 +2420,7 @@ async function runBrowserScriptLocal(
   script: string,
   opts: { timeoutMs?: number; space?: string } = {},
 ): Promise<{ text: string; images?: ImagePart[]; failed?: boolean }> {
+  if (EXTERNAL_BRIDGE) await verifyBridgeIdentity();
   let page: PageHandle;
   if (opts.space) {
     page = await (await getSpace(opts.space)).page();
