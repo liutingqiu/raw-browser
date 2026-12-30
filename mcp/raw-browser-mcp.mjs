@@ -1709,13 +1709,23 @@ function scheduleTool(name, args, run) {
 }
 
 const SERVER_INSTRUCTIONS = [
-  "Tab hygiene guidelines for shared browser sessions:",
+  "TAB HYGIENE IS MANDATORY. This is a rule of the server, not advice.",
   "",
-  "- Claim a tab with raw_claim (using a descriptive label and task group) before interacting with pages, and reuse your claimed tabs when continuing the same task.",
-  "- Close temporary tabs you opened once they are no longer needed (such as search results, intermediate redirects, or completed confirmation pages).",
-  "- Prefer raw_group { close: true } to clean up a finished task group at once, or raw_close for individual tabs.",
-  "- If a task intentionally leaves a page open for the user, mention which tab remains open and why.",
-  "- Never close or overwrite tabs that were already open or opened by the user unless explicitly asked.",
+  "Close every tab you opened for a task the moment it stops being useful.",
+  "That includes query and result pages, sign-or-confirm forms, login and",
+  "redirect hops, and anything that reached a dead end.",
+  "",
+  "Hard constraints:",
+  "1. A finished task leaves at most ONE tab: the page the user still needs.",
+  "   Say in the reply which tab you left open and why.",
+  "2. Never leave a task's scratch tabs behind 'in case'. If you needed five",
+  "   pages to answer one question, five tabs is the wrong final state - one is.",
+  "3. If a tab shows a completed action (a submitted form, a signed agreement,",
+  "   a paid order), close it: the record lives in the account, not in the tab.",
+  "4. Tabs the user opened themselves, or that already existed before the task,",
+  "   are never closed unless the user names them.",
+  "5. Claim a tab (raw_claim) before acting on it, and prefer raw_group with",
+  "   close:true to clean up a whole task group at once when the task ends.",
 ].join("\n");
 
 function instructionsEnabled() {
