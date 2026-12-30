@@ -38,21 +38,37 @@ jobs:
         with:
           dotnet-version: 9.0.x
 
-      - name: publish the self-contained Windows host
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
+
+      - name: publish and validate the final Windows archives
         shell: pwsh
         run: |
-          dotnet publish edge-bridge/host/RawEdgeBridge.csproj -c Release -r win-x64 `
-            --self-contained true -p:PublishSingleFile=true `
-            -p:IncludeNativeLibrariesForSelfExtract=true `
-            -p:EnableCompressionInSingleFile=true -o host-out --nologo
-          New-Item -ItemType Directory -Path host-pack -Force | Out-Null
-          Copy-Item host-out/raw-edge-bridge.exe host-pack/raw-edge-bridge.exe -Force
-          Compress-Archive -Path host-pack/raw-edge-bridge.exe -DestinationPath raw-bridge-host-win-x64.zip -Force
+          foreach ($rid in @('win-x64', 'win-arm64')) {
+            dotnet publish edge-bridge/host/RawEdgeBridge.csproj -c Release -r $rid `
+              --self-contained true -p:PublishSingleFile=true `
+              -p:IncludeNativeLibrariesForSelfExtract=true `
+              -p:EnableCompressionInSingleFile=true -o "host-out/$rid" --nologo
+            if ($LASTEXITCODE -ne 0) { throw "host publish failed for $rid" }
+            Compress-Archive -Path "host-out/$rid/raw-edge-bridge.exe" -DestinationPath "raw-bridge-host-$rid.zip" -Force
+            node scripts/verify-release-assets.mjs --host "raw-bridge-host-$rid.zip" --rid $rid
+            if ($LASTEXITCODE -ne 0) { throw "archive validation failed for $rid" }
+          }
+          Expand-Archive raw-bridge-host-win-x64.zip host-smoke
+          $env:RAW_BRIDGE_HOST = (Resolve-Path host-smoke/raw-edge-bridge.exe).Path
+          node scripts/smoke-bridge.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'exact Windows archive host smoke failed' }
+
+      - name: isolated Windows installation rollback
+        shell: pwsh
+        run: ./test-support/installer-transaction.ps1
 
       - uses: actions/upload-artifact@v4
         with:
-          name: host-win-x64
-          path: raw-bridge-host-win-x64.zip
+          name: host-windows
+          path: raw-bridge-host-win-*.zip
+          if-no-files-found: error
 
   host-linux:
     runs-on: ubuntu-latest
@@ -62,6 +78,10 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 9.0.x
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
 
       - name: publish the self-contained Linux hosts
         shell: bash
@@ -74,9 +94,17 @@ jobs:
             mkdir -p "host-pack/$rid"
             cp "host-out/$rid/raw-edge-bridge" "host-pack/$rid/"
             chmod +x "host-pack/$rid/raw-edge-bridge"
-            tar -czf "raw-bridge-host-$rid.tar.gz" -C "host-pack/$rid" raw-edge-bridge
-            test -s "raw-bridge-host-$rid.tar.gz"
+            COPYFILE_DISABLE=1 tar --format=ustar -czf "raw-bridge-host-$rid.tar.gz" -C "host-pack/$rid" raw-edge-bridge
+            node scripts/verify-release-assets.mjs --host "raw-bridge-host-$rid.tar.gz" --rid "$rid"
           done
+
+      - name: smoke the exact archive on the runner architecture
+        shell: bash
+        run: |
+          rid="linux-$(node -p process.arch)"
+          mkdir host-smoke
+          tar -xzf "raw-bridge-host-$rid.tar.gz" -C host-smoke
+          RAW_BRIDGE_HOST="$PWD/host-smoke/raw-edge-bridge" node scripts/smoke-bridge.mjs
 
       - uses: actions/upload-artifact@v4
         with:
@@ -92,6 +120,10 @@ jobs:
         with:
           dotnet-version: 9.0.x
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
+
       - name: publish the self-contained macOS hosts
         shell: bash
         run: |
@@ -103,9 +135,17 @@ jobs:
             mkdir -p "host-pack/$rid"
             cp "host-out/$rid/raw-edge-bridge" "host-pack/$rid/"
             chmod +x "host-pack/$rid/raw-edge-bridge"
-            tar -czf "raw-bridge-host-$rid.tar.gz" -C "host-pack/$rid" raw-edge-bridge
-            test -s "raw-bridge-host-$rid.tar.gz"
+            COPYFILE_DISABLE=1 tar --format=ustar -czf "raw-bridge-host-$rid.tar.gz" -C "host-pack/$rid" raw-edge-bridge
+            node scripts/verify-release-assets.mjs --host "raw-bridge-host-$rid.tar.gz" --rid "$rid"
           done
+
+      - name: smoke the exact archive on the runner architecture
+        shell: bash
+        run: |
+          rid="osx-$(node -p process.arch)"
+          mkdir host-smoke
+          tar -xzf "raw-bridge-host-$rid.tar.gz" -C host-smoke
+          RAW_BRIDGE_HOST="$PWD/host-smoke/raw-edge-bridge" node scripts/smoke-bridge.mjs
 
       - uses: actions/upload-artifact@v4
         with:
@@ -130,17 +170,23 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: checksums for every host archive
+      - name: pack the exact npm candidate
         run: |
-          cd release-assets
-          sha256sum raw-bridge-host-* > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          npm run build
+          npm pack --ignore-scripts --json > pack-result.json
+          node --input-type=module -e "import fs from 'node:fs'; const p=JSON.parse(fs.readFileSync('pack-result.json','utf8'))[0].filename; fs.renameSync(p,'release-assets/raw-browser.tgz');"
 
-      - name: pack the npm tarball
+      - name: validate the complete final artifact set
         run: |
-          npm pack
-          tarball=$(ls raw-browser-*.tgz | head -1)
-          cp "$tarball" raw-browser.tgz
+          node scripts/verify-release-assets.mjs --dir release-assets --version "${{ github.ref_name }}" --write-checksums
+          RAW_PACK_TARBALL="$PWD/release-assets/raw-browser.tgz" node --test test/pack-smoke.test.mjs
+          node scripts/verify-release-assets.mjs --dir release-assets --version "${{ github.ref_name }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-release-candidate
+          path: release-assets/*
+          if-no-files-found: error
 
       - name: create the release and upload assets
         env:
@@ -148,7 +194,7 @@ jobs:
         run: |
           tag="${{ github.ref_name }}"
           gh release view "$tag" >/dev/null 2>&1 || gh release create "$tag" --title "raw-browser $tag" --generate-notes
-          gh release upload "$tag" release-assets/*.zip release-assets/*.tar.gz release-assets/SHA256SUMS.txt raw-browser.tgz --clobber
+          gh release upload "$tag" release-assets/*.zip release-assets/*.tar.gz release-assets/SHA256SUMS.txt release-assets/raw-browser.tgz --clobber
 
   npm:
     needs: release
@@ -168,10 +214,13 @@ jobs:
           node-version: 24.x
           registry-url: https://registry.npmjs.org
           cache: npm
-      - run: npm ci
-      - run: npm run build
-      # Automatic publishing also needs NPM_AUTOPUBLISH=true and a valid
-      # NPM_TOKEN secret. Otherwise publish the release tarball manually.
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-release-candidate
+          path: release-assets
+      - name: recheck the candidate before npm promotion
+        run: node scripts/verify-release-assets.mjs --dir release-assets --version "${{ github.ref_name }}"
+      # Publish the same bytes that passed the package smoke and release gate.
       - name: publish to npm
         if: ${{ env.NODE_AUTH_TOKEN != '' }}
-        run: npm publish --ignore-scripts --provenance --access public
+        run: npm publish release-assets/raw-browser.tgz --ignore-scripts --provenance --access public

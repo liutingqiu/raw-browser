@@ -20,6 +20,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { readTarGz, verifyHostBinary } from "./verify-release-assets.mjs";
 
 export const HOST_NAME = "com.raw.edge_bridge";
 export const EXPECTED_EXTENSION_ID = "gfpadofoapicldopjkghnfbnbkljihmk";
@@ -89,6 +90,7 @@ export function planInstall({
     throw new Error(`--browser must be edge, chrome or both (got ${browser})`);
   }
   version = String(version).replace(/^v/, "");
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version)) throw new Error("invalid release version");
   const p = pathFor(platform);
   const rid = hostRid(platform, arch);
   const extensionPath = p.join(repoRoot, "edge-bridge", "extension");
@@ -131,18 +133,24 @@ export function planInstall({
 
 function writeJson(file, value, mode = 0o644) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`, { mode });
-  try { fs.chmodSync(file, mode); } catch { /* Windows ignores POSIX modes */ }
+  const temporary = file + ".new-" + process.pid + "-" + crypto.randomUUID();
+  try {
+    fs.writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode, flag: "wx" });
+    try { fs.chmodSync(temporary, mode); } catch { /* Windows ignores POSIX modes */ }
+    fs.renameSync(temporary, file);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
 }
 
 function ensureConfig(file, port) {
-  try {
+  if (fs.existsSync(file)) {
     const existing = JSON.parse(fs.readFileSync(file, "utf8").replace(/^﻿/, ""));
-    if (typeof existing.token === "string" && existing.token && Number.isInteger(Number(existing.port))) {
-      return { ...existing, port: Number(existing.port) };
+    if (typeof existing.token !== "string" || !existing.token || !Number.isInteger(Number(existing.port)) ||
+        Number(existing.port) < 1 || Number(existing.port) > 65535) {
+      throw new Error(`invalid bridge config at ${file}; repair it before installing`);
     }
-  } catch {
-    /* write a fresh config below */
+    return { ...existing, port: Number(existing.port) };
   }
   const config = { version: 1, token: crypto.randomBytes(32).toString("base64url"), port };
   writeJson(file, config, 0o600);
@@ -159,18 +167,6 @@ function extensionId(plan) {
   return id;
 }
 
-function walkFor(dir, name) {
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      const found = walkFor(full, name);
-      if (found) return found;
-    } else if (entry.name === name) {
-      return full;
-    }
-  }
-  return null;
-}
 
 function run(command, args, options = {}) {
   const result = spawnSync(command, args, {
@@ -225,92 +221,46 @@ function buildFromSource(plan, destination) {
 }
 
 function checksumFor(text, asset) {
-  const line = text
+  const lines = text
     .split(/\r?\n/)
-    .find((entry) => entry.trim().split(/\s+/).at(-1) === asset);
-  return line ? line.trim().split(/\s+/)[0].toLowerCase() : null;
+    .filter((entry) => entry.trim().split(/\s+/).at(-1)?.replace(/^\*/, "") === asset);
+  return lines.length === 1 ? lines[0].trim().split(/\s+/)[0].toLowerCase() : null;
 }
 
-/**
- * A version bump lands in package.json before the release is published, so the
- * versioned asset can 404 while `latest` still has a usable host.
- */
+/** A requested version has exactly one release namespace. */
 export function releaseAssetUrls(releaseBase, version, assetName) {
   const base = String(releaseBase).replace(/\/+$/, "");
-  const versioned = `${base}/v${version}/${assetName}`;
-  const latestBase = `${base.replace(/\/download$/, "")}/latest/download`;
-  const latest = `${latestBase}/${assetName}`;
-  return versioned === latest ? [versioned] : [versioned, latest];
+  return [base + '/v' + version + '/' + assetName];
 }
 
-async function downloadPrebuilt(plan, destination, releaseBase) {
-  const base = releaseBase.replace(/\/+$/, "");
-  const urls = releaseAssetUrls(base, plan.version, plan.assetName);
-  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "raw-bridge-"));
-  try {
-    let response;
-    let usedUrl = "";
-    const failures = [];
-    for (const url of urls) {
-      try {
-        console.error(`downloading prebuilt bridge host: ${url}`);
-        const attempt = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(120_000) });
-        if (attempt.ok) {
-          response = attempt;
-          usedUrl = url;
-          break;
-        }
-        failures.push(`${url} (HTTP ${attempt.status})`);
-      } catch (error) {
-        failures.push(`${url} (${error.message})`);
-      }
-    }
-    if (!response) {
-      throw new Error(
-        `could not download the prebuilt host; tried ${failures.join(", ")}. ` +
-          `Install the .NET 9 SDK and rerun with --build-from-source, pass --host-path, or publish the release asset`,
-      );
-    }
-    console.error(`using ${usedUrl}`);
-    const archive = path.join(temp, plan.assetName);
-    fs.writeFileSync(archive, Buffer.from(await response.arrayBuffer()));
-
-    try {
-      const sumsUrls = releaseAssetUrls(base, plan.version, "SHA256SUMS.txt");
-      const orderedSumsUrls = usedUrl === urls[1] && sumsUrls.length > 1 ? [sumsUrls[1], sumsUrls[0]] : sumsUrls;
-      let sumsResponse;
-      for (const sumsUrl of orderedSumsUrls) {
-        sumsResponse = await fetch(sumsUrl, {
-          redirect: "follow",
-          signal: AbortSignal.timeout(30_000),
-        });
-        if (sumsResponse.ok) break;
-      }
-      if (sumsResponse.ok) {
-        const expected = checksumFor(await sumsResponse.text(), plan.assetName);
-        const actual = crypto.createHash("sha256").update(fs.readFileSync(archive)).digest("hex");
-        if (expected && expected !== actual) {
-          throw new Error(`checksum mismatch for ${plan.assetName}`);
-        }
-        if (!expected) console.error(`warning: SHA256SUMS.txt has no entry for ${plan.assetName}`);
-      } else {
-        console.error(`warning: could not fetch SHA256SUMS.txt (HTTP ${sumsResponse.status})`);
-      }
-    } catch (error) {
-      if (String(error.message).includes("checksum mismatch")) throw error;
-      console.error(`warning: could not verify ${plan.assetName}: ${error.message}`);
-    }
-
-    const extract = path.join(temp, "extract");
-    fs.mkdirSync(extract, { recursive: true });
-    run("tar", ["-xzf", archive, "-C", extract], { stdio: "ignore" });
-    const found = walkFor(extract, "raw-edge-bridge");
-    if (!found) throw new Error(`the downloaded archive does not contain raw-edge-bridge`);
-    fs.copyFileSync(found, destination);
-    try { fs.chmodSync(destination, 0o755); } catch { /* Windows */ }
-  } finally {
-    fs.rmSync(temp, { recursive: true, force: true });
+export async function downloadPrebuilt(plan, destination, releaseBase) {
+  // Requested releases are immutable: never mix a latest host with another
+  // tag's checksums, or silently install a different host version.
+  const url = releaseAssetUrls(releaseBase, plan.version, plan.assetName)[0];
+  const sumsUrl = releaseAssetUrls(releaseBase, plan.version, "SHA256SUMS.txt")[0];
+  console.error(`downloading prebuilt bridge host: ${url}`);
+  const response = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(120_000) });
+  if (!response.ok) {
+    throw new Error(`release v${plan.version} has no usable ${plan.assetName} (HTTP ${response.status}); ` +
+      "use an explicitly published --version, --build-from-source, or trusted local --host-path");
   }
+  const archiveBytes = Buffer.from(await response.arrayBuffer());
+  const sumsResponse = await fetch(sumsUrl, { redirect: "follow", signal: AbortSignal.timeout(30_000) });
+  if (!sumsResponse.ok) throw new Error(`required SHA256SUMS.txt unavailable for v${plan.version} (HTTP ${sumsResponse.status})`);
+  const expected = checksumFor(await sumsResponse.text(), plan.assetName);
+  if (!expected || !/^[a-f0-9]{64}$/.test(expected)) {
+    throw new Error(`required SHA256SUMS.txt entry missing or invalid for ${plan.assetName}`);
+  }
+  const actual = crypto.createHash("sha256").update(archiveBytes).digest("hex");
+  if (expected !== actual) throw new Error('checksum mismatch for ' + plan.assetName);
+  // Read the single regular member directly: no archive path can escape staging.
+  const files = readTarGz(archiveBytes);
+  if (files.size !== 1 || !files.has("raw-edge-bridge")) throw new Error("release archive must contain only raw-edge-bridge");
+  const host = files.get("raw-edge-bridge");
+  verifyHostBinary(host, plan.rid);
+  fs.writeFileSync(destination, host, { mode: 0o755 });
+  fs.chmodSync(destination, 0o755);
+
 }
 
 async function resolveHost(plan, options, staging) {
@@ -325,7 +275,10 @@ async function resolveHost(plan, options, staging) {
     return destination;
   }
 
-  if (options.buildFromSource || (!options.preferPrebuilt && dotnetSupportsNet9())) {
+  if (options.buildFromSource && plan.version !== PACKAGE.version) {
+    throw new Error("source version differs from --version; omit --build-from-source to download that release");
+  }
+  if (options.buildFromSource || (!options.preferPrebuilt && plan.version === PACKAGE.version && dotnetSupportsNet9())) {
     try {
       buildFromSource(plan, destination);
       return destination;
@@ -403,11 +356,80 @@ function registerManifests(plan) {
     if (!dir) continue;
     fs.mkdirSync(dir, { recursive: true });
     const target = p.join(dir, `${HOST_NAME}.json`);
-    fs.copyFileSync(browser === "edge" ? plan.edgeManifest : plan.chromeManifest, target);
+    const manifest = browser === "edge" ? plan.edgeManifest : plan.chromeManifest;
+    writeJson(target, JSON.parse(fs.readFileSync(manifest, "utf8")));
     try { fs.chmodSync(target, 0o644); } catch { /* Windows */ }
     registered[browser] = target;
   }
   return registered;
+}
+
+/** Install all persistent state as one rollback unit. checkpoint is for failure-injection tests. */
+export function installPreparedHost(plan, stagedHost, { checkpoint = () => {} } = {}) {
+  if (plan.platform === "win32") throw new Error("Windows installation must use the PowerShell registry transaction");
+  fs.mkdirSync(plan.installRoot, { recursive: true, mode: 0o700 });
+  const lock = path.join(plan.installRoot, ".install.lock");
+  const lockFd = fs.openSync(lock, "wx", 0o600);
+  let backup;
+  let retainBackup = false;
+  const snapshots = [];
+  try {
+    backup = fs.mkdtempSync(path.join(plan.installRoot, ".rollback-"));
+    const profileConfig = path.join(plan.rawHome, "browser-profiles", "current.json");
+    const selected = plan.browser === "both" ? ["edge", "chrome"] : [plan.browser];
+    const paths = [plan.edgeHost, plan.chromeHost, plan.previous, plan.edgeConfig, plan.chromeConfig,
+      plan.edgeManifest, plan.chromeManifest, profileConfig,
+      ...selected.map((browser) => path.join(plan.browserDirs[browser], `${HOST_NAME}.json`))];
+    for (const [index, target] of [...new Set(paths)].entries()) {
+      const saved = path.join(backup, String(index));
+      let exists = false;
+      try { fs.lstatSync(target); exists = true; } catch (error) { if (error.code !== "ENOENT") throw error; }
+      if (exists) fs.cpSync(target, saved, { recursive: true, verbatimSymlinks: true, preserveTimestamps: true });
+      snapshots.push({ target, saved, exists });
+    }
+    writeJson(path.join(backup, "journal.json"), snapshots, 0o600);
+    try {
+      installHost(plan, stagedHost);
+      checkpoint("host");
+      const edgeConfig = ensureConfig(plan.edgeConfig, 9333);
+      const chromeConfig = ensureConfig(plan.chromeConfig, 9334);
+      checkpoint("config");
+      installManifests(plan, extensionId(plan));
+      checkpoint("manifests");
+      const registered = registerManifests(plan);
+      checkpoint("registration");
+      let selectedMode = null;
+      if (plan.browser !== "both") {
+        const current = fs.existsSync(profileConfig)
+          ? JSON.parse(fs.readFileSync(profileConfig, "utf8").replace(/^﻿/, "")) : {};
+        if (!current || typeof current !== "object" || Array.isArray(current)) throw new Error("invalid browser profile config");
+        selectedMode = current.mode || `${plan.browser}-extension`;
+        if (!current.mode) writeJson(profileConfig, { ...current, mode: selectedMode });
+      }
+      checkpoint("profile");
+      return { edgeConfig, chromeConfig, registered, selectedMode };
+    } catch (error) {
+      const rollbackErrors = [];
+      for (const { target, saved, exists } of snapshots.reverse()) {
+        try {
+          fs.rmSync(target, { recursive: true, force: true });
+          if (exists) {
+            fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+            fs.cpSync(saved, target, { recursive: true, verbatimSymlinks: true, preserveTimestamps: true });
+          }
+        } catch (rollbackError) { rollbackErrors.push(rollbackError); }
+      }
+      if (rollbackErrors.length) {
+        retainBackup = true;
+        throw new AggregateError([error, ...rollbackErrors], `install rollback incomplete; recovery snapshot retained at ${backup}`);
+      }
+      throw error;
+    }
+  } finally {
+    if (backup && !retainBackup) fs.rmSync(backup, { recursive: true, force: true });
+    fs.closeSync(lockFd);
+    fs.rmSync(lock, { force: true });
+  }
 }
 
 function legacyHostDirs(plan) {
@@ -421,14 +443,9 @@ function delegateWindows(options) {
   if (options.home) {
     throw new Error("--home is only supported on macOS/Linux; the Windows installer uses %USERPROFILE% and HKCU");
   }
-  if (options.version !== PACKAGE.version) {
-    console.error("warning: --version is ignored on Windows; the PowerShell installer uses the package version");
-  }
-  if (options.releaseBase !== DEFAULT_RELEASE_BASE) {
-    console.error("warning: --release-base is ignored on Windows; the PowerShell installer downloads from GitHub");
-  }
   const ps1 = path.join(SCRIPT_DIR, "install-edge-bridge.ps1");
-  const args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1, "-Browser", options.browser];
+  const args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1, "-Browser", options.browser,
+    "-Version", options.version, "-ReleaseBase", options.releaseBase];
   if (options.hostPath) args.push("-HostPath", path.resolve(options.hostPath));
   if (options.preferPrebuilt) args.push("-PreferPrebuilt");
   if (options.buildFromSource) args.push("-BuildFromSource");
@@ -548,11 +565,7 @@ async function main() {
   fs.mkdirSync(staging, { recursive: true, mode: 0o700 });
   try {
     const stagedHost = await resolveHost(plan, options, staging);
-    installHost(plan, stagedHost);
-    const edgeConfig = ensureConfig(plan.edgeConfig, 9333);
-    const chromeConfig = ensureConfig(plan.chromeConfig, 9334);
-    installManifests(plan, id);
-    const registered = registerManifests(plan);
+    const { edgeConfig, chromeConfig, registered, selectedMode } = installPreparedHost(plan, stagedHost);
 
     const legacy = legacyHostDirs(plan);
     if (legacy.length) {
@@ -567,33 +580,9 @@ async function main() {
       }
     }
 
-    let selectedMode = null;
-    if (plan.browser !== "both") {
-      const profileConfig = path.join(plan.rawHome, "browser-profiles", "current.json");
-      try {
-        let current = {};
-        try {
-          current = JSON.parse(fs.readFileSync(profileConfig, "utf8").replace(/^\ufeff/, ""));
-        } catch {
-          /* a missing or malformed file is replaced below */
-        }
-        if (!current.mode) {
-          fs.mkdirSync(path.dirname(profileConfig), { recursive: true });
-          writeJson(profileConfig, { ...current, mode: `${plan.browser}-extension` }, 0o644);
-          selectedMode = `${plan.browser}-extension`;
-        } else {
-          selectedMode = current.mode;
-        }
-      } catch (error) {
-        console.error(`warning: could not select the bridge in ${profileConfig}: ${error.message}`);
-      }
-    } else {
-      console.error(
-        "note: --browser both leaves browser-profiles/current.json alone; set its mode to edge-extension or chrome-extension once you pick one.",
-      );
-    }
-
     process.stdout.write(`${JSON.stringify({
+      Ready: false,
+      InstallationStatus: "needs-extension-setup-or-browser-restart",
       ExtensionId: id,
       ExtensionPath: plan.extensionPath,
       EdgeHost: plan.edgeHost,

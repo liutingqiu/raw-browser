@@ -8,7 +8,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import readline from "node:readline";
+import { mcpClient } from "../test-support/mcp-client.mjs";
 import vm from "node:vm";
 
 const repo = path.resolve(import.meta.dirname, "..");
@@ -163,16 +163,20 @@ test("npm pack smoke: unpacked tarball runs raw-bridge (with dist/page-helpers.j
   const mock = await startMockBridge(token);
 
   try {
-    const pack = spawnSync(
-      process.platform === "win32" ? "npm.cmd" : "npm",
-      ["pack", "--pack-destination", packDir],
-      { cwd: repo, encoding: "utf8", shell: process.platform === "win32" },
-    );
-    assert.equal(pack.status, 0, pack.stdout + pack.stderr);
-    const tgzName = fs.readdirSync(packDir).find((name) => name.endsWith(".tgz"));
-    assert.ok(tgzName, "npm pack should produce a .tgz archive");
+    let tarball = process.env.RAW_PACK_TARBALL ? path.resolve(process.env.RAW_PACK_TARBALL) : null;
+    if (!tarball) {
+      const pack = spawnSync(
+        process.platform === "win32" ? "npm.cmd" : "npm",
+        ["pack", "--pack-destination", packDir],
+        { cwd: repo, encoding: "utf8", shell: process.platform === "win32" },
+      );
+      assert.equal(pack.status, 0, pack.stdout + pack.stderr);
+      const tgzName = fs.readdirSync(packDir).find((name) => name.endsWith(".tgz"));
+      assert.ok(tgzName, "npm pack should produce a .tgz archive");
+      tarball = path.join(packDir, tgzName);
+    }
 
-    const untar = spawnSync("tar", ["-xzf", path.join(packDir, tgzName), "-C", extractDir], {
+    const untar = spawnSync("tar", ["-xzf", tarball, "-C", extractDir], {
       encoding: "utf8",
     });
     assert.equal(untar.status, 0, untar.stdout + untar.stderr);
@@ -191,6 +195,12 @@ test("npm pack smoke: unpacked tarball runs raw-bridge (with dist/page-helpers.j
     });
     assert.equal(cliHelp.status, 0, cliHelp.stderr);
     assert.match(cliHelp.stdout, /raw - browser automation runtime/);
+
+    const installPlan = spawnSync(process.execPath,
+      [path.join(pkgRoot, "scripts", "install-edge-bridge.mjs"), "--dry-run", "--home", rawHome],
+      { encoding: "utf8", timeout: 10_000 });
+    assert.equal(installPlan.status, 0, installPlan.stderr);
+    assert.equal(JSON.parse(installPlan.stdout).dryRun, true);
 
     // 2. raw-bridge loads dist/page-helpers.js without ENOENT when src/ is absent
     fs.writeFileSync(
@@ -212,29 +222,9 @@ test("npm pack smoke: unpacked tarball runs raw-bridge (with dist/page-helpers.j
     assert.equal(JSON.parse(textOut.stdout), "smoke text from packed dist helpers");
 
     // 3. raw-mcp initializes and lists all 27 tools from the unpacked package
-    const mcp = spawn(process.execPath, [path.join(pkgRoot, "mcp", "raw-browser-mcp.mjs")], {
-      stdio: ["pipe", "pipe", "pipe"],
-      env,
-    });
+    const mcp = mcpClient(path.join(pkgRoot, "mcp", "raw-browser-mcp.mjs"), env);
     try {
-      const rl = readline.createInterface({ input: mcp.stdout });
-      const pending = new Map();
-      let reqId = 1;
-      rl.on("line", (line) => {
-        if (!line.trim()) return;
-        const msg = JSON.parse(line);
-        if (msg.id && pending.has(msg.id)) {
-          pending.get(msg.id)(msg);
-          pending.delete(msg.id);
-        }
-      });
-      const call = (method, params = {}) =>
-        new Promise((resolve) => {
-          const id = reqId++;
-          pending.set(id, resolve);
-          mcp.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
-        });
-
+      const { call } = mcp;
       const init = await call("initialize", { protocolVersion: "2024-11-05" });
       assert.equal(init.result.serverInfo.version, "0.9.2");
       assert.equal(typeof init.result.instructions, "string");
@@ -242,7 +232,7 @@ test("npm pack smoke: unpacked tarball runs raw-bridge (with dist/page-helpers.j
       const list = await call("tools/list");
       assert.equal(list.result.tools.length, 27);
     } finally {
-      mcp.kill();
+      await mcp.close();
     }
   } finally {
     await mock.close();

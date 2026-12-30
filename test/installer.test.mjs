@@ -4,6 +4,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
+import http from "node:http";
+import crypto from "node:crypto";
+import { spawn, spawnSync } from "node:child_process";
 
 import {
   DEFAULT_RELEASE_BASE,
@@ -14,6 +18,8 @@ import {
   nativeMessagingDir,
   planInstall,
   releaseAssetUrls,
+  downloadPrebuilt,
+  installPreparedHost,
 } from "../scripts/install-edge-bridge.mjs";
 
 const repo = path.resolve(import.meta.dirname, "..");
@@ -99,23 +105,190 @@ test("the installer keeps one stable host path per browser", () => {
   assert.equal(windows.chromeHost, "C:\\Users\\me\\.raw\\edge-bridge\\current\\raw-chrome-bridge.exe");
 });
 
-test("installer fallback URLs do not duplicate /download/ for GitHub Releases", () => {
+test("installer URLs stay in one requested release namespace", () => {
   assert.deepEqual(
     releaseAssetUrls(DEFAULT_RELEASE_BASE, "0.9.2", "raw-bridge-host-linux-x64.tar.gz"),
     [
       "https://github.com/liutingqiu/raw-browser/releases/download/v0.9.2/raw-bridge-host-linux-x64.tar.gz",
-      "https://github.com/liutingqiu/raw-browser/releases/latest/download/raw-bridge-host-linux-x64.tar.gz",
     ],
   );
   assert.deepEqual(
     releaseAssetUrls(DEFAULT_RELEASE_BASE, "0.9.2", "SHA256SUMS.txt"),
     [
       "https://github.com/liutingqiu/raw-browser/releases/download/v0.9.2/SHA256SUMS.txt",
-      "https://github.com/liutingqiu/raw-browser/releases/latest/download/SHA256SUMS.txt",
     ],
   );
   const ps1 = fs.readFileSync(path.join(repo, "scripts", "install-edge-bridge.ps1"), "utf8");
   assert.doesNotMatch(ps1, /\$releaseRepo\/latest\/download/);
-  assert.match(ps1, /\$releaseRoot\/latest\/download\/\$asset/);
-  assert.match(ps1, /\$releaseRoot\/latest\/download\/SHA256SUMS\.txt/);
+  assert.doesNotMatch(ps1, /latest\/download/);
+});
+
+function installFixture(t) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'raw-install-transaction-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const plan = planInstall({ platform: process.platform === 'darwin' ? 'darwin' : 'linux', home, browser: 'chrome', repoRoot: repo });
+  const staged = path.join(home, 'trusted-local-host');
+  fs.writeFileSync(staged, 'new-host');
+  function write(file, text, mode = 0o600) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text, { mode });
+  }
+  const registration = path.join(plan.browserDirs.chrome, 'com.raw.edge_bridge.json');
+  const profile = path.join(plan.rawHome, 'browser-profiles', 'current.json');
+  const existing = new Map([
+    [plan.edgeHost, 'old-edge'], [plan.chromeHost, 'old-chrome'],
+    [path.join(plan.previous, 'old-backup'), 'older-backup'],
+    [plan.edgeConfig, JSON.stringify({ token: 'preserved-edge-token', port: 9333 })],
+    [plan.chromeConfig, JSON.stringify({ token: 'preserved-chrome-token', port: 9334 })],
+    [plan.edgeManifest, 'old-edge-manifest'], [plan.chromeManifest, 'old-chrome-manifest'],
+    [registration, 'old-browser-registration'], [profile, JSON.stringify({ account: 'profile-a', custom: true })],
+  ]);
+  for (const [file, text] of existing) write(file, text);
+  function assertRestored() {
+    for (const [file, text] of existing) assert.equal(fs.readFileSync(file, 'utf8'), text, file);
+    assert.deepEqual(fs.readdirSync(plan.previous), ['old-backup']);
+    if (process.platform !== 'win32') assert.equal(fs.statSync(plan.chromeConfig).mode & 0o777, 0o600);
+    assert.equal(fs.readdirSync(plan.installRoot).some((name) => name.startsWith('.rollback-') || name === '.install.lock'), false);
+  }
+  return { home, plan, staged, existing, profile, registration, write, assertRestored };
+}
+
+for (const stage of ['host', 'config', 'manifests', 'registration', 'profile']) {
+  test(`installer restores binaries, configuration, manifests, registration and profile after ${stage} failure`, (t) => {
+    const fixture = installFixture(t);
+    assert.throws(() => installPreparedHost(fixture.plan, fixture.staged, {
+      checkpoint(step) { if (step === stage) throw new Error('injected ' + stage); },
+    }), new RegExp('injected ' + stage));
+    fixture.assertRestored();
+  });
+}
+
+test('installer restores after a real malformed config failure and never replaces its token', (t) => {
+  const fixture = installFixture(t);
+  fixture.write(fixture.plan.chromeConfig, '{invalid config');
+  fixture.existing.set(fixture.plan.chromeConfig, '{invalid config');
+  assert.throws(() => installPreparedHost(fixture.plan, fixture.staged), SyntaxError);
+  fixture.assertRestored();
+});
+
+test('fresh install rollback removes newly generated state', (t) => {
+  const fixture = installFixture(t);
+  fs.rmSync(fixture.plan.rawHome, { recursive: true });
+  fs.rmSync(fixture.registration);
+  assert.throws(() => installPreparedHost(fixture.plan, fixture.staged, {
+    checkpoint(step) { if (step === 'profile') throw new Error('fresh failure'); },
+  }), /fresh failure/);
+  for (const file of [fixture.plan.edgeHost, fixture.plan.chromeHost, fixture.plan.edgeConfig, fixture.plan.chromeConfig, fixture.registration, fixture.profile]) {
+    assert.equal(fs.existsSync(file), false, file);
+  }
+});
+
+test('successful install preserves tokens, config extras and previous host binaries', (t) => {
+  const fixture = installFixture(t);
+  const result = installPreparedHost(fixture.plan, fixture.staged);
+  assert.equal(result.chromeConfig.token, 'preserved-chrome-token');
+  assert.equal(fs.readFileSync(fixture.plan.chromeHost, 'utf8'), 'new-host');
+  assert.equal(fs.readFileSync(path.join(fixture.plan.previous, 'raw-chrome-bridge'), 'utf8'), 'old-chrome');
+  assert.deepEqual(JSON.parse(fs.readFileSync(fixture.profile, 'utf8')), { account: 'profile-a', custom: true, mode: 'chrome-extension' });
+  assert.equal(JSON.parse(fs.readFileSync(fixture.registration, 'utf8')).path, fixture.plan.chromeHost);
+});
+
+test('install lock prevents concurrent mutation', (t) => {
+  const fixture = installFixture(t);
+  const lock = path.join(fixture.plan.installRoot, '.install.lock');
+  fs.writeFileSync(lock, 'another installer');
+  assert.throws(() => installPreparedHost(fixture.plan, fixture.staged), { code: 'EEXIST' });
+  assert.equal(fs.readFileSync(lock, 'utf8'), 'another installer');
+  fs.rmSync(lock);
+  fixture.assertRestored();
+});
+
+async function releaseFixture(t) {
+  const fixture = installFixture(t);
+  const payload = path.join(fixture.home, 'archive-payload');
+  fs.mkdirSync(payload);
+  const hostBytes = Buffer.alloc(256);
+  if (fixture.plan.rid.startsWith('linux-')) {
+    hostBytes.set([0x7f, 0x45, 0x4c, 0x46, 2, 1]);
+    hostBytes.writeUInt16LE(fixture.plan.rid.endsWith('arm64') ? 183 : 62, 18);
+  } else {
+    hostBytes.writeUInt32LE(0xfeedfacf, 0);
+    hostBytes.writeUInt32LE(fixture.plan.rid.endsWith('arm64') ? 0x0100000c : 0x01000007, 4);
+  }
+  fs.writeFileSync(path.join(payload, 'raw-edge-bridge'), hostBytes);
+  const archive = path.join(fixture.home, 'host.tar.gz');
+  const pack = spawnSync('tar', ['-czf', archive, '-C', payload, 'raw-edge-bridge'], { encoding: 'utf8' });
+  assert.equal(pack.status, 0, pack.stderr);
+  const bytes = fs.readFileSync(archive);
+  const digest = crypto.createHash('sha256').update(bytes).digest('hex');
+  const requests = [];
+  const state = { assetStatus: 200, sumsStatus: 200, sums: digest + '  ' + fixture.plan.assetName };
+  const server = http.createServer((req, res) => {
+    requests.push(req.url);
+    if (req.url.endsWith('/SHA256SUMS.txt')) { res.writeHead(state.sumsStatus).end(state.sums); }
+    else { res.writeHead(state.assetStatus).end(bytes); }
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  return { ...fixture, bytes, hostBytes, digest, state, requests, base: `http://127.0.0.1:${server.address().port}/releases/download` };
+}
+
+for (const failure of ['missing sums', 'missing entry', 'duplicate entry', 'mismatch', 'unpublished version']) {
+  test(`download fails closed on ${failure} without selecting another release`, async (t) => {
+    const fixture = await releaseFixture(t);
+    if (failure === 'missing sums') fixture.state.sumsStatus = 404;
+    if (failure === 'missing entry') fixture.state.sums = fixture.digest + '  another-asset';
+    if (failure === 'duplicate entry') fixture.state.sums += String.fromCharCode(10) + fixture.state.sums;
+    if (failure === 'mismatch') fixture.state.sums = '0'.repeat(64) + '  ' + fixture.plan.assetName;
+    if (failure === 'unpublished version') fixture.state.assetStatus = 404;
+    const destination = path.join(fixture.home, 'downloaded-host');
+    await assert.rejects(downloadPrebuilt(fixture.plan, destination, fixture.base));
+    assert.equal(fs.existsSync(destination), false);
+    assert.equal(fixture.requests.every((url) => url.startsWith('/releases/download/v' + fixture.plan.version + '/')), true);
+    fixture.assertRestored();
+  });
+}
+
+test('verified download extracts the requested release host', async (t) => {
+  const fixture = await releaseFixture(t);
+  const destination = path.join(fixture.home, 'downloaded-host');
+  await downloadPrebuilt(fixture.plan, destination, fixture.base);
+  assert.deepEqual(fs.readFileSync(destination), fixture.hostBytes);
+  assert.equal(fixture.requests.length, 2);
+});
+
+test('CLI local-host installation reports setup needed without claiming browser readiness', async (t) => {
+  if (process.platform === 'win32') { t.skip('PowerShell installation uses the Windows registry'); return; }
+  const fixture = installFixture(t);
+  const result = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [path.join(repo, 'scripts/install-edge-bridge.mjs'), '--host-path', fixture.staged, '--home', fixture.home, '--browser', 'chrome'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = ''; let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.once('error', reject);
+    child.once('close', (code) => resolve({ code, stdout, stderr }));
+  });
+  assert.equal(result.code, 0, result.stderr);
+  const output = JSON.parse(result.stdout);
+  assert.equal(output.Ready, false);
+  assert.equal(output.InstallationStatus, 'needs-extension-setup-or-browser-restart');
+  assert.equal(result.stdout.includes('preserved-chrome-token'), false);
+});
+
+test('manifest registration replaces a symlink without overwriting its external target, and rollback restores it', (t) => {
+  if (process.platform === 'win32') { t.skip('POSIX symlink behavior'); return; }
+  const fixture = installFixture(t);
+  const external = path.join(fixture.home, 'external-manifest.json');
+  fs.writeFileSync(external, 'old-browser-registration');
+  fs.rmSync(fixture.registration);
+  fs.symlinkSync(external, fixture.registration);
+  assert.throws(() => installPreparedHost(fixture.plan, fixture.staged, {
+    checkpoint(stage) { if (stage === 'registration') throw new Error('after symlink replacement'); },
+  }), /after symlink replacement/);
+  assert.equal(fs.lstatSync(fixture.registration).isSymbolicLink(), true);
+  assert.equal(fs.readFileSync(external, 'utf8'), 'old-browser-registration');
+  fixture.assertRestored();
+  installPreparedHost(fixture.plan, fixture.staged);
+  assert.equal(fs.lstatSync(fixture.registration).isSymbolicLink(), false);
+  assert.equal(fs.readFileSync(external, 'utf8'), 'old-browser-registration');
 });
