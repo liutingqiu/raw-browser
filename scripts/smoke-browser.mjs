@@ -5,6 +5,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { exerciseDraftBaseline } from "../test-support/draft-baseline.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "raw-browser-smoke-"));
 const profile = path.join(root, "profile");
@@ -331,6 +332,7 @@ try {
   assert.equal(result.text.startsWith("Error:"), false, result.text);
   assert.equal(result.images?.length, 2);
   assert.equal(fs.readFileSync(path.join(downloads, "fixture.txt"), "utf8"), "download fixture");
+  await exerciseDraftBaseline(runBrowserScript);
 
   const ac = new AbortController();
   const cancelStarted = Date.now();
