@@ -115,7 +115,8 @@ export function describeDraftEvents(
         break;
       case 'yielded': yielded = true; stopped = true; break;
       case 'expired': case 'blocked':
-        if (e.reason === 'CONFLICTING_PROOF') gap = true;
+        // A new handle denied by an older dispute has never dispatched.
+        if (e.reason === 'CONFLICTING_PROOF' && dispatch !== 'not_dispatched') gap = true;
         stopped = true;
         break;
       case 'released': released = true; stopped = true; break;

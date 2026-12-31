@@ -15,7 +15,7 @@ export const draftSpec = pageUrl => ({
 function fixturePage() {
   const byId = id => document.getElementById(id);
   const fields = ['tenant', 'subject', 'role', 'kind', 'record', 'item', 'revision'];
-  const read = () => ({ ...Object.fromEntries(fields.map(id => [id, byId(id).textContent])),
+  const read = () => ({ ...Object.fromEntries(fields.map(id => [id, byId(id)?.textContent ?? null])),
     operationId: byId('operation').textContent, value: byId('quantity').value });
   const send = (path, data) => fetch(path, { method: 'POST', body: JSON.stringify(data), headers: {'content-type':'application/json'} });
   // Save actual values on this page, independently of any tool's return value.
@@ -26,8 +26,10 @@ function fixturePage() {
     return done;
   };
   const remember = event => {
-    if (!['quantity','save','post'].includes(event.target.id)) return;
-    const row = { ...read(), seq:inputs.length+1, at:performance.now(), type:event.type, target:event.target.id, trusted:event.isTrusted };
+    const control = ['quantity','save','post'].includes(event.target.id);
+    if (!control && event.type !== 'wheel') return;
+    const row = { ...read(), seq:inputs.length+1, at:performance.now(), type:event.type,
+      target:control ? event.target.id : 'viewport', trusted:event.isTrusted };
     inputs.push(row);
     track(send('input',row));
   };
@@ -86,6 +88,9 @@ export async function draftSite() {
       }
       if (route === 'receipts') {
         ledger.lookups.push(op);
+        const poll = req.headers['x-fixture-poll'] === 'yes';
+        if (poll) { ledger.polls.push(op); return reply(200,{message:'已保存'}); }
+        if (ledger.onLookup) await ledger.onLookup(op);
         const receipt = ledger.receipts.get(op);
         if (!receipt || ledger.hidden) return reply(404, { status: 'missing' });
         return reply(200, { ...receipt, ...ledger.override });
@@ -106,6 +111,7 @@ export async function draftSite() {
     if (route !== 'save') return reply(404, {});
     ledger.attempts.push(data);
     if (!ledger.issued.has(op) || data.operationId !== op) return reply(400, {});
+    if (ledger.onSave) await ledger.onSave(op);
     if (ledger.receipts.has(op)) return reply(200, ledger.receipts.get(op));
     const item = ledger.books[data.tenant];
     const valid = item && Object.keys(shop).every(key => data[key] === item[key]);
@@ -135,7 +141,7 @@ export async function draftSite() {
     scenario({ drop = false, reject = false } = {}) {
       const id = randomUUID();
       const data = { url: origin + '/draft/' + id + '/', drop, reject, hidden: drop, override: {},
-        issued: new Set(), receipts: new Map(), attempts: [], changes: [], postings: [], inputs: [], lookups: [],
+        issued: new Set(), receipts: new Map(), attempts: [], changes: [], postings: [], inputs: [], lookups: [], polls: [],
         books: { [shop.tenant]: { ...shop, value: '12' }, [otherShop]: { ...shop, tenant: otherShop, value: '12' } } };
       cases.set(id, data);
       return data;

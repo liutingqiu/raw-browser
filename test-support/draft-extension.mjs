@@ -2,6 +2,7 @@
  * Chrome pipe observe input, stored rows and focus independently of Raw. */
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
+import {exerciseDraftFaults, exerciseDraftDisputes, exerciseDraftInputs} from './draft-faults.mjs';
 import {draftSite,draftSpec,shop,otherShop} from './draft-site.mjs';
 
 export async function exerciseManagedDrafts({clients,pipe,extensionPage,waitFor,tabState,human,display,packageRoot,profile,rawHome,originalIds}) {
@@ -72,6 +73,7 @@ export async function exerciseManagedDrafts({clients,pipe,extensionPage,waitFor,
     assert.equal(editsSeen.length,edits);
     assert.ok(editsSeen.every(row=>row.target==='quantity' && row.value==='18' && row.seq===1));
     assert.ok(log.inputs.every(x=>x.tenant===shop.tenant && x.target!=='post'));
+    if (!edits && !attempts) assert.equal(log.inputs.length,0,'no browser inputs');
     assert.equal(log.attempts.length,attempts); assert.equal(log.postings.length,0);
     assert.equal(log.changes.length,applied);
     assert.deepEqual(log.books[otherShop],{...shop,tenant:otherShop,value:'12'});
@@ -145,6 +147,9 @@ export async function exerciseManagedDrafts({clients,pipe,extensionPage,waitFor,
       assert.equal(amended.verification.level,'E3');
       checkLedger(log,{attempts:1,applied:1});
     });
+    const helpers={clients,pipe,site,open,bind,prepare,step,draft,clear,evalPage,ext,popup,tabs,
+      check,checkLedger,run,waitFor,backgroundSpec};
+    await exerciseDraftFaults(helpers);
     // Only the test harness may change active tabs. Native X11 events use the
     // temporary display created for these two profiles, never the desktop.
     const activate = id => popup.evaluate('chrome.tabs.update('+Number(id)+',{active:true}).then(t=>t.active)');
@@ -211,8 +216,10 @@ export async function exerciseManagedDrafts({clients,pipe,extensionPage,waitFor,
         assert.equal(log.inputs.filter(x=>x.target==='save').length,0);
         checkLedger(log); await clear(0,id);
       });
+      await exerciseDraftInputs({...helpers,foreground,x11});
     } finally { await activate(human.id); }
     assert.deepEqual(await popup.evaluate('chrome.storage.session.get("rawDraftPending").then(r=>r.rawDraftPending)'),[]);
+    await exerciseDraftDisputes(helpers);
     return checks;
   } finally {
     try {

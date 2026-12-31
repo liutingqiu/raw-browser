@@ -15,7 +15,10 @@ globalThis.RawDraftPage = function draftPage({ step, spec, watchId, ttlMs, point
     if (!recovering && (current || watches.size >= 32)) return fail('WATCH_LIMIT');
   } else {
     if (!current || performance.now() >= current.until) return fail('WATCH_EXPIRED');
-    if (current.intervened) return fail('HUMAN_INTERVENTION');
+    // Background documents can defer scroll notifications. Re-read the
+    // viewport and ancestor offsets synchronously before touching any node.
+    if (current.intervened || current.scroll.some(([node,x,y])=>node.scrollLeft!==x || node.scrollTop!==y) ||
+        current.visibility!==document.visibilityState) return fail('HUMAN_INTERVENTION');
     if (current.drifted) return fail('IDENTITY_CHANGED','mismatch');
   }
   if (window !== window.top || location.origin !== spec.origin || document.readyState === 'loading') return fail('SCOPE_CHANGED');
@@ -59,16 +62,22 @@ globalThis.RawDraftPage = function draftPage({ step, spec, watchId, ttlMs, point
     const top = document.elementFromPoint(x, y);
     return top && (top === node || node.contains(top)) ? { x, y, width:r.width, height:r.height } : null;
   };
-  const buttonBox = hit(button);
-  if (!buttonBox || !hit(field)) return fail('TARGET_BLOCKED');
-  if (point && Object.keys(buttonBox).some(k => point[k] !== buttonBox[k])) return fail('TARGET_MOVED');
+  const buttonBox = hit(button), fieldBox = hit(field);
+  if (!buttonBox || !fieldBox) return fail('TARGET_BLOCKED');
+  const changed = (a,b) => Object.keys(a).some(k => a[k] !== b[k]);
+  if ((point && changed(point,buttonBox)) || (current &&
+      (changed(current.buttonBox,buttonBox) || changed(current.fieldBox,fieldBox)))) return fail('TARGET_MOVED');
   const active = document.activeElement;
   if (active && (active.isContentEditable || active.matches('input,textarea,select,iframe,[role="textbox"]')) ||
       !document.getSelection()?.isCollapsed) return fail('HUMAN_INTERVENTION');
   const sample = { ok:true, identity:'matched', operationId, point:buttonBox, preExisting:field.value === spec.value };
   if (step === 'bind') {
     const controller = new AbortController();
-    const watch = { nodes, operationId, url:location.href, until:performance.now()+ttlMs, prepared:false, intervened:false };
+    const ancestors = new Set([document.scrollingElement].filter(Boolean));
+    for (const el of [field,button]) for (let n=el.parentElement;n;n=n.parentElement) ancestors.add(n);
+    const scroll = Array.from(ancestors,n=>[n,n.scrollLeft,n.scrollTop]);
+    const watch = { nodes, operationId, url:location.href, until:performance.now()+ttlMs, prepared:false, intervened:false,
+      scroll, buttonBox, fieldBox, visibility:document.visibilityState };
     // A role can change and change back between requests. Observe only the
     // declared anchors, without collecting intermediate text or identities.
     const drift = new MutationObserver(() => { watch.drifted = true; });

@@ -33,3 +33,11 @@ test('gaps, expired epochs, tampered or weak claims and malformed transitions ne
     assert.equal(result.gap,true); assert.equal(result.outcome,'unknown'); assert.equal(result.active,false);
   }
 });
+
+test('a dispute on a previous operation can block a new intent without implying it dispatched',()=>{
+  const stopped=describe([...events.slice(0,2),{...events[2],phase:'blocked',reason:'CONFLICTING_PROOF'}]);
+  assert.equal(stopped.dispatch,'not_dispatched');
+  assert.equal(stopped.outcome,'not_dispatched');
+  assert.equal(stopped.active,false);
+  assert.equal(stopped.gap,false);
+});
