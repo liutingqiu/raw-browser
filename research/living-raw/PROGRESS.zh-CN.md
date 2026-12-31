@@ -217,3 +217,9 @@ U11、U18，第 30、32 节。fa32916 有三档汇总，但只有分位数无法
 - 调试过程发现三个有效问题并已如实收口。首先 `page.pause` 固定为 `tab` 作用域，`client` 作用域隔离由单元覆盖。其次首轮 `element x10` 竞态因复用同一 MCP 客户端而排队在 `commit` 后，改为独立 CDP `Shift` 注入后真实命中 `waitMs=60` 窗口。再次 Xvfb 导航后迟到的 `resize` 会触发产品侧主动让位，已在测试 `navigate()` 后等待布局稳定 150 ms。
 - 验证结果见 [R2 验收记录](R2-ACCEPTANCE.zh-CN.md)。全量 Node 测试 550 项中 546 通过、0 失败、4 项 Windows 跳过，`smoke-browser.mjs` 通过，源码与解包版 `smoke-page-contracts.mjs` 均 16/16，`smoke-extension.mjs --r2-only` 源码与解包均 18/18，解包版完整 `smoke-extension.mjs` 通过全部 27 项草稿场景、188 份回放、15 项基础设施及升级回滚，R0/R1 批次 `run.djCm907h` 只读复核与离线重放继续通过。
 - 只读复查 `raw_status` 返回 `RawChromeBridge/0.10.0`、扩展 `0.9.2`、协议 `1.3`，`owned tabs` 为空。未改动日常安装、前端视觉动效或公开远端，无残留测试浏览器或 `Xvfb` 进程。回退只需撤回 `edge-bridge/extension/draft-page.js` 改动。
+
+## 2026-12-31　R3 找回现场 · 起点 648f181
+
+- 新增 `src/scene-state.ts` 实现 C04 `rankTabCandidates`、C05 `describeSceneState` / `planSceneRestore` 与 C11 `createReaderSnapshotStore`，并将 `frozen`、`pinned`、`autoDiscardable`、`lastAccessed`、`restricted` 与 `missingFields` 贯穿 `bridge-core.js`、`Program.cs`、`raw-bridge.mjs` 及 `raw-browser-mcp.mjs` 的 `raw_tabs`。
+- 以 `dotnet publish` 重新构建 linux-x64 自包含宿主（`research/living-raw/.local/r3-run.V5HpUIK7/native/raw-edge-bridge`）。修正了受限页 `chrome://version` 按路径匹配失败与过滤输出美化 JSON 触发 20 KB 截断的问题。
+- 全量 Node 测试 555 项中 551 通过、0 失败、4 项 Windows 跳过。源码版与解包版（58 文件）`smoke-extension.mjs --r3-only` 均通过 T04（50 标签含 15 休眠）、T05（三层滚动、脱敏、差异规划）与 T11（双读者 100 次交错快照）。详见 [R3 验收记录](R3-ACCEPTANCE.zh-CN.md)。

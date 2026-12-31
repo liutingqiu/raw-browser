@@ -14,13 +14,33 @@
     return `${SESSION_PREFIX}${tabIdFrom(tabId)}`;
   }
 
+  const RESTRICTED_SCHEMES = new Set(["chrome:", "chrome-extension:", "edge:", "devtools:", "about:", "view-source:", "chrome-search:", "chrome-untrusted:"]);
+
+  function isRestrictedTabUrl(rawUrl) {
+    try { return RESTRICTED_SCHEMES.has(new URL(String(rawUrl ?? "")).protocol); }
+    catch { return true; }
+  }
+
   function serializableTab(tab) {
+    const url = tab.url ?? tab.pendingUrl ?? "about:blank";
+    const missingFields = [];
+    const hasFrozen = typeof tab.frozen === "boolean";
+    const hasLastAccessed = typeof tab.lastAccessed === "number" && Number.isFinite(tab.lastAccessed);
+    if (!hasFrozen) missingFields.push("frozen");
+    if (!hasLastAccessed) missingFields.push("lastAccessed");
+    if (!tab.title) missingFields.push("title");
     return {
       id: String(tab.id),
       title: tab.title ?? "",
-      url: tab.url ?? tab.pendingUrl ?? "about:blank",
+      url,
       active: tab.active === true,
       discarded: tab.discarded === true,
+      ...(hasFrozen ? { frozen: tab.frozen } : {}),
+      ...(typeof tab.pinned === "boolean" ? { pinned: tab.pinned } : {}),
+      ...(typeof tab.autoDiscardable === "boolean" ? { autoDiscardable: tab.autoDiscardable } : {}),
+      ...(hasLastAccessed ? { lastAccessed: tab.lastAccessed } : {}),
+      restricted: isRestrictedTabUrl(url),
+      missingFields,
       status: tab.status ?? "complete",
       windowId: tab.windowId,
       groupId: Number.isInteger(tab.groupId) ? tab.groupId : -1,
@@ -37,6 +57,9 @@
       url: value.url,
       active: value.active,
       discarded: value.discarded,
+      ...(typeof value.frozen === "boolean" ? { frozen: value.frozen } : {}),
+      restricted: value.restricted,
+      missingFields: value.missingFields,
       attached: false,
       canAccessOpener: true,
       browserContextId: "",

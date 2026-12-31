@@ -267,6 +267,12 @@ app.MapGet("/json/list", async (HttpContext context) =>
             ["url"] = tab["url"]?.DeepClone(),
             ["active"] = tab["active"]?.DeepClone(),
             ["discarded"] = tab["discarded"]?.DeepClone(),
+            ["frozen"] = tab["frozen"]?.DeepClone(),
+            ["pinned"] = tab["pinned"]?.DeepClone(),
+            ["autoDiscardable"] = tab["autoDiscardable"]?.DeepClone(),
+            ["lastAccessed"] = tab["lastAccessed"]?.DeepClone(),
+            ["restricted"] = tab["restricted"]?.DeepClone(),
+            ["missingFields"] = tab["missingFields"]?.DeepClone(),
             ["status"] = tab["status"]?.DeepClone(),
             ["windowId"] = tab["windowId"]?.DeepClone(),
             ["groupId"] = tab["groupId"]?.DeepClone(),
@@ -1219,6 +1225,11 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
                         ["type"] = "page",
                         ["title"] = tab["title"]?.DeepClone(),
                         ["url"] = tab["url"]?.DeepClone(),
+                        ["active"] = tab["active"]?.DeepClone(),
+                        ["discarded"] = tab["discarded"]?.DeepClone(),
+                        ["frozen"] = tab["frozen"]?.DeepClone(),
+                        ["restricted"] = tab["restricted"]?.DeepClone(),
+                        ["missingFields"] = tab["missingFields"]?.DeepClone(),
                         ["attached"] = false,
                     });
                 }
@@ -1234,6 +1245,11 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
                     ["type"] = "page",
                     ["title"] = tab["title"]?.DeepClone(),
                     ["url"] = tab["url"]?.DeepClone(),
+                    ["active"] = tab["active"]?.DeepClone(),
+                    ["discarded"] = tab["discarded"]?.DeepClone(),
+                    ["frozen"] = tab["frozen"]?.DeepClone(),
+                    ["restricted"] = tab["restricted"]?.DeepClone(),
+                    ["missingFields"] = tab["missingFields"]?.DeepClone(),
                     ["attached"] = false,
                 } };
             }

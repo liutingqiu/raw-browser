@@ -1136,6 +1136,12 @@ export function createBridgeClient({
         ...(target.windowId !== undefined ? { windowId: target.windowId } : {}),
         ...(target.groupId !== undefined ? { groupId: target.groupId } : {}),
         ...(target.discarded !== undefined ? { discarded: target.discarded } : {}),
+        ...(typeof target.frozen === "boolean" ? { frozen: target.frozen } : {}),
+        ...(typeof target.pinned === "boolean" ? { pinned: target.pinned } : {}),
+        ...(typeof target.autoDiscardable === "boolean" ? { autoDiscardable: target.autoDiscardable } : {}),
+        ...(typeof target.lastAccessed === "number" ? { lastAccessed: target.lastAccessed } : {}),
+        ...(typeof target.restricted === "boolean" ? { restricted: target.restricted } : {}),
+        ...(Array.isArray(target.missingFields) ? { missingFields: target.missingFields } : {}),
         ...(target.status !== undefined ? { status: target.status } : {}),
       }));
     },

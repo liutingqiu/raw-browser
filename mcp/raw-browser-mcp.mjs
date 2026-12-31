@@ -12,6 +12,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { runIsolatedPageScript } from "./page-script.mjs";
 import { PAGE_OPERATIONS, PAGE_ALIASES, resolvePageOperation } from '../dist/page-operations.js';
+import { rankTabCandidates } from '../dist/scene-state.js';
 import { runSubprocess } from "./subprocess.mjs";
 import { createCleanupQuarantine } from "./quarantine.mjs";
 import { createTraceWriter, traceResultCode, consumeTraceDiagnostics } from "./trace.mjs";
@@ -118,8 +119,20 @@ const tools = [
   {
     name: "raw_tabs",
     description:
-      "List open tabs with id, active flag, title, URL, owner and agent group. Read-only: it never changes the current tab.",
-    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      "List open tabs with id, active flag, title, URL, owner, agent group, discarded/frozen/restricted metadata. Optional query/origin/windowId/group/includeDiscarded/includeRestricted/limit parameters return ranked read-only candidates without waking, attaching, or leaking query strings.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Optional title/path/id filter for read-only candidate ranking" },
+        origin: { type: "string", description: "Optional exact origin filter" },
+        windowId: { type: "integer", description: "Optional window id filter" },
+        group: { type: "string", description: "Optional owner tab-group filter" },
+        includeDiscarded: { type: "boolean", description: "Include discarded tabs in candidate list (default true, never wakes them)" },
+        includeRestricted: { type: "boolean", description: "Include restricted browser tabs in candidate list (default true, flagged mayInspect=false)" },
+        limit: { type: "integer", minimum: 1, maximum: 100, description: "Max ranked candidates to return (default 20)" },
+      },
+      additionalProperties: false,
+    },
   },
   {
     name: "raw_claim",
@@ -1122,6 +1135,10 @@ async function callTool(name, args = {}, requestId) {
       // Listing tabs is read-only: keep working on the tab we already own.
       const owned = annotated.filter((tab) => tab.owned).map((tab) => String(tab.id));
       if (!sessionState().currentTabId || !owned.includes(sessionState().currentTabId)) sessionState().currentTabId = owned[0] ?? null;
+      const filtering = args && ["query", "origin", "windowId", "group", "includeDiscarded", "includeRestricted", "limit"].some((k) => args[k] !== undefined);
+      if (filtering) {
+        return { text: JSON.stringify(rankTabCandidates(annotated, args)), isError: false };
+      }
       return { text: asText(annotated), isError: false };
     }
     case "raw_new": {
