@@ -1,7 +1,7 @@
 // One instance per extension executor. Tokens are scoped to the actual client
 // object, debugger generation and document, never to a caller-supplied label.
 (function installDraftControl(root) {
-  function create({ chromeApi, assertLive, command, trackEdit, focusState }) {
+  function create({ chromeApi, assertLive, command, trackEdit }) {
     const contexts = new Map(), leases = new Map(), spent = new Map();
     const journal = root.RawDraftPending(chromeApi.storage?.session);
     const disputes = new Set(), recovering = new Set();
@@ -81,7 +81,7 @@
       const options = { target, world:'ISOLATED', func:step === 'lookup' ? root.RawDraftLookup : root.RawDraftPage,
         args:[{step, spec:c.spec, watchId:c.watch, ttlMs:Math.max(1,Math.ceil(c.until-now())), ...data}] };
       const invoke = () => chromeApi.scripting.executeScript(options);
-      const output = await (step === 'prepare' ? trackEdit(c, invoke) : invoke());
+      const output = await (['prepare','activate'].includes(step) ? trackEdit(c, invoke, step) : invoke());
       const [reply] = output;
       if (output.length !== 1 || reply?.frameId !== 0 || !reply.documentId ||
           (c.documentId && c.documentId !== reply.documentId) || !reply.result) throw fault('DOCUMENT_CHANGED');
@@ -200,42 +200,49 @@
     async function commit(c,signal) {
       live(c,signal,true);
       if (c.draft !== 'prepared') throw fault('STEP_INVALID');
-      const previous = focusState(c.tabId);
-      try {
-        await command(c,'Emulation.setFocusEmulationEnabled',{enabled:true},signal);
-        live(c,signal,true);
-        const first = accept(c,await script(c,'inspect'));
-        live(c,signal,true);
-        await preflight(c,signal);
-        // Reserve before the last observation. Even a worker loss between
-        // pressing and receiving the reply must not reopen this resource.
-        await journal.transact(c,'reserve');
-        c.reserved = true;
-        live(c,signal,true);
-        // Stability is sampled across a read-only site probe and a frame-sized
-        // interval. Nothing is retried after a failed observation.
-        await new Promise(resolve => setTimeout(resolve,20));
-        live(c,signal,true);
-        const last = accept(c,await script(c,'inspect',{point:first.point}));
-        live(c,signal,true);
-        if (Object.keys(first.point).some(k => last.point[k] !== first.point[k])) throw fault('TARGET_MOVED');
-        if (spent.has(c.siteKey)) throw fault('REQUEST_SPENT');
-        if (spent.size >= 512) throw fault('REPLAY_WINDOW_FULL');
+      live(c,signal,true);
+      const first = accept(c,await script(c,'inspect'));
+      live(c,signal,true);
+      await preflight(c,signal);
+      // Reserve before the last observation. Even a worker loss between
+      // pressing and receiving the reply must not reopen this resource.
+      await journal.transact(c,'reserve');
+      c.reserved = true;
+      live(c,signal,true);
+      // Stability is sampled across a read-only site probe and a frame-sized
+      // interval. Nothing is retried after a failed observation.
+      await new Promise(resolve => setTimeout(resolve,20));
+      live(c,signal,true);
+      const last = accept(c,await script(c,'inspect',{point:first.point}));
+      live(c,signal,true);
+      if (Object.keys(first.point).some(k => last.point[k] !== first.point[k])) throw fault('TARGET_MOVED');
+      if (spent.has(c.siteKey)) throw fault('REQUEST_SPENT');
+      if (spent.size >= 512) throw fault('REPLAY_WINDOW_FULL');
+      // No awaits from the final gate to sending the single selected action.
+      // Chrome's focus emulation can leave a hidden document reporting focus.
+      spent.set(c.siteKey,now()+60_000);
+      c.dispatch = 'possibly_dispatched'; c.outcome = 'unknown'; c.level = 'E0';
+      c.control = 'observing'; c.reason = 'DISPATCH_UNCERTAIN'; event(c,'attempted');
+      if (c.spec.activation === 'element') {
+        const activated = await script(c,'activate',{point:last.point});
+        if (activated.ok === false) {
+          // The isolated adapter only returns a refusal before button.click().
+          c.dispatch='not_dispatched'; c.outcome='not_dispatched'; c.level='E1';
+          c.identity=activated.identity;
+          event(c,'prevented',activated.reason);
+          throw fault(activated.reason || 'CONTROL_UNAVAILABLE');
+        }
+        if (activated.activated !== true) throw fault('DISPATCH_UNCERTAIN');
+        if (activated.intervened) block(c,'HUMAN_INTERVENTION');
+      } else {
         const { x, y } = last.point;
-        const mouse = (type,buttons) => ({ type, buttons, x, y, clickCount:1, button:'left' });
-        // No async boundary between the final gate and debugger dispatch. An
-        // abort after the press permits only the necessary matching release.
-        spent.set(c.siteKey,now()+60_000);
-        c.dispatch = 'possibly_dispatched'; c.outcome = 'unknown'; c.level = 'E0';
-        c.control = 'observing'; c.reason = 'DISPATCH_UNCERTAIN'; event(c,'attempted');
+        const mouse = (type,buttons) => ({type,buttons,x,y,clickCount:1,button:'left'});
         await command(c,'Input.dispatchMouseEvent',mouse('mousePressed',1));
+        // Once down is sent a matching release is the only permitted input.
         await command(c,'Input.dispatchMouseEvent',mouse('mouseReleased',0),undefined,true);
-        c.dispatch = 'accepted'; event(c,'accepted');
-        if (signal?.aborted) block(c,'CANCELLED');
-      } finally {
-        try { await command(c,'Emulation.setFocusEmulationEnabled',{enabled:previous},undefined,true); }
-        catch { block(c,'FOCUS_RESTORE_FAILED'); }
       }
+      c.dispatch = 'accepted'; event(c,'accepted');
+      if (signal?.aborted) block(c,'CANCELLED');
       if (!signal?.aborted) await verify(c,signal,true);
     }
     async function execute(request, scope, signal) {

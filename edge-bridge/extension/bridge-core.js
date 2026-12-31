@@ -527,8 +527,7 @@
         assertClientSession(c.tabId,c.client.id);
         assertControlAllowed(c.tabId,c.client.id);
       },
-      focusState: tabId => focusEmulation.get(tabId) === true,
-      trackEdit: (c, run) => trackTabEffect(c.tabId,c.client.id,'Raw.managedDraft.prepare',run),
+      trackEdit: (c, run, step) => trackTabEffect(c.tabId,c.client.id,'Raw.managedDraft.'+step,run),
       command(c, method, params, signal, cleanup = false) {
         const budget = cleanup ? 1000 : Math.max(1,Math.min(3000,Math.ceil(c.until-root.performance.now())));
         return sendDebuggerCommand(c.tabId,method,params,budget,c.generation,signal,c.client.id,cleanup,

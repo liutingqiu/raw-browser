@@ -20,12 +20,13 @@
     }
     requireValue(exact(input, ['version','step','spec']));
     const s = input.spec;
-    requireValue(exact(s, ['version','origin','expected','anchors','before','value','receiptPath',...targets], ['ttlMs','skipIfSatisfied']));
+    requireValue(exact(s, ['version','origin','expected','anchors','before','value','receiptPath',...targets], ['ttlMs','skipIfSatisfied','activation']));
     requireValue(s.version === 1, 'DRAFT_UNSUPPORTED_VERSION');
     requireValue(exact(s.expected, identity) && exact(s.anchors, identity));
     requireValue(identity.every(k => text(s.expected[k]) && s.expected[k].length > 0));
     requireValue(/^(0|[1-9][0-9]{0,14})$/.test(s.expected.revision));
     requireValue(text(s.before) && text(s.value) && s.value !== '');
+    requireValue(s.activation === undefined || ['pointer','element'].includes(s.activation));
     requireValue(s.skipIfSatisfied === undefined || typeof s.skipIfSatisfied === 'boolean');
     const fields = [...identity.map(k => s.anchors[k]), ...targets.map(k => s[k])];
     requireValue(fields.every(k => typeof k === 'string' && /^#[a-zA-Z_][-a-zA-Z0-9_]{0,95}$/.test(k)) &&

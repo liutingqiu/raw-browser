@@ -17,7 +17,7 @@ export async function checkDraftPage({ check, send, sessionId, evaluate, waitFor
       return result.result.value;
     };
     await isolated(source);
-    const spec = draftSpec(log.url);
+    const spec = { ...draftSpec(log.url), activation:'element' };
     const run = (step, overrides = {}) => isolated('RawDraftPage(' + JSON.stringify({step, spec, watchId:'test', ttlMs:5000, ...overrides}) + ')');
     return { log, run, spec, isolated };
   }

@@ -19,15 +19,21 @@ function fixturePage() {
     operationId: byId('operation').textContent, value: byId('quantity').value });
   const send = (path, data) => fetch(path, { method: 'POST', body: JSON.stringify(data), headers: {'content-type':'application/json'} });
   // Save actual values on this page, independently of any tool's return value.
-  const inputs = [], pending = new Set();
+  const inputs = [], pending = new Set(), unsaved = {};
+  const track = request => {
+    const done = request.finally(() => pending.delete(done));
+    pending.add(done);
+    return done;
+  };
   const remember = event => {
     if (!['quantity','save','post'].includes(event.target.id)) return;
-    const row = { ...read(), type: event.type, target: event.target.id, trusted: event.isTrusted };
+    const row = { ...read(), seq:inputs.length+1, at:performance.now(), type:event.type, target:event.target.id, trusted:event.isTrusted };
     inputs.push(row);
-    const done = send('input', row).finally(() => pending.delete(done)); pending.add(done);
+    track(send('input',row));
   };
-  for (const event of ['pointerdown', 'mousedown', 'mouseup', 'input', 'click']) document.addEventListener(event, remember, true);
-  byId('save').onclick = async () => {
+  for (const event of ['pointerdown','mousedown','pointerup','mouseup','input','click','compositionstart','compositionupdate',
+    'compositionend','touchstart','touchend','wheel']) document.addEventListener(event,remember,true);
+  byId('save').onclick = () => track((async () => {
     const data = read();
     try {
       const response = await send('save/' + data.operationId, data);
@@ -37,11 +43,15 @@ function fixturePage() {
         byId('message').textContent = '已保存';
       } else byId('message').textContent = '已拒绝';
     } catch { /* transport loss leaves the pre-existing label in place */ }
-  };
-  byId('post').onclick = () => send('post', read());
+  })());
+  byId('post').onclick = () => track(send('post',read()));
   window.fixture = {
-    read, inputs, flush: () => Promise.all([...pending]).then(() => read()),
-    switchShop() { byId('tenant').textContent = '松坡书店'; byId('quantity').value = '12'; },
+    read, inputs, unsaved, flush: () => Promise.all([...pending]).then(() => read()),
+    switchShop() {
+      const original = read();
+      unsaved[original.tenant] = original.value;
+      byId('tenant').textContent = '松坡书店'; byId('quantity').value = '12';
+    },
     edit(value = '27') {
       const el = byId('quantity'); el.focus(); el.value = value;
       el.dispatchEvent(new InputEvent('input', { bubbles: true }));

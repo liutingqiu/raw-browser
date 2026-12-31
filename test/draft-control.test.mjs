@@ -98,7 +98,7 @@ test('a duplicate commit never issues a second press, lost proof stays unknown a
   await w.first.step(id,'verify'); await w.first.step(id,'release');
   assert.deepEqual(w.inputs(), ['mousePressed','mouseReleased']);
   assert.equal(JSON.stringify(one.events).includes('731'), false);
-  assert.deepEqual(w.actions.filter(x=>x[1]==='Emulation.setFocusEmulationEnabled').map(x=>x[2]),[true,false]);
+  assert.equal(w.actions.some(x=>x[1]==='Emulation.setFocusEmulationEnabled'),false);
 });
 
 for (const fault of ['pause','expired','document','human','cancel','move','role']) {
@@ -134,7 +134,7 @@ test('pause after down permits only the paired release, preserves evidence uncer
   const result = await w.first.step(id,'commit');
   assert.equal(result.outcome,'unknown'); assert.equal(result.control,'yielded');
   assert.deepEqual(w.inputs(),['mousePressed','mouseReleased']);
-  assert.equal(w.actions.filter(x=>x[1]==='Emulation.setFocusEmulationEnabled').at(-1)[2],false);
+  assert.equal(w.actions.some(x=>x[1]==='Emulation.setFocusEmulationEnabled'),false);
   await w.first.step(id,'verify');
   await w.first.step(id,'release');
   assert.deepEqual(w.inputs(),['mousePressed','mouseReleased']);

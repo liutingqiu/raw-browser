@@ -165,7 +165,7 @@ jobs:
       - name: prepare isolated real-browser prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb
+          sudo apt-get install -y xvfb xdotool
           google-chrome --version
       - name: build exact local distribution candidates
         run: |

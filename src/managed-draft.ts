@@ -14,6 +14,8 @@ export type DraftContext = {
   receiptPath: string;
   ttlMs?: number;
   skipIfSatisfied?: boolean;
+  /** Default pointer requires an already focused document. No fallback. */
+  activation?: 'pointer' | 'element';
 };
 export type DraftRequest = { version: 1; step: "bind" | "reconcile"; spec: DraftContext }
   | { version: 1; step: "prepare" | "commit" | "verify" | "release"; contextId: string };
@@ -23,7 +25,7 @@ export type DraftEvent = {
   operationId: string;
   epoch: string;
   seq: number;
-  phase: "proposed" | "reconciling" | "bound" | "prepared" | "attempted" | "accepted" | "observed" | "confirmed"
+  phase: "proposed" | "reconciling" | "bound" | "prepared" | "attempted" | "prevented" | "accepted" | "observed" | "confirmed"
     | "blocked" | "yielded" | "gap" | "expired" | "released";
   elapsedMs: number;
   reason?: string;
@@ -93,6 +95,10 @@ export function describeDraftEvents(
       case 'attempted':
         if (!prepared || stopped || dispatch !== 'not_dispatched') gap = true;
         dispatch = 'possibly_dispatched'; outcome = 'unknown';
+        break;
+      case 'prevented':
+        if (!prepared || dispatch !== 'possibly_dispatched' || observed) gap = true;
+        stopped = true; dispatch='not_dispatched'; outcome='not_dispatched';
         break;
       case 'accepted':
         if (!prepared || dispatch !== 'possibly_dispatched') gap = true;

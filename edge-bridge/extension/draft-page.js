@@ -86,7 +86,22 @@ globalThis.RawDraftPage = function draftPage({ step, spec, watchId, ttlMs, point
     watch.timer = setTimeout(clear, ttlMs);
     return sample;
   }
-  if (step === 'inspect') return sample;
+  if (step === 'inspect' || step === 'activate') {
+    if (!current.prepared || current.activated) return fail('STEP_INVALID');
+    if (spec.activation !== 'element' && (document.visibilityState !== 'visible' || !document.hasFocus())) {
+      return fail('FOREGROUND_REQUIRED','matched');
+    }
+    if (step === 'activate') {
+      if (spec.activation !== 'element' || !point) return fail('STEP_INVALID');
+      // Explicitly paired sites can accept an untrusted native element click.
+      // No focus emulation, pointer movement, fallback or page-controlled code
+      // between this final check and activation of the original button node.
+      current.activated = true;
+      HTMLElement.prototype.click.call(button);
+      return {...sample, activated:true, intervened:current.intervened};
+    }
+    return sample;
+  }
   if (step !== 'prepare' || current.prepared) return fail('STEP_INVALID');
   // No await between validating all anchors and the one local field edit.
   // Deliberately avoid focus(), selection commands, scrolling or key events.

@@ -12,6 +12,7 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { inflateSync } from "node:zlib";
 import { mcpClient } from "../test-support/mcp-client.mjs";
+import { exerciseManagedDrafts } from '../test-support/draft-extension.mjs';
 import { exerciseRealInstallTransaction } from "../test-support/extension-install-transaction.mjs";
 
 if (process.platform !== 'linux') throw new Error('This isolated extension smoke currently requires Linux/Xvfb.');
@@ -317,6 +318,10 @@ try {
   await waitFor(() => fs.existsSync(downloadFile), 'local fixture download completion', 15_000);
   assert.deepEqual(fs.readFileSync(downloadFile), downloadBytes);
 
+  const draftChecks = await exerciseManagedDrafts({ clients:clients.slice(2,4), pipe:controls[1],
+    extensionPage:() => extensionPage(1), waitFor, tabState:()=>tabState(sessions[1]), human:humans[1],
+    display, packageRoot, profile:sessions[1], rawHome, originalIds:owned.slice(2,4) });
+
   // Research recipe: scratch visit closes itself, while a released result page
   // stays available until explicitly closed later. Pre-existing human tabs stay.
   const researchBefore = await tabState(sessions[1]);
@@ -438,7 +443,7 @@ try {
   assert.equal((await tabState(reconnected)).some((tab) => tab.id === humans[0].id && tab.url === url + '/human'), true, 'retiring a native host preserves human tabs');
   await exerciseRealInstallTransaction({ root, rawHome, packageRoot, host, stableHost, token, profileOrder, homes, extensionId });
   console.log(JSON.stringify({ ok: true, chain: 'MCP -> HTTP/WS -> native host -> MV3 -> local fixture', profiles: 2, agents: 4,
-    package: process.env.RAW_TEST_PACKAGE_ROOT ? 'unpacked' : 'checkout', screenshot,
+    package: process.env.RAW_TEST_PACKAGE_ROOT ? 'unpacked' : 'checkout', screenshot, draftChecks,
     recipes: ['research/scratch/release/close', 'form/trusted click/receipt/screenshot/download', 'shared locators/upload/table/container/frame/postcondition', 'scoped pause/observe/resume', 'attributed page download', 'parallel agents/pause/human takeover/resume snapshot'],
     checks: ['hello readiness', 'same-label isolation', 'parallel trusted click/receipt', 'background tab unchanged', 'focus emulation restored', 'private metadata trace', 'foreign-write rejection', 'disconnect survivor', 'paused writes refused', 'human tabs preserved', 'confirmed closure', 'maintenance hold/ACK/reconnect', 'real installer upgrade/rollback'] }));
 } finally {
