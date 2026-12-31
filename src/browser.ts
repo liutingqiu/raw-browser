@@ -2993,7 +2993,12 @@ function stopRuntime(reason?: Error) {
 function ensureRuntime(): Worker {
   if (runtimeWorker) return runtimeWorker;
   const worker = new Worker(new URL(import.meta.url), {
-    execArgv: process.execArgv.filter((arg) => !arg.startsWith("--input-type")),
+    execArgv: import.meta.url.endsWith(".ts")
+      ? process.execArgv.filter((arg) => [
+        "--experimental-strip-types", "--no-experimental-strip-types",
+        "--experimental-transform-types", "--no-warnings",
+      ].includes(arg))
+      : [],
   });
   runtimeWorker = worker;
   worker.unref();

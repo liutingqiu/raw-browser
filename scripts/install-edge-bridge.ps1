@@ -368,9 +368,18 @@ try {
             if (Test-Path -LiteralPath $snapshot.Key) { Remove-Item -LiteralPath $snapshot.Key -Recurse -Force }
           } elseif ($snapshot.HasDefault) {
             New-Item -Path $snapshot.Key -Force | Out-Null
-            (Get-Item -LiteralPath $snapshot.Key).SetValue("", $snapshot.Value, $snapshot.Kind)
+            $subKey = ($snapshot.Key -replace '^HKCU:[/\\]+', '').Replace('/', '\')
+            $reg = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($subKey, $true)
+            if ($null -eq $reg) { throw "cannot open registry key for rollback: $($snapshot.Key)" }
+            try { $reg.SetValue("", $snapshot.Value, $snapshot.Kind) } finally { $reg.Dispose() }
           } else {
-            (Get-Item -LiteralPath $snapshot.Key).DeleteValue("", $false)
+            if (Test-Path -LiteralPath $snapshot.Key) {
+              $subKey = ($snapshot.Key -replace '^HKCU:[/\\]+', '').Replace('/', '\')
+              $reg = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($subKey, $true)
+              if ($null -ne $reg) {
+                try { $reg.DeleteValue("", $false) } finally { $reg.Dispose() }
+              }
+            }
           }
         } catch { $rollbackErrors += $_ }
       }

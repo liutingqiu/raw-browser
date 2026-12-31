@@ -11,8 +11,8 @@ export function runIsolatedPageScript(code, { tabId, methods, timeoutMs, signal,
     const worker = new Worker(new URL("./page-script-worker.mjs", import.meta.url), {
       stdout: true, stderr: true,
       workerData: { code: String(code), tabId, methods: Object.keys(methods), maxLogChars },
-      // User --eval/--input-type flags must not leak into a file-based worker.
-      execArgv: process.execArgv.filter((arg) => !arg.startsWith("--input-type")),
+      // Never leak parent --eval/--input-type or Node 24+/26+ process-only flags into the JS worker.
+      execArgv: [],
     });
     // Keep trusted script writes away from the JSON-RPC transport.
     worker.stdout.resume();
