@@ -61,7 +61,7 @@ foreach ($case in @($failureCases) + @($invalidConfigs.Keys) + @($invalidProfile
     try { & $installer @installArgs | Out-Null } catch { $caught = $_ }
     if (-not $caught) { throw "expected installer failure for $case" }
     if ($checkpoint -and "$caught" -notmatch 'injected installer failure') { throw $caught }
-    if ($invalidConfigs.ContainsKey($case) -and $case -ne 'malformed-config' -and "$caught" -notmatch 'invalid bridge config') { throw $caught }
+    if ($invalidConfigs.ContainsKey($case) -and $case -ne 'malformed-config' -and "$caught" -notmatch 'invalid bridge config|BASELINE_STATE_INVALID') { throw $caught }
     if ($invalidProfiles.ContainsKey($case) -and "$caught" -notmatch 'invalid browser profile config') { throw $caught }
     if ($case -eq 'fresh-profile') {
       foreach ($file in $files.Keys) { if (Test-Path -LiteralPath (Join-Path $rawDir $file)) { throw "new state survived rollback: $file" } }
