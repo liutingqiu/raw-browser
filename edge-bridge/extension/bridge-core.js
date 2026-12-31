@@ -518,6 +518,23 @@
     let controlWrites = Promise.resolve();
     let controlPersistenceFailed = false;
     const CONTROL_OBSERVATION_TTL_MS = 60_000;
+    let draftsEnabled = false;
+    const drafts = root.RawDraftControl?.create({
+      chromeApi,
+      assertLive(c) {
+        if (!draftsEnabled || !clientIsActive(c.client)) throw new Error('DRAFT_CLIENT_RELEASED');
+        assertGeneration(c.generation);
+        assertClientSession(c.tabId,c.client.id);
+        assertControlAllowed(c.tabId,c.client.id);
+      },
+      focusState: tabId => focusEmulation.get(tabId) === true,
+      trackEdit: (c, run) => trackTabEffect(c.tabId,c.client.id,'Raw.managedDraft.prepare',run),
+      command(c, method, params, signal, cleanup = false) {
+        const budget = cleanup ? 1000 : Math.max(1,Math.min(3000,Math.ceil(c.until-root.performance.now())));
+        return sendDebuggerCommand(c.tabId,method,params,budget,c.generation,signal,c.client.id,cleanup,
+          pending => drafts.retain(c, pending));
+      },
+    });
 
     function opaqueControlId() {
       if (!root.crypto?.randomUUID) throw new Error("HANDOFF_UNAVAILABLE: cryptographic random identifiers are unavailable");
@@ -719,6 +736,7 @@
     }
 
     function forgetAttachment(tabId) {
+      drafts?.invalidate(c => c.tabId === tabId, 'DOCUMENT_CHANGED', true);
       attachedTabs.delete(tabId);
       focusEmulation.delete(tabId);
       tabLeases.delete(tabId);
@@ -1026,6 +1044,7 @@
       const id = clientKey(clientId);
       const client = clients.get(id);
       if (!client) return {};
+      drafts?.invalidate(c => c.client === client, 'CLIENT_RELEASED', true);
       clients.delete(id);
       for (const [pauseId, pause] of scopedPauses) if (pause.scope === "client" && pause.clientId === id) scopedPauses.delete(pauseId);
       await Promise.all([...client.leases.values()].map(releaseLease));
@@ -1135,6 +1154,11 @@
       const client = clientFor(payload.clientId);
       if (payload.sessionId) assertClientSession(payload.sessionId, client.id);
       const rawId = payload.tabId ?? payload.targetId ?? payload.sessionId;
+      if (payload.method === 'Raw.managedDraft') {
+        if (!draftsEnabled || !drafts || !root.RawDraftProof || !root.RawDraftLookup || !chromeApi.scripting?.executeScript ||
+            !rawId || !payload.clientId || payload.clientId === 'legacy') throw new Error('CAPABILITY_UNSUPPORTED: managed draft v1 requires an identified live bridge and tab');
+        root.RawDraftContract.validate(payload.params);
+      }
       let tabId;
       if (rawId !== undefined && rawId !== null && rawId !== "") {
         const parsedId = tabIdFrom(rawId);
@@ -1154,6 +1178,14 @@
       throwIfCancelled(signal);
       const generation = debuggerGenerations.get(tabId);
       const method = String(payload.method ?? "");
+      if (method === 'Raw.managedDraft') {
+        return withTabQueue(tabId, () => {
+          if (!draftsEnabled || !clientIsActive(client)) throw new Error('DRAFT_CLIENT_RELEASED');
+          assertGeneration(generation);
+          assertClientSession(tabId,client.id);
+          return drafts.execute(payload.params,{client,tabId,generation},signal);
+        },signal);
+      }
       if (!readonlyCommand(method, payload.params)) assertControlAllowed(tabId, client.id);
       if (pausesFor(tabId, client.id).length || OVERLAY_CAPTURE_METHODS.has(method)) {
         // Keep screenshots / PDFs completely clean: never trigger initial overlay
@@ -1195,11 +1227,15 @@
       return await sendDebuggerCommand(tabId, method, payload.params ?? {}, timeoutMs, generation, signal, client.id);
     }
 
-    async function sendDebuggerCommand(tabId, method, params, timeoutMs, generation = debuggerGenerations.get(tabId), signal, clientId, cleanup = false) {
+    async function sendDebuggerCommand(tabId, method, params, timeoutMs, generation = debuggerGenerations.get(tabId), signal, clientId, cleanup = false, retain) {
       const mutating = !readonlyCommand(method, params);
       if (mutating && !cleanup) assertControlAllowed(tabId, clientId);
       const invoke = () => chromeApi.debugger.sendCommand({ tabId }, method, params);
-      return await debuggerOperation(generation, () => mutating ? trackTabEffect(tabId, clientId, method, invoke) : invoke(), `CDP ${method}`, timeoutMs, signal);
+      return await debuggerOperation(generation, () => {
+        const pending = mutating ? trackTabEffect(tabId, clientId, method, invoke) : invoke();
+        retain?.(pending);
+        return pending;
+      }, `CDP ${method}`, timeoutMs, signal);
     }
 
     async function clickInBackground(tabId, client, params, timeoutMs, generation, signal) {
@@ -1345,6 +1381,7 @@
           // No await before admission closes. Previously dispatched work is
           // reported; queued and later writes see this pause before dispatch.
           scopedPauses.set(pause.id, pause);
+          drafts?.invalidate(c => c.tabId === tabId && (scope === 'tab' || c.client.id === client.id), 'CONTROL_PAUSED');
           effects.controlStateChanged = true;
           let persistence = "memory";
           try { if (scope === "tab" && await saveControls()) persistence = "session"; } catch { persistence = "unconfirmed"; }
@@ -1798,6 +1835,10 @@
       releaseAllClients,
       attachedClientIds,
       controlSnapshot,
+      setDraftAvailability(ready) {
+        draftsEnabled = ready === true;
+        if (!draftsEnabled) drafts?.invalidate(() => true, 'HOST_CHANGED', true);
+      },
       exportControlState: exportedControls,
       setControlPersistence(persist) { persistControls = typeof persist === "function" ? persist : null; },
       restoreControlState(records) {
@@ -1829,6 +1870,7 @@
       },
       noteNavigated(value) {
         const tabId = tabIdFrom(value);
+        drafts?.invalidate(c => c.tabId === tabId, 'DOCUMENT_CHANGED', true);
         navigationRevisions.set(tabId, (navigationRevisions.get(tabId) ?? 0) + 1);
         for (const pause of scopedPauses.values()) if (pause.tabId === tabId) pause.observation = undefined;
         bumpOverlayEpoch(tabId);
