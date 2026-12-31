@@ -126,3 +126,33 @@ test('a late author correction stays separate, pinned to one original and a sing
   writeFileSync(source, JSON.stringify(rows[0]) + '\n' + JSON.stringify(rows[1]) + '\n');
   assert.throws(() => resume('U01', dir));
 });
+
+test('a copied biography or a sealed ending cannot be mistaken for the selected person', t=>{
+  const dir=fixture(t), target=join(dir,'people','U01','life.md');
+  for(const source of [join('people','U02','life.md'),join('sealed','U01.md')]){
+    copyFileSync(join(import.meta.dirname,source),target);
+    assert.throws(()=>resume('U01',dir),/自传/);
+  }
+});
+
+test('a single-person brief cannot be recombined from another history or mutable data',t=>{
+  const dir=fixture(t), d=resume('U01',dir);
+  const alternate=readFileSync(join(import.meta.dirname,'people','U02','life.md'),'utf8');
+  assert.throws(()=>brief({...d,life:alternate}),/单人|自传/);
+  d.memories[0].event='U02-M004';
+  assert.throws(()=>brief(d),/单人|他人/);
+});
+
+test('appending to a redirected character directory cannot create a revision for the wrong person', t=>{
+  const dir=fixture(t), d=resume('U01',dir);
+  d.history=join(dir,'.local','continuity','U02');
+  assert.throws(()=>save(d,change(d)),/单人|目录/);
+  assert.deepEqual(readdirSync(dir),['people']);
+});
+
+test('an orphan correction cannot hide a missing final revision',t=>{
+  const dir=fixture(t), d=resume('U01',dir);
+  save(d,change(d));
+  writeFileSync(join(d.history,'00000002.json.correction'),'{}');
+  assert.throws(()=>resume('U01',dir),/勘误/);
+});

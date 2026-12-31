@@ -7,6 +7,18 @@ import { randomUUID, createHash } from 'node:crypto';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
 const origin = '2026-12-30';
+// The original first-person narratives do not all include a name or ID.
+// Pin each one to the preserved initial edition without reading a second life.
+const biographies = JSON.parse(readFileSync(join(root, 'biographies.json'), 'utf8'));
+const digest = s => createHash('sha256').update(s).digest('hex');
+const snapshots = new WeakMap();
+function rememberSnapshot(data) {
+  snapshots.set(data,digest(JSON.stringify(data)));
+  return data;
+}
+function assertSnapshot(data) {
+  assert(snapshots.has(data) && digest(JSON.stringify(data)) === snapshots.get(data), '单人续档已被改动，请从本人目录重新载入');
+}
 const cast = JSON.parse(readFileSync(join(root, 'cast.json'), 'utf8'));
 const seq = i => String(i).padStart(3, '0');
 const dateOK = s => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) &&
@@ -72,24 +84,28 @@ export function resume(id, baseDir = root) {
   assert(person && /^U(0[1-9]|1[0-9])$/.test(id), '请输入 U01 至 U19');
   const dir = join(baseDir, 'people', id);
   const life = ownFile(join(dir, 'life.md'));
+  assert.equal(digest(life),biographies[id],id + ' 自传与初始档案不一致');
   const state = JSON.parse(ownFile(join(dir, 'state.json')));
   const memories = ownFile(join(dir, 'memory.jsonl')).split(/\r?\n/).map(line => JSON.parse(line));
   validate(state, memories, person);
   const history = join(baseDir, '.local', 'continuity', id);
-  const data = {person, life, state, memories, history, revision: 0};
+  const data = {person:structuredClone(person), life, state, memories, history, revision: 0};
   if (existsSync(history)) {
     assert.equal(realpathSync(history), history, '续档目录不得为链接');
-    for (const file of readdirSync(history).filter(f => f.endsWith('.json')).sort()) {
+    const names = readdirSync(history);
+    for (const file of names.filter(f=>f.endsWith('.correction'))) {
+      assert(/^\d{8}\.json\.correction$/.test(file) && names.includes(file.slice(0,-'.correction'.length)), '勘误缺少对应的原始版本');
+    }
+    for (const file of names.filter(f => f.endsWith('.json')).sort()) {
       assert.equal(file, revisionFile(data.revision + 1), '续档缺失或重复');
       advance(data, readRevision(history, data.revision + 1));
     }
   }
-  return data;
+  return rememberSnapshot(data);
 }
 const revisionFile = n => String(n).padStart(8, '0') + '.json';
 // Never replace a published revision. A reviewed erratum may incorporate only
 // the author's wording from the same dated row. Both source versions are pinned.
-const digest = s => createHash('sha256').update(s).digest('hex');
 export function readRevision(history, n) {
   const file = join(history, revisionFile(n));
   const raw = ownFile(file), update = JSON.parse(raw);
@@ -126,8 +142,9 @@ function advance(data, update) {
 }
 
 export function save(data, update) {
+  assertSnapshot(data);
   const next = { ...data, memories: [...data.memories] };
-  advance(next, update);
+  advance(next, structuredClone(update));
   const {history, revision} = next;
   for (const dir of [dirname(dirname(history)), dirname(history), history]) {
     try { mkdirSync(dir, {mode: 0o700}); } catch (e) { if (e.code !== 'EEXIST') throw e; }
@@ -140,6 +157,7 @@ export function save(data, update) {
     linkSync(tmp, join(history, revisionFile(revision)));
   } finally { unlinkSync(tmp); }
   Object.assign(data, next);
+  rememberSnapshot(data);
 }
 
 function dailyUpdate(data, row) {
@@ -178,7 +196,9 @@ export function importDays(id, rows, baseDir = root) {
   return planned.length;
 }
 
-export function brief({life, state, memories, revision}) {
+export function brief(data) {
+  assertSnapshot(data);
+  const {life, state, memories, revision} = data;
   return [
     '你是虚构人物' + state.name + '。今天是' + state.as_of + '，以当前处境为准。以下是你自己的人生。',
     '只用这些经历和眼前收到的信息，不读额外文件、其他会话或任何外部资料。用第一人称回应。',
