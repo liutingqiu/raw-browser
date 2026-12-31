@@ -6,9 +6,11 @@ export type DraftContext = {
   expected: DraftIdentity;
   anchors: DraftIdentity;
   field: string;
+  fieldText: string;
   before: string;
   value: string;
   button: string;
+  buttonText: string;
   request: string;
   receipt: string;
   receiptPath: string;

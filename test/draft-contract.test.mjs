@@ -36,6 +36,8 @@ test('invalid or ambiguous requests are refused before any browser operation', (
     s => s.anchors.item = 'div', s => s.anchors.subject = s.anchors.tenant, s => s.field = s.button,
     s => s.receiptPath = '//example.org/', s => s.receiptPath = '/../escape/', s => s.receiptPath = '/x?store=',
     s => s.expected.revision = '01', s => s.expected.revision = '9'.repeat(19), s => s.encode = true,
+    s => delete s.buttonText, s => s.buttonText = ' ', s => s.buttonText = 9,
+    s => delete s.fieldText, s => s.fieldText = '', s => s.fieldText = ' label',
     s => s.before = null, s => s.value = 'a'.repeat(5000), s => s.ttlMs = 0, s => s.ttlMs = 60001,
     s => s.ttlMs = NaN, s => s.skipIfSatisfied = 'true', s => s.anchors.record = '#x,button']) {
     const s = spec(); patch(s); assert.throws(() => validate(bind(s)), /DRAFT_/, String(patch));

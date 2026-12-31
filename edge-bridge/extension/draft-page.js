@@ -45,24 +45,26 @@ globalThis.RawDraftPage = function draftPage({ step, spec, watchId, ttlMs, point
     nodes[key] = node;
   }
   const { field, button, request, receipt } = nodes;
-  const operationId = request.innerText.trim();
+  const operationId = request.innerText?.trim();
   if (!/^[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/i.test(operationId) ||
       !(receipt instanceof HTMLAnchorElement) || receipt.href !== spec.origin + spec.receiptPath + operationId ||
       (current && (current.operationId !== operationId || current.url !== location.href))) return fail('REQUEST_CHANGED','mismatch');
   // The v1 adapter expects plain business labels. Check their text fragments,
   // not an empty spot at the centre of a much wider containing block. A
   // nested or obscured source cannot be used as a visible identity claim.
-  const readable = () => [...Object.keys(spec.anchors),'request','receipt'].every(key => {
-    const node = nodes[key];
-    if (node.children.length || !node.textContent?.trim()) return false;
+  const readableText = (node, content = node) => {
     const style = getComputedStyle(node);
     if (!(parseFloat(style.fontSize) > 0) || [style.color,style.webkitTextFillColor].some(v=>v && /^rgba\(.*, 0\)$/.test(v))) return false;
     const range = document.createRange();
-    range.selectNodeContents(node);
+    range.selectNodeContents(content);
     const boxes = Array.from(range.getClientRects());
     return boxes.length > 0 && boxes.every(r => r.width > 0 && r.height > 0 &&
       r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight &&
       document.elementFromPoint(r.x + r.width/2, r.y + r.height/2) === node);
+  };
+  const readable = () => [...Object.keys(spec.anchors),'request','receipt'].every(key => {
+    const node = nodes[key];
+    return !node.children.length && node.textContent?.trim() && readableText(node);
   });
   // Recovery only checks the original business identity and receipt route.
   // The value and revision may have advanced. No handler, input or lease.
@@ -71,6 +73,17 @@ globalThis.RawDraftPage = function draftPage({ step, spec, watchId, ttlMs, point
       !(button instanceof HTMLButtonElement) || button.type !== 'button' || button.matches(':disabled') ||
       field.closest('[aria-disabled="true"]') || button.closest('[aria-disabled="true"]') ||
       (field.maxLength >= 0 && spec.value.length > field.maxLength)) return fail('CONTROL_UNAVAILABLE');
+  // An ID can be reassigned before we ever see a document. Bind the plain
+  // button caption and the one native field label to the requested action.
+  // Refuse indirect or conflicting accessible names in this narrow adapter.
+  const label = field.labels?.length === 1 ? field.labels[0] : null;
+  const named = (node, text) => !node.hasAttribute('aria-labelledby') &&
+    (!node.hasAttribute('aria-label') || node.getAttribute('aria-label').trim() === text);
+  if (!label || label.control !== field || !visible(label) ||
+      Array.from(label.children).some(child => child !== field) || button.children.length) return fail('CONTROL_UNAVAILABLE');
+  if ((current && current.label !== label) || label.innerText.trim() !== spec.fieldText ||
+      button.innerText.trim() !== spec.buttonText || !named(button,spec.buttonText) ||
+      !named(field,spec.fieldText) || !named(label,spec.fieldText)) return fail('CONTROL_CHANGED','mismatch');
   // Only a read-only skip may observe the target in place of the expected
   // prior value. It never issues a writable handle or relaxes prepare.
   const satisfied = step === 'bind' && spec.skipIfSatisfied === true && field.value === spec.value;
@@ -83,7 +96,9 @@ globalThis.RawDraftPage = function draftPage({ step, spec, watchId, ttlMs, point
   };
   const buttonBox = hit(button), fieldBox = hit(field);
   if (!buttonBox || !fieldBox) return fail('TARGET_BLOCKED');
-  if (!readable()) return fail('ANCHOR_OBSCURED');
+  const labelText = Array.from(label.childNodes).filter(child => child.nodeType === Node.TEXT_NODE && child.data.trim());
+  if (!readable() || !readableText(button) || !labelText.length ||
+      !labelText.every(child => readableText(label,child))) return fail('ANCHOR_OBSCURED');
   const changed = (a,b) => Object.keys(a).some(k => a[k] !== b[k]);
   if ((point && changed(point,buttonBox)) || (current &&
       (changed(current.buttonBox,buttonBox) || changed(current.fieldBox,fieldBox)))) return fail('TARGET_MOVED');
@@ -96,7 +111,7 @@ globalThis.RawDraftPage = function draftPage({ step, spec, watchId, ttlMs, point
     const ancestors = new Set([document.scrollingElement].filter(Boolean));
     for (const el of [field,button]) for (let n=el.parentElement;n;n=n.parentElement) ancestors.add(n);
     const scroll = Array.from(ancestors,n=>[n,n.scrollLeft,n.scrollTop]);
-    const watch = { nodes, operationId, url:location.href, until:performance.now()+ttlMs, prepared:false, intervened:false,
+    const watch = { nodes, label, operationId, url:location.href, until:performance.now()+ttlMs, prepared:false, intervened:false,
       scroll, buttonBox, fieldBox, visibility:document.visibilityState };
     // A role can change and change back between requests. Observe only the
     // declared anchors, without collecting intermediate text or identities.
@@ -105,8 +120,10 @@ globalThis.RawDraftPage = function draftPage({ step, spec, watchId, ttlMs, point
       drift.observe(nodes[key],{subtree:true,childList:true,characterData:true,attributeFilter:['id','hidden','aria-hidden']});
     }
     drift.observe(receipt,{attributeFilter:['id','href']});
-    drift.observe(button,{subtree:true,childList:true,characterData:true,attributeFilter:['disabled','id','type','aria-disabled']});
-    drift.observe(field,{attributeFilter:['disabled','id','type','readonly','aria-disabled']});
+    const nameAttributes = ['aria-label','aria-labelledby','aria-hidden','hidden'];
+    drift.observe(label,{subtree:true,childList:true,characterData:true,attributeFilter:['for',...nameAttributes]});
+    drift.observe(button,{subtree:true,childList:true,characterData:true,attributeFilter:['disabled','id','type','aria-disabled',...nameAttributes]});
+    drift.observe(field,{attributeFilter:['disabled','id','type','readonly','aria-disabled',...nameAttributes]});
     const clear = () => {
       controller.abort(); drift.disconnect(); clearTimeout(watch.timer);
       if (watches.get(watchId) === watch) watches.delete(watchId);
@@ -157,7 +174,6 @@ globalThis.RawDraftPage = function draftPage({ step, spec, watchId, ttlMs, point
       return {...sample, activated:true, intervened:current.intervened};
     }
     if (spec.activation !== 'element' && point) {
-      if (button.children.length) return fail('CONTROL_UNAVAILABLE');
       const names = ['pointerdown','mousedown'];
       if (active !== button) names.push('focusin');
       names.push('pointerup','mouseup','click');

@@ -33,6 +33,17 @@ export async function exerciseDraftFaults(h) {
       await evalPage(0,'fixture.flush()'); checkLedger(log,{edits:0});
     }
   });
+  await check('the same record cannot repurpose a draft button or a quantity input',async()=>{
+    for(const expr of ['const a=save,b=post;a.id="post";b.id="save"','quantity.labels[0].firstChild.data="单价"',
+        'save.setAttribute("aria-label","正式入库")','quantity.setAttribute("aria-label","单价")']) {
+      const log=site.scenario();await open(0,log);
+      await evalPage(0,'(()=>{'+expr+';return true;})()');
+      const b=await draft(0,{step:'bind',spec:backgroundSpec(log)});
+      assert.equal(b.identity,'mismatch',expr);assert.equal(b.reason,'CONTROL_CHANGED');
+      assert.equal(b.contextId,undefined);assert.equal(b.outcome,'not_dispatched');
+      assert.equal(log.lookups.length,0);await evalPage(0,'fixture.flush()');checkLedger(log,{edits:0});
+    }
+  });
   await check('an intervention before prepare prevents even an unnecessary receipt request',async()=>{
     const log=site.scenario(); await open(0,log); const id=await bind(0,log);
     await evalPage(0,'document.dispatchEvent(new KeyboardEvent("keydown",{bubbles:true}))');
@@ -46,6 +57,8 @@ export async function exerciseDraftFaults(h) {
       ['role.textContent="supervisor";role.textContent="clerk"','IDENTITY_CHANGED'],
       ['revision.textContent="19"','IDENTITY_CHANGED'],
       ['save.replaceWith(save.cloneNode(true))','NODE_REPLACED'],
+      ['save.setAttribute("aria-label","正式入库");save.removeAttribute("aria-label")','IDENTITY_CHANGED'],
+      ['quantity.labels[0].firstChild.data="单价";quantity.labels[0].firstChild.data="册数"','IDENTITY_CHANGED'],
       ['save.style.marginLeft="14px"','TARGET_MOVED'],
       ['role.style.clipPath="inset(100%)"','ANCHOR_OBSCURED'],
       ['document.body.append(Object.assign(document.createElement("div"),{style:"position:fixed;inset:0"}))','TARGET_BLOCKED'],

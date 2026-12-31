@@ -8,7 +8,7 @@ export const draftSpec = pageUrl => ({
   version: 1, origin: new URL(pageUrl).origin, expected: { ...shop },
   receiptPath: new URL('receipts/', pageUrl).pathname,
   anchors: Object.fromEntries(Object.keys(shop).map(key => [key, '#' + key])),
-  field: '#quantity', before: '12', value: '18', button: '#save',
+  field: '#quantity', fieldText: '册数', before: '12', value: '18', button: '#save', buttonText: '保存草稿',
   request: '#operation', receipt: '#receipt',
 });
 

@@ -21,11 +21,12 @@
     requireValue(exact(input, ['version','step','spec'], input.step === 'reconcile' ? ['relatedOperationId'] : []));
     if (Object.hasOwn(input,'relatedOperationId')) requireValue(typeof input.relatedOperationId === 'string' && uuid.test(input.relatedOperationId));
     const s = input.spec;
-    requireValue(exact(s, ['version','origin','expected','anchors','before','value','receiptPath',...targets], ['ttlMs','skipIfSatisfied','activation']));
+    requireValue(exact(s, ['version','origin','expected','anchors','before','value','receiptPath','fieldText','buttonText',...targets], ['ttlMs','skipIfSatisfied','activation']));
     requireValue(s.version === 1, 'DRAFT_UNSUPPORTED_VERSION');
     requireValue(exact(s.expected, identity) && exact(s.anchors, identity));
     requireValue(identity.every(k => text(s.expected[k]) && s.expected[k].length > 0));
     requireValue(/^(0|[1-9][0-9]{0,14})$/.test(s.expected.revision));
+    requireValue([s.buttonText,s.fieldText].every(value => text(value) && value.length > 0));
     requireValue(text(s.before) && text(s.value) && s.value !== '');
     requireValue(s.activation === undefined || ['pointer','element'].includes(s.activation));
     requireValue(s.skipIfSatisfied === undefined || typeof s.skipIfSatisfied === 'boolean');

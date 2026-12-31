@@ -82,6 +82,27 @@ export async function checkDraftPage({ check, send, sessionId, evaluate, waitFor
         assert.equal(log.inputs.length,0);
       }
     });
+    await check('a reused action ID cannot post stock or target a different field under the same record',async()=>{
+      for (const expr of [
+        'const draft=save, stock=post; draft.id="post";stock.id="save"',
+        'save.setAttribute("aria-label","正式入库")',
+        'quantity.labels[0].firstChild.data="单价"',
+        'quantity.setAttribute("aria-label","单价")',
+        'save.style.color="transparent"',
+      ]) {
+        const {run,log}=await load();
+        await evaluate('(()=>{'+expr+'})()');
+        const bound=await run('bind');
+        // If admission regresses, let this synthetic site expose the actual
+        // wrong action. Even rejected formal-post attempts count as failures.
+        if(bound.ok && (await run('prepare')).ok) await run('activate',{point:bound.point});
+        await evaluate('fixture.flush()');
+        assert.equal(log.postings.length,0,expr);
+        assert.equal(log.attempts.length,0,expr);
+        assert.equal(log.inputs.length,0,expr);
+        assert.equal(bound.ok,false,expr);
+      }
+    });
     await check('an explicitly skipped target reports the current value without relaxing the write precondition',async()=>{
       const {run,spec,log}=await load();
       await evaluate('quantity.value="18"');

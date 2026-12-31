@@ -26,7 +26,7 @@ globalThis.RawDraftPending = function draftPending(storage) {
     const s = c.spec;
     [c.resource, c.intent] = await Promise.all([
       digest(c.key),
-      digest(JSON.stringify([s.origin, s.receiptPath, s.before, s.value, s.activation ?? 'pointer', s.field, s.button, s.request, s.receipt,
+      digest(JSON.stringify([s.origin, s.receiptPath, s.before, s.value, s.activation ?? 'pointer', s.field, s.fieldText, s.button, s.buttonText, s.request, s.receipt,
         ...RawDraftContract.identity.map(k => [s.anchors[k], s.expected[k]])])),
     ]);
   }
