@@ -12,7 +12,7 @@ function fixture(hooks = {}) {
   let now = 21;
   const actions = [];
   const ctx = vm.createContext({URL, crypto:webcrypto, performance:{ now:() => now }, setTimeout, clearTimeout});
-  for (const file of ['draft-contract','draft-page','draft-control','bridge-core']) {
+  for (const file of ['draft-contract','draft-page','draft-proof','draft-control','bridge-core']) {
     vm.runInContext(fs.readFileSync(new URL('../edge-bridge/extension/' + file + '.js',import.meta.url),'utf8'),ctx);
   }
   const site = new Map();
@@ -20,8 +20,6 @@ function fixture(hooks = {}) {
     if (!site.has(tab)) site.set(tab,{ documentId:'doc-'+tab, operationId:webcrypto.randomUUID(), point:{x:55,y:22,width:31,height:19} });
     return site.get(tab);
   };
-  ctx.RawDraftLookup = function lookup() {};
-  ctx.RawDraftProof = { classify: () => ({outcome:'unknown',level:'E0',reason:'RECEIPT_MISSING'}) };
   const chrome = {
     tabs:{ get: async id => ({id, url:'http://127.0.0.1:9200/draft/a/', active:false}) },
     debugger:{ attach:async () => {}, detach:async () => {}, sendCommand:async ({tabId},method,params) => {
@@ -182,4 +180,45 @@ test('the same site operation cannot be repeated under a new context, even after
   assert.equal((await w.first.step(other.contextId,'prepare')).reason,'REQUEST_SPENT');
   assert.deepEqual(w.inputs(),['mousePressed','mouseReleased']);
   await w.bridge.releaseAllClients();
+});
+
+
+test('a late correlated receipt can amend unknown, unrelated and contradictory observations never infer success',async () => {
+  let status = 'absent';
+  const w = fixture({script:async (step,model) => {
+    if (step!=='lookup' || status==='absent') return;
+    const reject = status === 'rejected';
+    return {state:'found',receipt:{...spec().expected,operationId:model.operationId,value:'18',previousRevision:'18',
+      revision:reject?'18':'19',status:reject?'rejected':'applied',applied:!reject,
+      ...(status==='other'?{tenant:'unrelated'}:{})}};
+  }});
+  const id = await prepared(w.first);
+  const first = await w.first.step(id,'commit');
+  assert.equal(first.outcome,'unknown');
+  status='other';
+  assert.equal((await w.first.step(id,'verify')).reason,'RECEIPT_MISMATCH');
+  status='applied';
+  const receipt=await w.first.step(id,'verify');
+  assert.equal(receipt.outcome,'confirmed_applied');
+  assert.equal(receipt.verification.level,'E3');
+  assert.deepEqual(receipt.events.slice(0,first.events.length),first.events);
+  status='absent';
+  assert.equal((await w.first.step(id,'verify')).outcome,'confirmed_applied');
+  status='rejected';
+  assert.equal((await w.first.step(id,'verify')).reason,'CONFLICTING_PROOF');
+  status='applied';
+  assert.equal((await w.first.step(id,'verify')).outcome,'unknown');
+  assert.deepEqual(w.inputs(),['mousePressed','mouseReleased']);
+  await w.first.step(id,'release');
+});
+
+test('an explicit opt-in can skip an already satisfied draft without making an extra click',async () => {
+  const w=fixture({script:async (step,model) => step==='bind' ? {...model, ok:true,identity:'matched',preExisting:true} : undefined});
+  const s=spec(); s.skipIfSatisfied=true; s.before=s.value;
+  const result=await w.first.bind(s);
+  assert.equal(result.alreadySatisfied,true);
+  assert.equal(result.dispatch,'not_dispatched');
+  assert.equal(result.verification.preExisting,true);
+  assert.equal(result.contextId,undefined);
+  assert.deepEqual(w.inputs(),[]);
 });
