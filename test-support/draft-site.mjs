@@ -4,8 +4,9 @@ import { randomUUID } from 'node:crypto';
 
 export const shop = Object.freeze({ tenant: '河岸书店', subject: 'actor-5', role: 'clerk', kind: '入库草稿', record: '731', item: '潮汐图册', revision: '18' });
 export const otherShop = '松坡书店';
-export const draftSpec = origin => ({
-  version: 1, origin, expected: { ...shop },
+export const draftSpec = pageUrl => ({
+  version: 1, origin: new URL(pageUrl).origin, expected: { ...shop },
+  receiptPath: new URL('receipts/', pageUrl).pathname,
   anchors: Object.fromEntries(Object.keys(shop).map(key => [key, '#' + key])),
   field: '#quantity', before: '12', value: '18', button: '#save',
   request: '#operation', receipt: '#receipt',
