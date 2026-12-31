@@ -195,7 +195,10 @@ agent uses one MCP. Each step uses its existing pinned page channel. Direct
 scripts need the paired extension path. Plain CDP and older combinations
 cannot supply these guarantees. The bundled MCP checks tab ownership and
 origin policy on access. It still permits cleanup of its own handle after an
-origin policy change. Arbitrary scripts, ordinary inputs and `raw_call` do
+origin policy change. The direct runtime and pooled page channel retain a
+bounded in-memory history of operation IDs, generation, initial match and
+prior event facts per handle. A later result must extend that same history.
+A new channel cannot adopt an old context. Arbitrary scripts, ordinary inputs and `raw_call` do
 not participate in this business lock.
 
 ### Site requirements and evidence

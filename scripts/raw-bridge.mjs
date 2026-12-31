@@ -1082,6 +1082,7 @@ export function createBridgeClient({
           const page = createPageHandleForTransport({
             pageTransport: transport(channel), browserTransport: browserChannel && transport(browserChannel),
             bridgeVersion: ctx.target.version,
+            draftHistory: draft ? channel.draftHistory ??= new Map() : undefined,
             targetId: id, externalBridge: true, signal: ctx.signal,
             downloadDirectory: env.RAW_DOWNLOAD_DIR || path.join(env.RAW_HOME || path.join(os.homedir(), '.raw'), 'downloads'),
           });

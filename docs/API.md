@@ -485,7 +485,7 @@ See [recovery and evidence limits](RELIABILITY.md#managed-draft-recovery).
 
 The full runtime exports `describeDraftEvents({ operationId, epoch }, events)`
 for passive consumers. It returns an immutable summary with sequence coverage,
-gap, active, yielded, released, reconciling, dispatch and outcome facts. It
+gap, active, prepared, yielded, released, reconciling, dispatch and outcome facts. It
 accepts no page handle and cannot issue a command. Do not publish the spec,
 context handle, original page data or underlying site receipts with events.
 

@@ -149,10 +149,11 @@ test('a new origin denial blocks prepare and commit even after the original mana
     const client=w.client, state=w.bridges[0].state;
     state.version={'Raw-Extension-Protocol':'1','Raw-Capabilities':['client-lifecycle-v1','managed-draft-v1']};
     const epoch=crypto.randomUUID(),operationId=crypto.randomUUID(),contextId=crypto.randomUUID();
+    const expiresAt=Date.now()+30000;
     state.draft=({step})=>({version:1,operationId,epoch,identity:'matched',draft:'untouched',
       ...(step==='release'?{control:'released',cleanup:'confirmed'}:{contextId,control:'observing',cleanup:'active'}),
       dispatch:'not_dispatched',outcome:'not_dispatched',verification:{level:'E1',required:'E3',preExisting:false},
-      events:(step==='release'?['proposed','bound','released']:['proposed','bound']).map((phase,i)=>({phase,seq:i+1,elapsedMs:i,operationId,epoch}))});
+      events:(step==='release'?['proposed','bound','released']:['proposed','bound']).map((phase,i)=>({phase,seq:i+1,elapsedMs:i,operationId,epoch,...(i?{}:{ttlMs:30000,expiresAt})}))});
     const spec=(await import('../test-support/draft-site.mjs')).draftSpec('https://profile-a.test/draft/one/');
     const run=request=>client.tool('raw_run',{code:'return await page.managedDraft('+JSON.stringify(request)+')'});
     assert.equal((await client.tool('raw_claim',{label:'worker',tabId:'1'})).isError,false);

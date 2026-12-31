@@ -62,3 +62,17 @@ test('an unrelated or missing observation cannot be used to confirm, an explicit
   const refused=events.map(e=>e.phase==='confirmed'?{...e,outcome:'confirmed_not_applied'}:e);
   assert.equal(describe(refused).outcome,'confirmed_not_applied');
 });
+
+test('expiry and gaps cannot create a new confirmation or reuse a detached observation',()=>{
+  const timed=events.map(e=>e.phase==='proposed'?{...e,ttlMs:4,expiresAt:1004}:e);
+  const split=[...events.slice(0,7),{...events[4],seq:8,elapsedMs:6},
+    ...events.slice(7).map(e=>({...e,seq:e.seq+1}))];
+  for (const bad of [timed,split,events.map(e=>e.phase==='yielded'?{...e,phase:'expired'}:e),
+    events.map(e=>e.phase==='observed'?{...e,outcome:'confirmed_applied'}:e),
+    events.map(e=>e.phase==='accepted'?{...e,level:'E3'}:e)]) {
+    const facts=describe(bad);
+    assert.equal(facts.outcome,'unknown');assert.equal(facts.gap,true);assert.equal(facts.active,false);
+  }
+  const old=[...events.slice(0,-1),{...events.at(-1),phase:'expired'}];
+  assert.equal(describe(old).outcome,'confirmed_applied');
+});

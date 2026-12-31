@@ -13,7 +13,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { isMainThread, parentPort, Worker } from "node:worker_threads";
-import { describeDraftEvents, type DraftRequest, type DraftResult } from './managed-draft.ts';
+import { recordDraftResult, type DraftHistory, type DraftRequest, type DraftResult } from './managed-draft.ts';
 export { describeDraftEvents, type DraftRequest, type DraftResult, type DraftContext } from './managed-draft.ts';
 import { hasManagedDraft, resolveBridgeConfig, validateBridgeTarget, type BridgeTarget, type BridgeVersion } from "../scripts/raw-bridge.mjs";
 import { truncate } from "./util.ts";
@@ -36,6 +36,7 @@ export function createPageHandleForTransport(options: {
   downloadDirectory?: string;
   externalBridge?: boolean;
   bridgeVersion?: BridgeVersion;
+  draftHistory?: DraftHistory;
   signal?: AbortSignal;
 }): PageHandle {
   return new PageHandle(options.pageTransport, 'ws://127.0.0.1/devtools/page/' + encodeURIComponent(options.targetId),
@@ -45,6 +46,7 @@ export function createPageHandleForTransport(options: {
       injected: true,
       externalBridge: options.externalBridge ?? true,
       bridgeVersion: options.bridgeVersion,
+      draftHistory: options.draftHistory,
       signal: options.signal,
     });
 }
@@ -757,7 +759,7 @@ export type Expectation = { type: "text"; selector?: Locator; text: string; exac
   | ({ type: "download" } & DownloadOptions);
 export type ActionReceipt = { actionAccepted: boolean | null; conditionMatched: boolean; unknown: boolean; evidence: unknown; error?: { code: string; message: string } };
 
-type PageOptions = { bridgeVersion?: BridgeVersion; browserTransport?: PageTransport; downloadDirectory?: string; injected?: boolean; externalBridge?: boolean; signal?: AbortSignal };
+type PageOptions = { bridgeVersion?: BridgeVersion; draftHistory?: DraftHistory; browserTransport?: PageTransport; downloadDirectory?: string; injected?: boolean; externalBridge?: boolean; signal?: AbortSignal };
 
 function matching(value: string, pattern?: string | RegExp): boolean {
   if (pattern === undefined) return true;
@@ -1095,6 +1097,7 @@ function describeDragTarget(target: DragTarget): string {
 export class PageHandle {
   private cdp: PageTransport;
   private readonly sourceTransport: PageTransport;
+  private readonly draftHistory: DraftHistory;
   private readonly options: PageOptions;
   private readonly operationScope = new AsyncLocalStorage<{ deadline: number; controller: AbortController }>();
   private injectedDownloads: Map<string, DownloadRecord> | null = null;
@@ -1117,6 +1120,7 @@ export class PageHandle {
   constructor(cdp: PageTransport, wsUrl: string, knownTargetIds: Set<string>, options: PageOptions = {}) {
     this.options = options;
     this.sourceTransport = cdp;
+    this.draftHistory = options.draftHistory ?? new Map();
     this.cdp = {
       on: (event, listener) => cdp.on(event, listener),
       close: () => cdp.close?.(),
@@ -2205,39 +2209,15 @@ export class PageHandle {
     if (this.options.externalBridge === false || !hasManagedDraft(version)) {
       throw bridgeTargetError('CAPABILITY_UNSUPPORTED','managed draft v1 requires a ready extension, profile and host epoch');
     }
+    const now = performance.now();
+    for (const [id, record] of this.draftHistory) if (record.until <= now) this.draftHistory.delete(id);
+    if ('contextId' in request && !this.draftHistory.has(request.contextId)) {
+      throw bridgeTargetError('DRAFT_CONTEXT_INVALID','observe the selected page again on this channel');
+    }
     const result = await this.cdp.send('Raw.managedDraft', request) as DraftResult;
-    const invalid = () => bridgeTargetError('DRAFT_INVALID_RESULT','unrecognized draft response. Inspect before any further action');
-    if (result?.version !== 1 || !Array.isArray(result.events) || typeof result.operationId !== 'string' || !result.operationId ||
-        typeof result.epoch !== 'string' || !result.epoch || !['matched','unknown','ambiguous','mismatch'].includes(result.identity) ||
-        !['untouched','prepared','uncertain'].includes(result.draft) || !['observing','ready','blocked','yielded','released'].includes(result.control) ||
-        !['not_required','active','confirmed','unconfirmed'].includes(result.cleanup) ||
-        !['not_dispatched','possibly_dispatched','accepted'].includes(result.dispatch) ||
-        !['E0','E1','E2','E3'].includes(result.verification?.level) || result.verification?.required !== 'E3' ||
-        typeof result.verification.preExisting !== 'boolean' ||
-        ('contextId' in request && result.contextId !== undefined && result.contextId !== request.contextId)) throw invalid();
-    // The passive projector tolerates mixed streams. A single RPC response
-    // must describe exactly one operation, including a recovery's parent.
-    if (result.events.length > 48 || result.events.some(e => !e || e.operationId !== result.operationId || e.epoch !== result.epoch ||
-        Object.keys(e).some(key => !['operationId','epoch','phase','seq','elapsedMs','reason','level','outcome','ttlMs','expiresAt'].includes(key)) ||
-        (e.reason !== undefined && (typeof e.reason !== 'string' || !/^[A-Z_0-9]{1,64}$/.test(e.reason))))) throw invalid();
-    const facts = describeDraftEvents(result,result.events);
-    if (request.step === 'reconcile') {
-      if (result.contextId !== undefined || result.draft !== 'untouched' ||
-          facts.reconciling !== (typeof result.relatedOperationId === 'string' && !!result.relatedOperationId) ||
-          (facts.reconciling && request.relatedOperationId && result.relatedOperationId !== request.relatedOperationId) ||
-          (result.dispatch !== 'not_dispatched' && (!facts.reconciling || result.dispatch !== 'possibly_dispatched'))) throw invalid();
-    } else if (facts.reconciling || result.relatedOperationId !== undefined ||
-        (request.step === 'bind' && result.draft !== 'untouched') ||
-        (['bind','prepare'].includes(request.step) && result.dispatch !== 'not_dispatched')) throw invalid();
-    if (result.verification.level === 'E3' && result.identity !== 'matched') throw invalid();
-    if ((result.control === 'ready' && (!facts.active || result.identity !== 'matched' || result.draft !== 'prepared' ||
-          result.cleanup !== 'active' || !result.contextId)) ||
-        (result.control === 'released' && (!facts.released || result.contextId !== undefined ||
-          !['confirmed','not_required'].includes(result.cleanup))) ||
-        (result.cleanup === 'active' && !result.contextId) ||
-        (result.control === 'yielded' && !facts.yielded) ||
-        facts.outcome !== result.outcome || (!facts.gap && facts.dispatch !== result.dispatch) ||
-        result.outcome.startsWith('confirmed_') !== (result.verification.level === 'E3')) throw invalid();
+    if (!recordDraftResult(request,result,this.draftHistory)) {
+      throw bridgeTargetError('DRAFT_INVALID_RESULT','unrecognized draft response. Inspect before any further action');
+    }
     return result;
   }
 

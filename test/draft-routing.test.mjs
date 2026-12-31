@@ -23,7 +23,7 @@ export function boundDraft() {
   const operationId = randomUUID(), epoch = randomUUID();
   return {version:1,operationId,epoch,contextId:randomUUID(),cleanup:'active',control:'observing',identity:'matched',draft:'untouched',
     dispatch:'not_dispatched',outcome:'not_dispatched',verification:{level:'E1',required:'E3',preExisting:false},
-    events:['proposed','bound'].map((phase,index)=>({phase,seq:index+1,operationId,epoch,elapsedMs:index}))};
+    events:['proposed','bound'].map((phase,index)=>({phase,seq:index+1,operationId,epoch,elapsedMs:index,...(index?{}:{ttlMs:30000,expiresAt:Date.now()+30000})}))};
 }
 
 test('missing capability, handshake, profile or epoch cannot open a draft socket',async t=>{
@@ -48,8 +48,10 @@ test('the pinned page channel carries all calls without an extra browser channel
   const {state,run} = await fixture(t);
   state.version = version;
   const receipt = boundDraft();
-  state.draft = () => receipt;
-  for (let i=0;i<2;i++) assert.deepEqual((await run()).value,receipt);
+  for (const current of [receipt,boundDraft()]) {
+    state.draft = () => current;
+    assert.deepEqual((await run()).value,current);
+  }
   assert.deepEqual(state.channels,['/devtools/page/1']);
   assert.deepEqual(state.calls.filter(c=>c.method==='Raw.managedDraft').map(c=>c.params),[bind,bind]);
   state.version = {};
@@ -75,15 +77,17 @@ test('non-pooled transports and plain CDP have no draft capability, legacy perfo
 test('cancellation during commit is forwarded on the same channel and never retried',async t=>{
   const {state,run} = await fixture(t);
   state.version = version;
+  const b=boundDraft();state.draft=()=>b;
+  assert.equal((await run()).ok,true);
   const abort = new AbortController();
   state.responseDelay = message => {
     if (message.method!=='Raw.managedDraft') return 0;
     abort.abort(); return 150;
   };
-  const r = await run({version:1,step:'commit',contextId:randomUUID()},{signal:abort.signal});
+  const r = await run({version:1,step:'commit',contextId:b.contextId},{signal:abort.signal});
   assert.equal(r.ok,false); assert.match(r.value.error,/cancelled/i);
   for(let i=0;i<100&&!state.calls.some(c=>c.method==='Raw.cancelRequest');i++) await new Promise(resolve=>setTimeout(resolve,5));
-  assert.deepEqual(state.calls.filter(c=>c.method?.startsWith('Raw.')).map(c=>c.method),['Raw.managedDraft','Raw.cancelRequest']);
+  assert.deepEqual(state.calls.filter(c=>c.method?.startsWith('Raw.')).map(c=>c.method),['Raw.managedDraft','Raw.managedDraft','Raw.cancelRequest']);
   assert.deepEqual(state.channels,['/devtools/page/1']);
 });
 
@@ -123,7 +127,7 @@ test('the runtime rejects confirmation for a different operation, a non-writing 
   state.version=version;
   const b=boundDraft(), old=randomUUID(), requested=randomUUID();
   const events=['proposed','reconciling','observed','confirmed','released'].map((phase,i)=>({
-    phase,seq:i+1,elapsedMs:i,operationId:b.operationId,epoch:b.epoch,
+    phase,seq:i+1,elapsedMs:i,operationId:b.operationId,epoch:b.epoch,...(i?{}:{ttlMs:30000,expiresAt:Date.now()+30000}),
     ...(phase==='confirmed'?{outcome:'confirmed_applied',level:'E3'}:{}),
     ...(phase==='observed'?{level:'E3'}:{}),
   }));
@@ -140,4 +144,39 @@ test('the runtime rejects confirmation for a different operation, a non-writing 
   }
   state.draft=()=>({...report,relatedOperationId:requested});
   assert.equal((await run(query)).value.outcome,'confirmed_applied');
+});
+
+for (const route of ['pooled','direct']) test(route+' draft steps must extend the original binding and cannot take credit for another coherent receipt',async t=>{
+  const {state,run}=await fixture(t);state.version=version;
+  const page=createPageHandleForTransport({targetId:'1',bridgeVersion:{...version,'Raw-Ready':true,'Raw-Profile-Id':'profile-a',
+    'Raw-Bridge-Epoch':state.epoch,'Raw-Extension-Version':'test'},pageTransport:{on:()=>()=>{},send:async()=>structuredClone(state.draft())}});
+  const call=async request=>{
+    if(route==='pooled')return run(request);
+    try{return {ok:true,value:await page.managedDraft(request)};}catch(error){return {ok:false,value:{code:error.code}};}
+  };
+  const b=boundDraft();state.draft=()=>b;
+  assert.equal((await call(bind)).ok,true);
+  const ready={...b,control:'ready',draft:'prepared',events:[...b.events,{...b.events[1],phase:'prepared',seq:3,elapsedMs:2}]};
+  const request=step=>({version:1,step,contextId:b.contextId});
+  state.draft=()=>ready;
+  assert.equal((await call(request('prepare'))).ok,true);
+  const receipt={...ready,control:'observing',dispatch:'accepted',outcome:'confirmed_applied',cleanup:'confirmed',
+    verification:{...b.verification,level:'E3'},events:[...ready.events,...['attempted','accepted','observed','confirmed'].map((phase,i)=>({
+      operationId:b.operationId,epoch:b.epoch,phase,seq:i+4,elapsedMs:i+3,...(i>=2?{level:'E3'}:{}),...(i===3?{outcome:'confirmed_applied'}:{}),
+    }))]};
+  for(const field of ['epoch','operationId']){
+    const other=randomUUID();state.draft=()=>({...receipt,[field]:other,events:receipt.events.map(e=>({...e,[field]:other}))});
+    assert.equal((await call(request('commit'))).value.code,'DRAFT_INVALID_RESULT',field);
+  }
+  for(const fake of [{...receipt,events:receipt.events.map(e=>e.seq===3?{...e,elapsedMs:3}:e)},
+    {...receipt,verification:{...receipt.verification,preExisting:true}}, {...receipt,contextId:undefined},
+    {...receipt,alreadySatisfied:true}, {...receipt,reason:'should never include an arbitrary detail'},
+    {...receipt,extra:'undocumented payload'}, {...receipt,verification:{...receipt.verification,extra:'undocumented payload'}}]) {
+    state.draft=()=>fake;assert.equal((await call(request('commit'))).value.code,'DRAFT_INVALID_RESULT');
+  }
+  state.draft=()=>receipt;assert.equal((await call(request('commit'))).value.outcome,'confirmed_applied');
+  state.draft=()=>ready;assert.equal((await call(request('verify'))).value.code,'DRAFT_INVALID_RESULT');
+  const released={...receipt,contextId:undefined,control:'released',events:[...receipt.events,{...b.events[1],seq:8,elapsedMs:7,phase:'released'}]};
+  state.draft=()=>released;assert.equal((await call(request('release'))).value.control,'released');
+  state.draft=()=>receipt;assert.equal((await call(request('commit'))).value.code,'DRAFT_CONTEXT_INVALID');
 });
