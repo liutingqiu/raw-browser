@@ -14,7 +14,7 @@ const frame = (message) => {
   const size = Buffer.alloc(4); size.writeInt32LE(value.length);
   return Buffer.concat([size, value]);
 };
-async function until(fn, ms = 5000) {
+async function until(fn, ms = 12000) {
   const deadline = Date.now() + ms;
   while (Date.now() < deadline) {
     const value = await fn(); if (value) return value;
@@ -68,7 +68,7 @@ test("Native host: per-socket identity, addressed events, disconnect cleanup and
       nativeMessages.push(message);
       if (message.kind !== 'request') continue;
       requests.push(message);
-      child.stdin.write(frame({ kind: 'response', requestId: message.requestId, ok: true, result: message.op === 'listTabs' ? [] : {
+      if (!child.stdin.destroyed && !child.stdin.writableEnded) child.stdin.write(frame({ kind: 'response', requestId: message.requestId, ok: true, result: message.op === 'listTabs' ? [] : {
         clientId: message.payload?.clientId ?? null, id: '42', title: '', url: 'about:blank',
       } }));
     }

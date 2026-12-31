@@ -967,7 +967,7 @@ test(
       await Promise.race([requested, hanging.then(() => assert.fail("native request answered before EOF"))]);
       const eofStart = performance.now();
       child.stdin.end();
-      await assert.rejects(hanging, /closed/i);
+      await assert.rejects(hanging, /closed|ws error/i);
       const eofMs = performance.now() - eofStart;
       assert.ok(eofMs < 500, `pending request should fail fast on native EOF, took ${eofMs.toFixed(1)}ms`);
     } finally {

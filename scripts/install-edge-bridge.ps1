@@ -306,7 +306,7 @@ try {
     Install-Checkpoint "manifests"
     Assert-ActivationWindow
     foreach ($key in $keys) {
-      New-Item -Path $key -Force | Out-Null
+      if (-not (Test-Path -LiteralPath $key)) { New-Item -Path $key -Force | Out-Null }
       Set-Item -Path $key -Value $(if ($key -eq $edgeKey) { $edgeManifestPath } else { $chromeManifestPath })
     }
     Install-Checkpoint "registration"

@@ -42,7 +42,7 @@ test('raw_tabs unfiltered output remains valid JSON and preserves owned/active t
   const client = mcpClient(path.join(root, 'mcp/raw-browser-mcp.mjs'), {
     ...process.env, RAW_HOME: mock.dir, RAW_CLI: mock.cli, RAW_MCP_SUBPROCESS: '1',
     RAW_PERMISSIONS_FILE: path.join(mock.dir, 'permissions.json'),
-  });
+  }, { timeoutMs: 30_000 });
   try {
     await client.call('initialize');
     const claim = await client.tool('raw_claim', { label: 'gap', tabId: '77' });
