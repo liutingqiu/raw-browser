@@ -12,6 +12,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { checkDraftPage } from '../test-support/draft-page-checks.mjs';
 
 if (process.platform !== 'linux') throw new Error('This isolated acceptance currently requires Linux.');
 const helpers = fs.readFileSync(new URL('../src/page-helpers.js', import.meta.url), 'utf8');
@@ -186,6 +187,7 @@ try {
     await evaluate(helpers); await evaluate('window.__mai.snapshotData()');
     await assert.rejects(evaluate('window.__mai.find(' + JSON.stringify(old) + ')'), /SNAPSHOT_STALE/);
   });
+  await checkDraftPage({check, send, sessionId, evaluate, waitFor});
   await send('Target.closeTarget', { targetId });
   console.log(JSON.stringify({ platform: process.platform, transport: 'real-chrome-cdp-pipe', passed: checks.length, checks }, null, 2));
 } catch (error) {

@@ -1,0 +1,82 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { draftSite, draftSpec } from './draft-site.mjs';
+
+export async function checkDraftPage({ check, send, sessionId, evaluate, waitFor }) {
+  const site = await draftSite();
+  const source = fs.readFileSync(new URL('../edge-bridge/extension/draft-page.js',import.meta.url),'utf8');
+  async function load() {
+    const log = site.scenario();
+    await send('Page.navigate', {url: log.url}, sessionId);
+    await waitFor(() => evaluate('location.href===' + JSON.stringify(log.url) + ' && document.readyState==="complete"'), 'draft fixture');
+    const { frameTree } = await send('Page.getFrameTree', {}, sessionId);
+    const { executionContextId } = await send('Page.createIsolatedWorld', { frameId:frameTree.frame.id, worldName:'raw-draft-test' }, sessionId);
+    const isolated = async expression => {
+      const result = await send('Runtime.evaluate', { expression, contextId:executionContextId, returnByValue:true, awaitPromise:true }, sessionId);
+      if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? 'isolated script failed');
+      return result.result.value;
+    };
+    await isolated(source);
+    const spec = draftSpec(log.url);
+    const run = (step, overrides = {}) => isolated('RawDraftPage(' + JSON.stringify({step, spec, watchId:'test', ttlMs:5000, ...overrides}) + ')');
+    return { log, run, spec, isolated };
+  }
+  try {
+    await check('binding is read-only, isolated and refuses missing or duplicate business anchors', async () => {
+      const { log, run } = await load();
+      const before = await evaluate('[document.body.innerHTML, document.activeElement.tagName, scrollY]');
+      const bound = await run('bind');
+      assert.equal(bound.identity, 'matched');
+      assert.deepEqual(await evaluate('[document.body.innerHTML, document.activeElement.tagName, scrollY]'),before);
+      assert.equal(await evaluate('typeof globalThis.__rawDraftWatches'), 'undefined');
+      assert.equal(log.inputs.length,0);
+      await run('clear');
+      await evaluate('document.body.append(document.querySelector("#tenant").cloneNode(true))');
+      assert.equal((await run('bind')).identity, 'ambiguous');
+      await evaluate('document.querySelectorAll("#tenant").forEach(n=>n.remove())');
+      assert.equal((await run('bind')).identity,'unknown');
+    });
+    await check('same-document site, actor, role, version, and cross-origin receipt drift block new input', async () => {
+      for (const expr of ['fixture.switchShop()', 'subject.textContent="other"', 'role.textContent="other"',
+        'revision.textContent="20"', 'receipt.href="https://example.invalid/"', 'quantity.value="27"',
+        'save.replaceWith(save.cloneNode(true))','operation.textContent=crypto.randomUUID()',
+        'document.querySelector("#tenant").style.opacity="0"']) {
+        const { log, run } = await load();
+        const bound = await run('bind');
+        assert.equal(bound.identity,'matched');
+        await evaluate(expr);
+        const sample = await run('prepare');
+        assert.equal(sample.ok,false,expr);
+        await evaluate('fixture.flush()');
+        assert.equal(log.inputs.length,0,expr);
+        assert.equal(log.attempts.length,0,expr);
+      }
+    });
+    await check('one controlled field edit, competing user input wins, cleanup is idempotent',async () => {
+      const { run, log, isolated } = await load();
+      await run('bind');
+      assert.equal((await run('prepare')).ok,true);
+      assert.equal((await run('prepare')).ok,false);
+      assert.equal(await evaluate('quantity.value'),'18');
+      await evaluate('fixture.edit()');
+      assert.equal((await run('inspect')).reason, 'HUMAN_INTERVENTION');
+      assert.equal((await evaluate('fixture.flush()')).value, '27');
+      assert.equal(log.attempts.length,0);
+      assert.equal(log.inputs.length,2);
+      await run('clear'); await run('clear');
+      assert.equal(await isolated('globalThis.__rawDraftWatches.size'),0);
+    });
+    await check('ambiguous input, composition, touch, scroll, selection, and overlays prevent a save', async () => {
+      for (const action of ['keydown','compositionstart','touchstart','pointerdown','beforeinput','selectionchange','wheel','overlay']) {
+        const {run} = await load();
+        await run('bind'); assert.equal((await run('prepare')).ok, true);
+        assert.equal((await run('inspect')).ok, true);
+        await evaluate(action === 'overlay' ? 'document.body.insertAdjacentHTML("beforeend",\'<div style="position:fixed;inset:0;opacity:0"></div>\')' :
+          'document.dispatchEvent(new Event(' + JSON.stringify(action) + ', {bubbles:true}))');
+        const result = await run('inspect');
+        assert.equal(result.ok,false,action);
+        assert.equal(result.reason,action === 'overlay' ? 'TARGET_BLOCKED' : 'HUMAN_INTERVENTION');
+      }
+    });
+  } finally { await site.close(); }
+}
