@@ -122,6 +122,15 @@ async function stop(child) {
   }
 }
 async function runAcceptance() {
+  // The same nominal version can describe several local builds. Identify
+  // the actual input bytes for each isolated run without logging any paths.
+  const digest = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  console.log('Draft build',JSON.stringify({
+    distribution:process.env.RAW_TEST_PACKAGE_ROOT ? 'unpacked' : 'checkout',
+    runtime:digest(path.join(packageRoot,'dist/managed-draft.js')),
+    extension:digest(path.join(extension,'bridge-core.js')),
+    host:digest(stableHost),
+  }));
   const launchedAt = performance.now();
   displayServer = spawn(process.env.RAW_TEST_XVFB || 'Xvfb', ['-displayfd', '3', '-screen', '0', '1280x900x24', '-nolisten', 'tcp'],
     { detached: true, stdio: ['ignore', 'ignore', 'pipe', 'pipe'] });

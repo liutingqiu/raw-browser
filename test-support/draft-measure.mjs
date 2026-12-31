@@ -18,7 +18,7 @@ function summary(rows){
   return {baseline:distribution(rows.map(r=>r.baseline)), managed:distribution(rows.map(r=>r.managed)),
     difference:distribution(rows.map(r=>r.managed-r.baseline))};
 }
-async function paired(name,trial,checkpoint) {
+export async function paired(name,trial,checkpoint,report=console.log) {
   const rows=[];
   async function pair(reverse) {
     const row={};
@@ -34,7 +34,10 @@ async function paired(name,trial,checkpoint) {
     rows.push(...chunk);
     await checkpoint?.();
     batches.push(summary(chunk));
-    console.log('Draft pairs',name,batch+1,JSON.stringify(batches.at(-1)));
+    // Numeric pairs only. Keep unrounded timings so a separate audit can
+    // recompute the paired deltas and pooled ranks without page data.
+    report('Draft samples',name,batch+1,JSON.stringify(chunk.map(r=>[r.baseline,r.managed])));
+    report('Draft pairs',name,batch+1,JSON.stringify(batches.at(-1)));
   }
   return {first:{baseline:round(first.baseline),managed:round(first.managed)},batches,...summary(rows)};
 }
