@@ -805,7 +805,7 @@ async function runPageScript(code, tabId, timeoutMs = 120_000, requestId) {
       if (draft) {
         if (args[0].step === 'bind' && result.value?.contextId) {
           context.state.drafts.set(result.value.contextId, {...draft, until:performance.now()+(args[0].spec.ttlMs ?? 30_000)});
-        } else if (args[0].step === 'release' || !result.value?.contextId) {
+        } else if (!result.value?.contextId || (args[0].step === 'release' && result.value.control === 'released')) {
           context.state.drafts.delete(args[0].contextId);
         }
       }

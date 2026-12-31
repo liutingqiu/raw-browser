@@ -45,7 +45,8 @@ export async function exerciseManagedDrafts({clients,pipe,extensionPage,waitFor,
   }
   async function clear(i,id) {
     const released = await step(i,id,'release');
-    assert.equal(released.control,'released'); assert.equal(released.contextId,undefined);
+    assert.equal(released.control,'released',JSON.stringify(released)); assert.equal(released.contextId,undefined);
+    assert.equal(released.cleanup,'confirmed'); assert.equal(released.events.at(-1).phase,'released');
     await waitFor(async()=>await ext(tabs[i],()=>globalThis.__rawDraftWatches?.size ?? 0)===0,'all draft listeners removed');
   }
   function checkLedger(log,{attempts=0,applied=0,edits=1,pointer=false}={}) {
@@ -100,6 +101,7 @@ export async function exerciseManagedDrafts({clients,pipe,extensionPage,waitFor,
       assert.deepEqual(await focus(human.id),userFocus);
       assert.equal(result.outcome,'confirmed_applied',JSON.stringify(result));
       assert.equal(result.verification.level,'E3'); assert.equal(result.dispatch,'accepted');
+      assert.equal(result.control,'observing',JSON.stringify(result)); assert.equal(result.cleanup,'confirmed');
       const again=await step(0,id,'commit'); assert.deepEqual(again.events,result.events);
       await evalPage(0,'fixture.flush()');
       checkLedger(log,{attempts:1,applied:1});
@@ -177,6 +179,7 @@ export async function exerciseManagedDrafts({clients,pipe,extensionPage,waitFor,
         assert.equal(result.outcome,'confirmed_applied',JSON.stringify(result));
         await evalPage(0,'fixture.flush()');
         checkLedger(log,{attempts:1,applied:1,pointer:true});
+        assert.equal(result.control,'observing',JSON.stringify(result)); assert.equal(result.cleanup,'confirmed');
         const original=await evalPage(0,'fixture.inputs');
         assert.deepEqual(log.inputs.toSorted((a,b)=>a.seq-b.seq),original);
         assert.deepEqual(original.map(x=>x.type),['input','pointerdown','mousedown','pointerup','mouseup','click']);

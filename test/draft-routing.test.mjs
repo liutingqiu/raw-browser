@@ -21,7 +21,7 @@ async function fixture(t,options={}) {
 
 export function boundDraft() {
   const operationId = randomUUID(), epoch = randomUUID();
-  return {version:1,operationId,epoch,contextId:randomUUID(),control:'observing',identity:'matched',draft:'untouched',
+  return {version:1,operationId,epoch,contextId:randomUUID(),cleanup:'active',control:'observing',identity:'matched',draft:'untouched',
     dispatch:'not_dispatched',outcome:'not_dispatched',verification:{level:'E1',required:'E3',preExisting:false},
     events:['proposed','bound'].map((phase,index)=>({phase,seq:index+1,operationId,epoch,elapsedMs:index}))};
 }
@@ -103,4 +103,16 @@ test('a before-send error on the second command cannot replay a dispatched first
   assert.equal(r.ok,false); assert.equal(r.value.code,'WS_CLOSED');
   assert.equal(state.calls.filter(c=>c.method==='Input.dispatchKeyEvent').length,1);
   assert.deepEqual(state.channels,['/devtools/page/1']);
+});
+
+test('a missing cleanup fact or a false release cannot turn a live watch into a released handle',async t=>{
+  const {state,run} = await fixture(t);
+  state.version=version;
+  const b=boundDraft();
+  for (const fake of [{...b,cleanup:undefined},{...b,cleanup:'confirmed',control:'released'},
+    {...b,control:'released',contextId:undefined,events:[...b.events,{...b.events[1],phase:'released',seq:3}]},
+    {...b,control:'ready'},{...b,control:'released',cleanup:'unconfirmed'}]) {
+    state.draft=()=>fake;
+    assert.equal((await run()).value.code,'DRAFT_INVALID_RESULT');
+  }
 });

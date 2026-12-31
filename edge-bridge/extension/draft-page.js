@@ -1,19 +1,22 @@
 // Serialized by chrome.scripting.executeScript into the extension's ISOLATED
 // world, top document only. This function must be entirely self-contained.
-globalThis.RawDraftPage = function draftPage({ step, spec, watchId, ttlMs, point }) {
+globalThis.RawDraftPage = function draftPage({ step, spec, watchId, ttlMs, point, wallStart, wallEnd }) {
   const watches = globalThis.__rawDraftWatches ??= new Map();
   const fail = (reason, identity = 'unknown') => ({ ok:false, identity, reason });
   const current = watches.get(watchId);
   if (step === 'clear') {
+    const intervened = current?.intervened === true, incomplete = !!current?.expected;
     current?.clear();
-    return { ok:true };
+    return { ok:true, cleared:!watches.has(watchId), intervened, incomplete };
   }
+  if (Date.now() < wallStart || Date.now() >= wallEnd) return fail('EXPIRED');
   const recovering = step === 'reconcile';
   if (step === 'bind' || recovering) {
     if (!recovering && (current || watches.size >= 32)) return fail('WATCH_LIMIT');
   } else {
     if (!current || performance.now() >= current.until) return fail('WATCH_EXPIRED');
     if (current.intervened) return fail('HUMAN_INTERVENTION');
+    if (current.drifted) return fail('IDENTITY_CHANGED','mismatch');
   }
   if (window !== window.top || location.origin !== spec.origin || document.readyState === 'loading') return fail('SCOPE_CHANGED');
   const nodes = {};
@@ -66,21 +69,44 @@ globalThis.RawDraftPage = function draftPage({ step, spec, watchId, ttlMs, point
   if (step === 'bind') {
     const controller = new AbortController();
     const watch = { nodes, operationId, url:location.href, until:performance.now()+ttlMs, prepared:false, intervened:false };
+    // A role can change and change back between requests. Observe only the
+    // declared anchors, without collecting intermediate text or identities.
+    const drift = new MutationObserver(() => { watch.drifted = true; });
+    for (const key of [...Object.keys(spec.anchors),'request']) {
+      drift.observe(nodes[key],{subtree:true,childList:true,characterData:true,attributeFilter:['id','hidden','aria-hidden']});
+    }
+    drift.observe(receipt,{attributeFilter:['id','href']});
+    drift.observe(button,{subtree:true,childList:true,characterData:true,attributeFilter:['disabled','id','type','aria-disabled']});
+    drift.observe(field,{attributeFilter:['disabled','id','type','readonly','aria-disabled']});
     const clear = () => {
-      controller.abort(); clearTimeout(watch.timer);
+      controller.abort(); drift.disconnect(); clearTimeout(watch.timer);
       if (watches.get(watchId) === watch) watches.delete(watchId);
     };
     watch.clear = clear;
-    // A trusted event may also come from a debugger. Only the one identical
-    // InputEvent constructed here can be attributed to our own draft edit.
+    // isTrusted is not an attribution mechanism. Allow only this edit, its
+    // unfocused caret notification, and one exact, short-lived button sequence.
     const observe = event => {
-      if (event === watch.own) return;
-      if (event.type === 'selectionchange' && event.target === field && document.activeElement !== field &&
-          field.selectionStart === field.selectionEnd) return;
+      if (event === watch.own || watch.intervened) return;
+      if (event.type === 'selectionchange' && watch.awaitCaret && event.target === field &&
+          document.activeElement !== field && field.selectionStart === field.selectionEnd && field.value === spec.value) {
+        watch.awaitCaret = false;
+        return;
+      }
+      const expected = watch.expected;
+      if (expected && event.target === button && performance.now() <= expected.until &&
+          event.type === expected.names[0] && (event.type === 'focusin' ||
+          (event.button === 0 && !event.altKey && !event.shiftKey && !event.metaKey && !event.ctrlKey &&
+          event.clientX === expected.x && event.clientY === expected.y &&
+          (!event.pointerType || event.pointerType === 'mouse')))) {
+        expected.names.shift();
+        if (!expected.names.length) watch.expected = undefined;
+        return;
+      }
       watch.intervened = true;
     };
-    const names = ['pointerdown','mousedown','touchstart','keydown','beforeinput','input','change','compositionstart',
-      'compositionupdate','focusin','selectionchange','wheel','scroll','resize','pagehide','popstate','hashchange'];
+    const names = ['pointerdown','pointerup','mousedown','mouseup','click','touchstart','keydown','beforeinput','input',
+      'change','compositionstart','compositionupdate','compositionend','focusin','selectionchange','wheel','scroll',
+      'resize','visibilitychange','pagehide','freeze','popstate','hashchange'];
     for (const name of names) window.addEventListener(name, observe, {capture:true, passive:true, signal:controller.signal});
     watches.set(watchId, watch);
     watch.timer = setTimeout(clear, ttlMs);
@@ -97,8 +123,16 @@ globalThis.RawDraftPage = function draftPage({ step, spec, watchId, ttlMs, point
       // No focus emulation, pointer movement, fallback or page-controlled code
       // between this final check and activation of the original button node.
       current.activated = true;
+      current.expected = {names:['click'],x:0,y:0,until:performance.now()+100};
       HTMLElement.prototype.click.call(button);
       return {...sample, activated:true, intervened:current.intervened};
+    }
+    if (spec.activation !== 'element' && point) {
+      if (button.children.length) return fail('CONTROL_UNAVAILABLE');
+      const names = ['pointerdown','mousedown'];
+      if (active !== button) names.push('focusin');
+      names.push('pointerup','mouseup','click');
+      current.expected = {names,x:point.x,y:point.y,until:Math.min(current.until,performance.now()+500)};
     }
     return sample;
   }
@@ -108,6 +142,7 @@ globalThis.RawDraftPage = function draftPage({ step, spec, watchId, ttlMs, point
   current.prepared = true;
   if (field.value !== spec.value) {
     const event = new InputEvent('input', {bubbles:true, composed:true, inputType:'insertReplacementText'});
+    current.awaitCaret = true;
     current.own = event;
     try { field.value = spec.value; field.dispatchEvent(event); }
     finally { current.own = null; }

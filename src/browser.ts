@@ -2210,12 +2210,19 @@ export class PageHandle {
     if (result?.version !== 1 || !Array.isArray(result.events) || typeof result.operationId !== 'string' || !result.operationId ||
         typeof result.epoch !== 'string' || !result.epoch || !['matched','unknown','ambiguous','mismatch'].includes(result.identity) ||
         !['untouched','prepared','uncertain'].includes(result.draft) || !['observing','ready','blocked','yielded','released'].includes(result.control) ||
+        !['not_required','active','confirmed','unconfirmed'].includes(result.cleanup) ||
         !['not_dispatched','possibly_dispatched','accepted'].includes(result.dispatch) ||
         !['E0','E1','E2','E3'].includes(result.verification?.level) || result.verification?.required !== 'E3' ||
         typeof result.verification.preExisting !== 'boolean' ||
         ('contextId' in request && result.contextId !== undefined && result.contextId !== request.contextId)) throw invalid();
     const facts = describeDraftEvents(result,result.events);
-    if (facts.outcome !== result.outcome || (!facts.gap && facts.dispatch !== result.dispatch) ||
+    if ((result.control === 'ready' && (!facts.active || result.identity !== 'matched' || result.draft !== 'prepared' ||
+          result.cleanup !== 'active' || !result.contextId)) ||
+        (result.control === 'released' && (!facts.released || result.contextId !== undefined ||
+          !['confirmed','not_required'].includes(result.cleanup))) ||
+        (result.cleanup === 'active' && !result.contextId) ||
+        (result.control === 'yielded' && !facts.yielded) ||
+        facts.outcome !== result.outcome || (!facts.gap && facts.dispatch !== result.dispatch) ||
         result.outcome.startsWith('confirmed_') !== (result.verification.level === 'E3')) throw invalid();
     return result;
   }

@@ -7,6 +7,14 @@
     const disputes = new Set(), recovering = new Set();
     const now = () => performance.now();
     const token = () => crypto.randomUUID();
+    // On Linux the monotonic clock may stop advancing during suspend. Wall
+    // time may shorten a grant but can never lengthen its monotonic deadline.
+    const expired = c => now() >= c.until || Date.now() >= c.wallEnd || Date.now() < c.wallStart;
+    function bounded(promise, ms, reason) {
+      let timer;
+      const limit = new Promise((_,reject) => { timer = setTimeout(()=>reject(fault(reason)),Math.max(1,ms)); });
+      return Promise.race([promise,limit]).finally(()=>clearTimeout(timer));
+    }
     const epoch = token();
     let fence = 0;
     const fault = reason => Object.assign(new Error(reason), { draftReason:reason });
@@ -20,7 +28,7 @@
     function result(c) {
       return {version:1, operationId:c.id, epoch, ...(contexts.has(c.handle) ? {contextId:c.handle} : {}),
         ...(c.relatedOperationId ? {relatedOperationId:c.relatedOperationId} : {}),
-        identity:c.identity, control:c.control, draft:c.draft, dispatch:c.dispatch,
+        identity:c.identity, control:c.control, cleanup:c.cleanup, draft:c.draft, dispatch:c.dispatch,
         outcome:c.outcome, verification:{level:c.level, preExisting:c.preExisting, required:'E3'},
         ...(c.reason ? {reason:c.reason} : {}), ...(c.skipped ? {alreadySatisfied:true} : {}),
         events:c.events.slice()};
@@ -39,18 +47,31 @@
       pending.then(settled, settled);
     }
     function block(c,reason) {
+      if (c.revoked && c.reason === reason) return;
       c.revoked = true;
-      c.reason = reason;
-      c.control = ['CONTROL_PAUSED','HUMAN_INTERVENTION'].includes(reason) ? 'yielded' : 'blocked';
-      event(c, reason === 'EXPIRED' ? 'expired' : c.control, reason);
+      const yielded = ['CONTROL_PAUSED','HUMAN_INTERVENTION'].includes(reason);
+      if (c.control !== 'yielded') c.control = yielded ? 'yielded' : 'blocked';
+      if (c.control !== 'yielded' || !c.reason || reason === 'CONFLICTING_PROOF' || yielded) c.reason = reason;
+      event(c, reason === 'EXPIRED' ? 'expired' : yielded ? 'yielded' : 'blocked', reason);
       if (!c.busy && c.dispatch === 'not_dispatched') relinquish(c);
     }
     function dropWatch(c) {
-      if (!c.documentId || c.cleared || c.recovery) return;
-      c.cleared = true;
-      // Only this isolated-world listener is removed. The renderer also owns
-      // an independent expiry timer if its page becomes unreachable.
-      void script(c, 'clear').catch(()=>{});
+      if (!c.documentId || c.cleanup === 'confirmed' || c.cleanup === 'not_required') return Promise.resolve(true);
+      if (c.clearing) return c.clearing;
+      // The short acknowledgement only concerns this watch in this document.
+      // No deferred clear can affect a replacement watch or a new document.
+      c.clearing = script(c, 'clear').then(answer => {
+        if (answer.ok !== true || answer.cleared !== true) throw fault('CLEANUP_UNCONFIRMED');
+        c.cleanup = 'confirmed';
+        if (answer.intervened && c.control !== 'yielded') block(c,'HUMAN_INTERVENTION');
+        else if (answer.incomplete && !c.revoked && c.dispatch !== 'not_dispatched') block(c,'INPUT_ATTRIBUTION_UNCERTAIN');
+        return true;
+      }).catch(() => {
+        c.cleanup = 'unconfirmed';
+        block(c,'CLEANUP_UNCONFIRMED');
+        return false;
+      }).finally(()=>{ c.clearing = undefined; });
+      return c.clearing;
     }
     function dispose(c) {
       c.revoked = true;
@@ -69,7 +90,7 @@
     }
     function live(c, signal, writing = false) {
       if (signal?.aborted) throw fault('CANCELLED');
-      if (now() >= c.until) throw fault('EXPIRED');
+      if (expired(c)) throw fault('EXPIRED');
       if (c.revoked || contexts.get(c.handle) !== c) throw fault(c.reason || 'CONTEXT_REVOKED');
       if (writing && (leases.get(c.key) !== c || !c.fence)) throw fault('LEASE_LOST');
       if (writing && !journal.healthy()) throw fault('DRAFT_STORAGE_UNCONFIRMED');
@@ -78,14 +99,39 @@
     }
     async function script(c, step, data = {}) {
       const target = {tabId:c.tabId, ...(c.documentId ? {documentIds:[c.documentId]} : {frameIds:[0]})};
-      const options = { target, world:'ISOLATED', func:step === 'lookup' ? root.RawDraftLookup : root.RawDraftPage,
-        args:[{step, spec:c.spec, watchId:c.watch, ttlMs:Math.max(1,Math.ceil(c.until-now())), ...data}] };
+      const args = step === 'clear' ? {step,watchId:c.watch} : {
+        step, spec:c.spec, watchId:c.watch, wallStart:c.wallStart, wallEnd:c.wallEnd,
+        ttlMs:Math.max(1,Math.ceil(c.until-now())), ...data,
+      };
+      const options = { target, world:'ISOLATED', func:step === 'lookup' ? root.RawDraftLookup : root.RawDraftPage, args:[args] };
       const invoke = () => chromeApi.scripting.executeScript(options);
-      const output = await (['prepare','activate'].includes(step) ? trackEdit(c, invoke, step) : invoke());
+      const editing = step === 'prepare' || step === 'activate';
+      const pending = editing ? trackEdit(c, invoke, step) : invoke();
+      if (editing) retain(c,pending);
+      let output;
+      try {
+        output = await bounded(pending,step === 'clear' ? 500 : Math.min(args.ttlMs,3000),
+          step === 'clear' ? 'CLEANUP_UNCONFIRMED' : 'DRAFT_SCRIPT_TIMEOUT');
+      } catch (error) {
+        if (step === 'bind') {
+          c.cleanup = 'unconfirmed';
+          // If the renderer acknowledges a delayed bind after our timeout, use
+          // that exact document ID for disposal. No newer context can adopt it.
+          void pending.then(rows => {
+            const late = rows?.[0];
+            if (rows?.length === 1 && late?.frameId === 0 && late.documentId && late.result?.ok) {
+              c.documentId = late.documentId;
+              return dropWatch(c);
+            }
+          }).catch(()=>{});
+        }
+        throw error;
+      }
       const [reply] = output;
       if (output.length !== 1 || reply?.frameId !== 0 || !reply.documentId ||
           (c.documentId && c.documentId !== reply.documentId) || !reply.result) throw fault('DOCUMENT_CHANGED');
       c.documentId = reply.documentId;
+      if (step === 'bind' && reply.result.ok) c.cleanup = 'active';
       return reply.result;
     }
     function accept(c, sample) {
@@ -99,6 +145,7 @@
       live(c, signal, true);
       const proof = await script(c,'lookup',{operationId:c.siteOp});
       live(c, signal, true);
+      if (proof.intervened) throw fault('HUMAN_INTERVENTION');
       if (proof.state !== 'absent') throw fault(proof.state === 'found' ? 'PREEXISTING_RECEIPT' : 'BASELINE_UNAVAILABLE');
     }
     async function bind(c, signal) {
@@ -125,7 +172,9 @@
       leases.set(c.key, c);
       await journal.identify(c);
       live(c,signal,true);
-      if (await journal.transact(c,'read')) throw fault('OUTCOME_UNRESOLVED');
+      const unresolved = await journal.transact(c,'read');
+      live(c,signal,true);
+      if (unresolved) throw fault('OUTCOME_UNRESOLVED');
       await preflight(c,signal);
       live(c,signal,true);
       c.draft = 'uncertain';
@@ -170,15 +219,18 @@
           if (now()+delay >= end || c.revoked) break;
           await new Promise(resolve => setTimeout(resolve,delay));
         }
-        if (signal?.aborted || now() >= end || !contexts.has(c.handle) || (delay && c.revoked)) break;
+        if (signal?.aborted || expired(c) || now() >= end || !contexts.has(c.handle) || (delay && c.revoked)) break;
         let proof;
         try { proof = await script(c,'lookup',{operationId:c.siteOp,ttlMs:Math.max(1,Math.ceil(end-now()))}); }
         catch { proof = {state:'unavailable'}; }
-        if (signal?.aborted || now() >= c.until || !contexts.has(c.handle)) return;
+        if (signal?.aborted || !contexts.has(c.handle)) return;
+        if (expired(c)) { block(c,'EXPIRED'); return; }
+        if (proof.intervened && c.control !== 'yielded') block(c,'HUMAN_INTERVENTION');
         assessment = root.RawDraftProof.classify(c.spec,c.siteOp,proof);
         event(c,'observed',assessment.reason);
         if (proof.state !== 'absent') break;
       }
+      if (expired(c)) { block(c,'EXPIRED'); return; }
       if (!assessment) return;
       if (assessment.level === 'E3') {
         if (c.outcome !== 'unknown' && c.outcome !== assessment.outcome) {
@@ -200,10 +252,10 @@
     async function commit(c,signal) {
       live(c,signal,true);
       if (c.draft !== 'prepared') throw fault('STEP_INVALID');
-      live(c,signal,true);
       const first = accept(c,await script(c,'inspect'));
       live(c,signal,true);
       await preflight(c,signal);
+      live(c,signal,true);
       // Reserve before the last observation. Even a worker loss between
       // pressing and receiving the reply must not reopen this resource.
       await journal.transact(c,'reserve');
@@ -250,8 +302,9 @@
       let c;
       if (step === 'bind' || step === 'reconcile') {
         if (contexts.size >= 128) throw fault('DRAFT_CONTEXT_LIMIT');
-        const start = now();
+        const start = now(), wallStart = Date.now();
         c = { ...scope, spec, recovery:step === 'reconcile', start, until:start+ttlMs, handle:token(), id:token(), watch:token(), pending:0,
+          wallStart, wallEnd:wallStart+ttlMs, cleanup:'not_required',
           key:root.RawDraftContract.resourceKey(spec), identity:'unknown', control:'observing', draft:'untouched',
           dispatch:'not_dispatched', outcome:'not_dispatched', level:'E0', preExisting:false, events:[] };
         c.timer = setTimeout(() => { block(c,'EXPIRED'); dispose(c); },ttlMs);
@@ -264,16 +317,22 @@
       }
       if (c.busy) throw fault('DRAFT_IN_PROGRESS');
       if (step === 'release') {
+        c.revoked=true;
+        relinquish(c);
+        if (!(await dropWatch(c))) return result(c);
+        if (c.pending) { block(c,'BROWSER_EFFECT_PENDING'); return result(c); }
         c.control='released'; event(c,'released'); dispose(c);
         return result(c);
       }
       if (step === 'verify' && c.dispatch === 'not_dispatched') return result(c);
-      if (step === 'verify' && c.events.length >= 44) {
-        if (!c.events.some(e => e.phase === 'gap')) event(c,'gap','EVENT_LIMIT');
-        return result(c);
-      }
+      if (step === 'verify' && c.events.length >= 40) throw fault('DRAFT_OBSERVATION_LIMIT');
       if (step !== 'verify' && (c.revoked || c.dispatch !== 'not_dispatched')) return result(c);
       c.busy = true;
+      // Cancellation closes admission immediately, including while a receipt
+      // or its storage acknowledgement is outstanding. It cannot undo a save.
+      const cancelled = () => block(c,'CANCELLED');
+      signal?.addEventListener('abort',cancelled,{once:true});
+      if (signal?.aborted) cancelled();
       try {
         if (step === 'bind') await bind(c,signal);
         if (step === 'prepare') await prepare(c,signal);
@@ -294,13 +353,14 @@
         c.busy=false;
         if (c.revoked || c.dispatch !== 'not_dispatched') {
           relinquish(c);
-          dropWatch(c);
+          await dropWatch(c);
         }
         if (c.recovery) {
           if (c.recovering) recovering.delete(c.key);
           if (!c.revoked) c.control='released';
           event(c,'released'); dispose(c);
         } else if (step === 'bind' && c.revoked) dispose(c);
+        signal?.removeEventListener('abort',cancelled);
       }
       return result(c);
     }

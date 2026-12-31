@@ -52,6 +52,19 @@ export async function checkDraftPage({ check, send, sessionId, evaluate, waitFor
         assert.equal(log.attempts.length,0,expr);
       }
     });
+    await check('a transient role swap and a suspended document cannot revive an old binding',async()=>{
+      for (const expression of ['role.textContent="manager"; role.textContent="clerk"',
+        'document.dispatchEvent(new Event("freeze"))',
+        'operation.textContent=operation.textContent',
+        'document.querySelector("#receipt").setAttribute("href",receipt.getAttribute("href"))']) {
+        const {run,log}=await load();
+        await run('bind'); await evaluate(expression);
+        assert.equal((await run('prepare')).ok,false,expression);
+        await evaluate('fixture.flush()');
+        assert.equal(log.inputs.length,0);
+        await run('clear');
+      }
+    });
     await check('one controlled field edit, competing user input wins, cleanup is idempotent',async () => {
       const { run, log, isolated } = await load();
       await run('bind');

@@ -1,6 +1,6 @@
 // Site adapter v1. A GET endpoint must be documented by the caller as a
 // read-only per-operation receipt. Merely seeing a success label is insufficient.
-globalThis.RawDraftLookup = async function draftLookup({ spec, operationId, ttlMs }) {
+globalThis.RawDraftLookup = async function draftLookup({ spec, operationId, ttlMs, watchId }) {
   const unavailable = {state:'unavailable'};
   if (location.origin !== spec.origin || !/^[a-f0-9-]{36}$/i.test(operationId)) return unavailable;
   const controller = new AbortController();
@@ -35,7 +35,8 @@ globalThis.RawDraftLookup = async function draftLookup({ spec, operationId, ttlM
     const revision = read(spec.anchors.revision)?.innerText?.trim();
     const observed = same && read(spec.field)?.value === spec.value ?
       (revision === String(Number(spec.expected.revision)+1) ? 'changed' : 'present') : 'none';
-    if (response.status === 404) return value.status === 'missing' && Object.keys(value).length === 1 ? {state:'absent',observed} : unavailable;
+    const intervened = globalThis.__rawDraftWatches?.get(watchId)?.intervened === true;
+    if (response.status === 404) return value.status === 'missing' && Object.keys(value).length === 1 ? {state:'absent',observed,intervened} : unavailable;
     const receipt = {};
     for (const key of [...Object.keys(spec.expected),'operationId','value','previousRevision','status']) {
       if (typeof value[key] !== 'string' || value[key].length > 160) return unavailable;
@@ -43,7 +44,7 @@ globalThis.RawDraftLookup = async function draftLookup({ spec, operationId, ttlM
     }
     if (typeof value.applied !== 'boolean') return unavailable;
     receipt.applied = value.applied;
-    return {state:'found',receipt,observed};
+    return {state:'found',receipt,observed,intervened};
   } catch { return unavailable; }
   finally { clearTimeout(timer); controller.abort(); }
 };

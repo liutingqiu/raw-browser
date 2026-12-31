@@ -40,6 +40,8 @@ export type DraftResult = {
   relatedOperationId?: string;
   identity: "matched" | "unknown" | "ambiguous" | "mismatch";
   control: "observing" | "ready" | "blocked" | "yielded" | "released";
+  /** Scope is the isolated document listener only. It never clears pending saves. */
+  cleanup: "not_required" | "active" | "confirmed" | "unconfirmed";
   draft: "untouched" | "prepared" | "uncertain";
   dispatch: "not_dispatched" | "possibly_dispatched" | "accepted";
   outcome: DraftOutcome;

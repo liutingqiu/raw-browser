@@ -11,7 +11,12 @@ const spec = () => draftSpec('http://127.0.0.1:9200/draft/a/');
 function fixture(hooks = {}) {
   let now = 21;
   const actions = [];
-  const ctx = vm.createContext({URL, TextEncoder, crypto:webcrypto, performance:{ now:() => now }, setTimeout, clearTimeout});
+  const crypto = hooks.digest ? { randomUUID:()=>webcrypto.randomUUID(),subtle:{digest:async(...args)=>{
+    await hooks.digest(); return webcrypto.subtle.digest(...args);
+  }}} : webcrypto;
+  const timer = (fn,ms,...args) => setTimeout(ms===20 && hooks.stability ? async()=>{await hooks.stability();fn();}:fn,ms,...args);
+  const ctx = vm.createContext({URL, TextEncoder, crypto, Date:hooks.wall ? {now:hooks.wall} : Date,
+    performance:{ now:() => now }, setTimeout:timer, clearTimeout});
   for (const file of ['draft-contract','draft-page','draft-proof','draft-pending','draft-control','bridge-core']) {
     vm.runInContext(fs.readFileSync(new URL('../edge-bridge/extension/' + file + '.js',import.meta.url),'utf8'),ctx);
   }
@@ -40,7 +45,7 @@ function fixture(hooks = {}) {
       const step = func === ctx.RawDraftLookup ? 'lookup' : args[0].step;
       actions.push([tab,step]);
       const over = await hooks.script?.(step,model,tab,args[0]);
-      const result = over ?? (step === 'lookup' ? { state:'absent' } : {ok:true, identity:'matched',operationId:model.operationId,point:model.point,preExisting:false});
+      const result = over ?? (step === 'clear' ? {ok:true,cleared:true} : step === 'lookup' ? { state:'absent' } : {ok:true, identity:'matched',operationId:model.operationId,point:model.point,preExisting:false});
       return [{frameId:0, documentId:model.documentId, result}];
     } },
   };
@@ -347,4 +352,130 @@ test('silently deleting the session ledger does not make an unresolved object wr
   assert.equal((await w.second.step(b.contextId,'prepare')).reason,'DRAFT_STORAGE_UNCONFIRMED');
   assert.deepEqual(w.inputs(),['mousePressed','mouseReleased']);
   await w.bridge.releaseAllClients();
+});
+
+for (const problem of ['refused','error','timeout']) {
+  test('release waits for its own renderer cleanup acknowledgement and can retry cleanup only: '+problem,async () => {
+    const clears=[];
+    const w=fixture({ script:async (step,model,tab,args) => {
+      if (step !== 'clear') return;
+      clears.push(plain(args));
+      if (clears.length === 1) {
+        if (problem==='error') throw Error('detached');
+        if (problem==='timeout') return new Promise(()=>{});
+        return {ok:false};
+      }
+      return {ok:true,cleared:true};
+    }});
+    const id=await prepared(w.first);
+    const released=await w.first.step(id,'release');
+    assert.equal(released.control,'blocked');
+    assert.equal(released.contextId,id);
+    assert.equal(released.cleanup,'unconfirmed');
+    assert.equal(released.reason,'CLEANUP_UNCONFIRMED');
+    assert.ok(released.events.every(e=>e.phase!=='released'));
+    assert.deepEqual(Object.keys(clears[0]).sort(),['step','watchId']);
+    assert.equal((await w.first.step(id,'commit')).dispatch,'not_dispatched');
+    const retry=await w.first.step(id,'release');
+    assert.equal(retry.control,'released');
+    assert.equal(retry.cleanup,'confirmed');
+    assert.equal(retry.contextId,undefined);
+    assert.equal(retry.events.at(-1).phase,'released');
+    assert.deepEqual(clears,[clears[0],clears[0]]);
+    assert.deepEqual(w.inputs(),[]);
+    await w.bridge.releaseAllClients();
+  });
+}
+
+test('same-document intervention after a dispatched save survives a strong receipt and cleanup',async () => {
+  let sent=false;
+  const w=fixture({command:async (_,p) => {if(p.type==='mouseReleased') sent=true;},
+    script:async (step,model)=>{
+      if (step==='lookup' && sent) return confirm(model.operationId);
+      if (step==='clear') return {ok:true,cleared:true,intervened:sent};
+    }});
+  const id=await prepared(w.first);
+  const r=await w.first.step(id,'commit');
+  assert.equal(r.control,'yielded'); assert.equal(r.cleanup,'confirmed');
+  assert.equal(r.outcome,'confirmed_applied'); assert.equal(r.reason,'HUMAN_INTERVENTION');
+  assert.equal(r.events.filter(e=>e.phase==='yielded').length,1);
+  assert.deepEqual((await w.first.step(id,'commit')).events,r.events);
+  const released=await w.first.step(id,'release');
+  assert.equal(released.control,'released');
+  assert.equal(w.actions.filter(x=>x[1]==='clear').length,1);
+  assert.deepEqual(w.inputs(),['mousePressed','mouseReleased']);
+  await w.bridge.releaseAllClients();
+});
+
+for (const jump of [60_000,-60_000]) test('a wall clock jump cannot extend a suspended lease: '+jump,async () => {
+  let shift=0;
+  const w=fixture({wall:()=>1_000_000+shift});
+  const id=await prepared(w.first);
+  shift=jump;
+  const result=await w.first.step(id,'commit');
+  assert.equal(result.dispatch,'not_dispatched');
+  assert.equal(result.reason,'EXPIRED');
+  assert.deepEqual(w.inputs(),[]);
+  await w.bridge.releaseAllClients();
+});
+
+test('a late or cancelled lookup leaves a diagnostic and no new business input',async () => {
+  let clicked=false;
+  const w=fixture({command:async(_,p)=>{if(p.type==='mouseReleased') clicked=true;},script:async(step,model)=>{
+    if(step==='lookup' && clicked){w.advance(35_000);return confirm(model.operationId);}
+  }});
+  const r=await w.first.step(await prepared(w.first),'commit');
+  assert.equal(r.outcome,'unknown');
+  assert.equal(r.reason,'EXPIRED');
+  assert.deepEqual(w.inputs(),['mousePressed','mouseReleased']);
+  await w.bridge.releaseAllClients();
+});
+
+// Inject a real executor pause/cancel at every async boundary on the happy
+// path. The mock records browser effects when their API is invoked, before
+// resolution, so suppressing the result cannot hide a dispatch.
+for (const trigger of ['pause','cancel']) test(trigger+' at each asynchronous writing boundary fences every subsequent business input',async ()=>{
+  const points=['bind','identify','read','preflight','prepare','inspect','baseline','reserveRead','reserveWrite',
+    'reserveCheck','stability','last','mousePressed','mouseReleased','proof','retireRead','retireWrite','retireCheck','clear'];
+  await Promise.all(points.map(async point=>{
+    const controller=new AbortController();
+    let triggered=false, snapshot, reads=0, writes=0, lookups=0, inspections=0;
+    const inject=async label=>{
+      if (label!==point || triggered) return;
+      triggered=true;
+      snapshot=w.actions.length;
+      if (trigger==='pause') await w.pause(11); else controller.abort();
+    };
+    const w=fixture({digest:()=>inject('identify'),stability:()=>inject('stability'),
+      command:async(_,p)=>inject(p.type),
+      storageRead:()=>inject(['read','reserveRead','reserveCheck','retireRead','retireCheck'][reads++]),
+      storageWrite:()=>inject(['reserveWrite','retireWrite'][writes++]),
+      script:async(step,model)=>{
+        const label=step==='lookup'?['preflight','baseline','proof'][lookups++]:step==='inspect'?['inspect','last'][inspections++]:step;
+        await inject(label);
+        if(label==='proof')return confirm(model.operationId);
+      }});
+    const label=trigger+' at '+point;
+    let id,r;
+    for (const step of ['bind','prepare','commit']) {
+      const params={version:1,step,...(id?{contextId:id}:{spec:spec()})};
+      r=await w.run('a',11,params,controller.signal).catch(error=>error);
+      id??=r.contextId;
+      if(triggered)break;
+    }
+    assert.equal(triggered,true,label+' not reached');
+    if(trigger==='cancel')assert.match(r.message,/CANCELLED/,label);
+    else assert.equal(r.control,'yielded',label+' '+JSON.stringify(r));
+    if(id){
+      const again=await w.first.step(id,'commit');
+      assert.ok(again.events.some(e=>e.reason===(trigger==='cancel'?'CANCELLED':'CONTROL_PAUSED')),label+' '+JSON.stringify(again));
+      if(points.indexOf(point)>=points.indexOf('retireRead'))assert.equal(again.outcome,'confirmed_applied',label);
+    }
+    const rest=w.actions.slice(snapshot).filter(([,s])=>['prepare','activate','Input.dispatchMouseEvent'].includes(s));
+    assert.deepEqual(rest,point==='mousePressed'?[[11,'Input.dispatchMouseEvent','mouseReleased']]:[],label);
+    assert.equal(w.actions.filter(([,s])=>s==='prepare').length,points.indexOf(point)>=points.indexOf('prepare')?1:0,label);
+    assert.deepEqual(w.inputs(),points.indexOf(point)>=points.indexOf('mousePressed')?['mousePressed','mouseReleased']:[],label);
+    if(id)await w.first.step(id,'release');
+    await w.bridge.releaseAllClients();
+  }));
 });
