@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import {join} from 'node:path';
 import { draftSite, draftSpec } from './draft-site.mjs';
 
-export async function checkDraftPage({ check, send, sessionId, evaluate, waitFor }) {
+export async function checkDraftPage({ check, send, sessionId, evaluate, waitFor, packageRoot }) {
+  const source = fs.readFileSync(join(packageRoot,'edge-bridge/extension/draft-page.js'),'utf8');
   const site = await draftSite();
-  const source = fs.readFileSync(new URL('../edge-bridge/extension/draft-page.js',import.meta.url),'utf8');
   async function load() {
     const log = site.scenario();
     await send('Page.navigate', {url: log.url}, sessionId);

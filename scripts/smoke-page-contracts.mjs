@@ -15,7 +15,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { checkDraftPage } from '../test-support/draft-page-checks.mjs';
 
 if (process.platform !== 'linux') throw new Error('This isolated acceptance currently requires Linux.');
-const helpers = fs.readFileSync(new URL('../src/page-helpers.js', import.meta.url), 'utf8');
+const packageRoot = path.resolve(process.env.RAW_TEST_PACKAGE_ROOT || path.join(import.meta.dirname,'..'));
+const helpers = fs.readFileSync(path.join(packageRoot,process.env.RAW_TEST_PACKAGE_ROOT?'dist':'src','page-helpers.js'), 'utf8');
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'raw-page-contracts-'));
 let chrome; let server; let rejectTransport;
 const checks = [];
@@ -187,9 +188,9 @@ try {
     await evaluate(helpers); await evaluate('window.__mai.snapshotData()');
     await assert.rejects(evaluate('window.__mai.find(' + JSON.stringify(old) + ')'), /SNAPSHOT_STALE/);
   });
-  await checkDraftPage({check, send, sessionId, evaluate, waitFor});
+  await checkDraftPage({check, send, sessionId, evaluate, waitFor,packageRoot});
   await send('Target.closeTarget', { targetId });
-  console.log(JSON.stringify({ platform: process.platform, transport: 'real-chrome-cdp-pipe', passed: checks.length, checks }, null, 2));
+  console.log(JSON.stringify({ platform: process.platform, package: process.env.RAW_TEST_PACKAGE_ROOT?'unpacked':'checkout', transport: 'real-chrome-cdp-pipe', passed: checks.length, checks }, null, 2));
 } catch (error) {
   console.error(error?.stack || error);
   process.exitCode = 1;

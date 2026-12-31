@@ -4,9 +4,13 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { exerciseDraftBaseline } from "../test-support/draft-baseline.mjs";
 
+const packageRoot = path.resolve(process.env.RAW_TEST_PACKAGE_ROOT || path.join(import.meta.dirname,".."));
+const runtime = path.join(packageRoot,"dist/browser.js");
+assert.ok(fs.existsSync(runtime),"selected package is missing dist/browser.js");
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "raw-browser-smoke-"));
 const profile = path.join(root, "profile");
 const downloads = path.join(root, "downloads");
@@ -27,7 +31,9 @@ process.env.RAW_DOWNLOAD_DIR = downloads;
 process.env.RAW_BROWSER_HEADLESS = "1";
 // Windows CI runners can be slow to start a cold browser.
 process.env.RAW_BROWSER_LAUNCH_TIMEOUT_MS = "60000";
-const { closeBrowser, runBrowserScript } = await import("../dist/browser.js");
+process.env.RAW_BROWSER_EXTERNAL_BRIDGE = "0";
+const { closeBrowser, runBrowserScript } = await import(pathToFileURL(runtime).href);
+console.log("Direct Chrome runtime",process.env.RAW_TEST_PACKAGE_ROOT ? "unpacked" : "checkout");
 
 const html = `<!doctype html>
 <input id="name" aria-label="Name">

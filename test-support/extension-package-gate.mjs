@@ -32,5 +32,8 @@ try {
     child.once("close", (code, signal) => code === 0 ? resolve() : reject(new Error("Artifact gate failed: " + (signal || code))));
   });
   await run(fileURLToPath(new URL("../scripts/smoke-bridge.mjs", import.meta.url)), { RAW_BRIDGE_HOST: host, RAW_EXPECTED_VERSION: version });
-  await run(fileURLToPath(new URL("../scripts/smoke-extension.mjs", import.meta.url)), { RAW_TEST_HOST: host, RAW_TEST_PACKAGE_ROOT: path.join(root, "package") });
+  const env = { RAW_TEST_HOST: host, RAW_TEST_PACKAGE_ROOT: path.join(root, "package") };
+  for (const smoke of ["smoke-browser.mjs", "smoke-page-contracts.mjs", "smoke-extension.mjs"]) {
+    await run(fileURLToPath(new URL("../scripts/" + smoke, import.meta.url)),env);
+  }
 } finally { fs.rmSync(root, { recursive: true, force: true }); }
