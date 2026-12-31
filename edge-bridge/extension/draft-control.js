@@ -106,7 +106,7 @@
         step, spec:c.spec, watchId:c.watch, wallStart:c.wallStart, wallEnd:c.wallEnd,
         ttlMs:Math.max(1,Math.ceil(c.until-now())), ...data,
       };
-      const options = { target, world:'ISOLATED', func:step === 'lookup' ? root.RawDraftLookup : root.RawDraftPage, args:[args] };
+      const options = { target, world:'ISOLATED', func:root.RawDraftPage, args:[args] };
       const invoke = () => chromeApi.scripting.executeScript(options);
       const editing = step === 'prepare' || step === 'activate';
       const pending = editing ? trackEdit(c, invoke, step) : invoke();
@@ -149,6 +149,7 @@
       const proof = await script(c,'lookup',{operationId:c.siteOp,preflight:true});
       live(c, signal, true);
       if (proof.intervened) throw fault('HUMAN_INTERVENTION');
+      if (proof.state === 'scope_changed') throw fault('SCOPE_CHANGED');
       if (proof.state !== 'absent') throw fault(proof.state === 'found' ? 'PREEXISTING_RECEIPT' : 'BASELINE_UNAVAILABLE');
     }
     async function bind(c, signal) {
@@ -211,7 +212,7 @@
       await verify(c,signal);
     }
     async function verify(c,signal,initial = false) {
-      if (c.dispatch === 'not_dispatched') return;
+      if (c.dispatch === 'not_dispatched' || c.scopeLost) return;
       // One click can precede its HTTP request. Probe only an explicitly
       // absent receipt again, within one short monotonic budget. A later
       // caller-initiated verify is a single, independent read.
@@ -224,10 +225,15 @@
         }
         if (signal?.aborted || expired(c) || now() >= end || !contexts.has(c.handle) || (delay && c.revoked)) break;
         let proof;
-        try { proof = await script(c,'lookup',{operationId:c.siteOp,ttlMs:Math.max(1,Math.ceil(end-now()))}); }
+        try { proof = await script(c,'lookup',{operationId:c.siteOp,recovery:c.recovery,ttlMs:Math.max(1,Math.ceil(end-now()))}); }
         catch { proof = {state:'unavailable'}; }
         if (signal?.aborted || !contexts.has(c.handle)) return;
         if (expired(c)) { block(c,'EXPIRED'); return; }
+        if (proof.state === 'scope_changed') {
+          c.scopeLost = true;
+          block(c,'SCOPE_CHANGED');
+          return;
+        }
         if (proof.intervened && c.control !== 'yielded') block(c,'HUMAN_INTERVENTION');
         assessment = root.RawDraftProof.classify(c.spec,c.siteOp,proof);
         event(c,'observed',assessment.reason,assessment.level);

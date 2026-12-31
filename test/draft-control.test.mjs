@@ -39,10 +39,10 @@ function fixture(hooks = {}) {
     } },
     scripting: { executeScript: async ({func,args,target,world}) => {
       const tab = target.tabId, model = state(tab);
-      if (func !== ctx.RawDraftPage && func !== ctx.RawDraftLookup) return [];
+      if (func !== ctx.RawDraftPage) return [];
       assert.equal(world, 'ISOLATED');
       if (target.documentIds && target.documentIds[0] !== model.documentId) throw Error('stale main frame');
-      const step = func === ctx.RawDraftLookup ? 'lookup' : args[0].step;
+      const step = args[0].step;
       actions.push([tab,step]);
       const over = await hooks.script?.(step,model,tab,args[0]);
       const result = over ?? (step === 'clear' ? {ok:true,cleared:true} : step === 'lookup' ? { state:'absent' } : {ok:true, identity:'matched',operationId:model.operationId,point:model.point,preExisting:false});

@@ -1154,7 +1154,7 @@
       if (payload.sessionId) assertClientSession(payload.sessionId, client.id);
       const rawId = payload.tabId ?? payload.targetId ?? payload.sessionId;
       if (payload.method === 'Raw.managedDraft') {
-        if (!draftsEnabled || !drafts || !root.RawDraftProof || !root.RawDraftLookup || !chromeApi.scripting?.executeScript ||
+        if (!draftsEnabled || !drafts || !root.RawDraftProof || !root.RawDraftPage || !chromeApi.scripting?.executeScript ||
             !rawId || !payload.clientId || payload.clientId === 'legacy') throw new Error('CAPABILITY_UNSUPPORTED: managed draft v1 requires an identified live bridge and tab');
         root.RawDraftContract.validate(payload.params);
       }

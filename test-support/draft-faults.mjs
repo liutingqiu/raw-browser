@@ -149,6 +149,24 @@ export async function exerciseDraftFaults(h) {
     assert.ok(log.lookups.every(key=>key===op));
     await evalPage(0,'fixture.flush()'); checkLedger(log,{attempts:1,applied:1}); await clear(0,id);
   });
+  await check('same-document account or store changes stop receipt reads until fresh reconciliation',async()=>{
+    for (const change of ['fixture.switchShop()','subject.textContent="actor-88"','role.textContent="admin"',
+        'tenant.setAttribute("aria-hidden","true")','receipt.href="receipts/other"']) {
+      const log=site.scenario({drop:true});await open(0,log);
+      const id=await prepare(0,log);const lost=await step(0,id,'commit');
+      assert.equal(lost.outcome,'unknown');await evalPage(0,'fixture.flush()');
+      const before=log.lookups.length;
+      await evalPage(0,'(()=>{'+change+';return true;})()');log.hidden=false;
+      const stale=await step(0,id,'verify');
+      assert.equal(log.lookups.length,before,change);
+      assert.equal(stale.reason,'SCOPE_CHANGED');assert.equal(stale.outcome,'unknown');
+      assert.equal(stale.control,'blocked');assert.equal(stale.dispatch,'accepted');
+      await clear(0,id);await open(1,log);
+      const proof=await draft(1,{step:'reconcile',spec:backgroundSpec(log),relatedOperationId:lost.operationId});
+      assert.equal(proof.outcome,'confirmed_applied');assert.equal(proof.relatedOperationId,lost.operationId);
+      assert.equal(log.lookups.length,before+1);checkLedger(log,{attempts:1,applied:1});
+    }
+  });
   await check('pause and re-observe cannot resurrect a prepared grant',async()=>{
     const log=site.scenario(); await open(0,log); const id=await prepare(0,log);
     const pause=await run(0,'return await page.pause("review");');

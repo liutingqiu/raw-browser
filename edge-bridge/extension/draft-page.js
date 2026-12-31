@@ -1,8 +1,13 @@
 // Serialized by chrome.scripting.executeScript into the extension's ISOLATED
 // world, top document only. This function must be entirely self-contained.
-globalThis.RawDraftPage = function draftPage({ step, spec, watchId, ttlMs, point, wallStart, wallEnd }) {
+globalThis.RawDraftPage = function draftPage({ step, spec, watchId, ttlMs, point, wallStart, wallEnd,
+    operationId:lookupId, preflight, recovery }) {
   const watches = globalThis.__rawDraftWatches ??= new Map();
-  const fail = (reason, identity = 'unknown') => ({ ok:false, identity, reason });
+  const lookup = step === 'lookup';
+  const fail = (reason, identity = 'unknown') => lookup ? {
+    state:reason === 'HUMAN_INTERVENTION' || reason === 'WATCH_EXPIRED' || reason === 'EXPIRED' ? 'unavailable' : 'scope_changed',
+    intervened:reason === 'HUMAN_INTERVENTION',
+  } : { ok:false, identity, reason };
   const current = watches.get(watchId);
   if (step === 'clear') {
     const intervened = current?.intervened === true, incomplete = !!current?.expected;
@@ -10,7 +15,7 @@ globalThis.RawDraftPage = function draftPage({ step, spec, watchId, ttlMs, point
     return { ok:true, cleared:!watches.has(watchId), intervened, incomplete };
   }
   if (Date.now() < wallStart || Date.now() >= wallEnd) return fail('EXPIRED');
-  const recovering = step === 'reconcile';
+  const recovering = step === 'reconcile' || (lookup && !preflight);
   if (step === 'bind' || recovering) {
     if (!recovering && (current || watches.size >= 32)) return fail('WATCH_LIMIT');
   } else {
@@ -66,6 +71,13 @@ globalThis.RawDraftPage = function draftPage({ step, spec, watchId, ttlMs, point
     const node = nodes[key];
     return !node.children.length && node.textContent?.trim() && readableText(node);
   });
+  // Check the current page even for read-only verification after the original
+  // listener was released. No await or page code separates this check and GET.
+  // Only explicit recovery can use an old operation on a fresh, matching page.
+  if (lookup) {
+    if (!readable() || (!recovery && lookupId !== operationId) || !/^[a-f0-9-]{36}$/i.test(lookupId)) return fail('SCOPE_CHANGED');
+    return fetchReceipt();
+  }
   // Recovery only checks the original business identity and receipt route.
   // The value and revision may have advanced. No handler, input or lease.
   if (recovering) return readable() ? {ok:true, identity:'matched'} : fail('ANCHOR_OBSCURED');
@@ -194,4 +206,52 @@ globalThis.RawDraftPage = function draftPage({ step, spec, watchId, ttlMs, point
   }
   if (current.intervened || field.value !== spec.value) return { ...fail('HUMAN_INTERVENTION'), editAttempted:true };
   return { ...sample, prepared:true };
+
+  async function fetchReceipt() {
+    const unavailable = {state:'unavailable'};
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.min(1500,ttlMs));
+    try {
+      const response = await fetch(spec.origin + spec.receiptPath + lookupId, {
+        method:'GET', cache:'no-store', mode:'same-origin', redirect:'error', credentials:'same-origin',
+        referrerPolicy:'no-referrer', signal:controller.signal,
+      });
+      if (![200,404].includes(response.status) || response.redirected || Number(response.headers.get('Age')) > 0 ||
+          !/^application\/json(?:\s*;|$)/i.test(response.headers.get('Content-Type') || '') ||
+          Number(response.headers.get('Content-Length')) > 8192 || !response.body) return unavailable;
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder('utf-8',{fatal:true});
+      let size = 0, text = '';
+      for (;;) {
+        const {done,value} = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > 8192) { void reader.cancel().catch(()=>{}); return unavailable; }
+        text += decoder.decode(value,{stream:true});
+      }
+      const value = JSON.parse(text + decoder.decode());
+      if (!value || Array.isArray(value) || typeof value !== 'object') return unavailable;
+      // A paired site can expose a fresh version even when no operation receipt
+      // is available. This observation cannot by itself confirm causation.
+      const read = selector => {
+        const nodes = document.querySelectorAll(selector);
+        return nodes.length === 1 ? nodes[0] : null;
+      };
+      const same = Object.keys(spec.expected).every(k => k === 'revision' || read(spec.anchors[k])?.innerText?.trim() === spec.expected[k]);
+      const revision = read(spec.anchors.revision)?.innerText?.trim();
+      const observed = same && read(spec.field)?.value === spec.value ?
+        (revision === String(Number(spec.expected.revision)+1) ? 'changed' : 'present') : 'none';
+      const intervened = globalThis.__rawDraftWatches?.get(watchId)?.intervened === true;
+      if (response.status === 404) return value.status === 'missing' && Object.keys(value).length === 1 ? {state:'absent',observed,intervened} : unavailable;
+      const receipt = {};
+      for (const key of [...Object.keys(spec.expected),'operationId','value','previousRevision','status']) {
+        if (typeof value[key] !== 'string' || value[key].length > 160) return unavailable;
+        receipt[key] = value[key];
+      }
+      if (typeof value.applied !== 'boolean') return unavailable;
+      receipt.applied = value.applied;
+      return {state:'found',receipt,observed,intervened};
+    } catch { return unavailable; }
+    finally { clearTimeout(timer); controller.abort(); }
+  }
 };
