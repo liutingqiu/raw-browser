@@ -359,7 +359,7 @@ const tools = [
   {
     name: "raw_run",
     description:
-      "Run a JavaScript snippet with a page bound to this agent's tab: page.goto/click/fill/press/scroll/select/text/html/eval/snapshot/screenshot/waitFor, plus sleep and console. Several steps in one call.",
+      "Run a JavaScript snippet with a page bound to this agent's tab: page.goto/click/fill/press/scroll/select/text/html/eval/snapshot/screenshot/waitFor, plus sleep and console. Bundled managedDraft v1 requires a paired site, explicit scope and proof. Never retry an unknown save.",
     inputSchema: {
       type: "object",
       properties: {
@@ -612,7 +612,7 @@ async function prepareCallContext(name, args, requestId) {
   if (!state) {
     state = { currentTabId: null, sessionTabs: new Set(),
       currentGroup: process.env.RAW_TAB_GROUP ? sanitizeLabel(process.env.RAW_TAB_GROUP) : "",
-      tabGroupCache: new Map(), groupIdByName: new Map(), quarantined: false };
+      tabGroupCache: new Map(), groupIdByName: new Map(), drafts: new Map(), quarantined: false };
     targetStates.set(key, state);
   }
   state.quarantined = cleanupQuarantines.check(cleanupNamespace(target)).blocked;
@@ -781,11 +781,34 @@ async function runPageScript(code, tabId, timeoutMs = 120_000, requestId) {
       const operation = resolvePageOperation(name);
       if (operation === 'goto') checkOrigin(args[0]);
       if (operation === 'perform' && args[0]?.type === 'goto') checkOrigin(args[0].url);
-      if (PAGE_OPERATIONS[operation] !== 'read') mayHaveEffects = true;
+      let draft;
+      if (operation === 'managedDraft') {
+        const request = args[0], contexts = context.state.drafts;
+        for (const [id, record] of contexts) if (record.until <= performance.now()) contexts.delete(id);
+        if (request?.version !== 1) throw new Error('DRAFT_UNSUPPORTED_VERSION: managed draft v1 is required');
+        if (request.step === 'bind' || request.step === 'reconcile') {
+          if (typeof request.spec?.origin !== 'string') throw new Error('DRAFT_INVALID_REQUEST: an origin is required');
+          draft = { tabId, origin:request.spec.origin };
+        } else {
+          draft = contexts.get(request.contextId);
+          if (!draft || draft.tabId !== tabId) throw new Error('DRAFT_CONTEXT_INVALID: observe this tab again');
+        }
+        // Re-read the policy on every step, including across raw_run calls.
+        // Releasing a handle only clears the extension's own resources.
+        if (request.step !== 'release') checkOrigin(draft.origin);
+      }
+      if (PAGE_OPERATIONS[operation] !== 'read' && (!draft || ['prepare','commit'].includes(args[0].step))) mayHaveEffects = true;
       const remaining = deadline - Date.now();
       if (remaining <= 0 || controller.signal.aborted || signal.aborted) throw new Error('raw_run cancelled or deadline exceeded before page operation');
       const result = await runRaw(['page-api', tabId, operation, args], remaining, requestId, signal);
       if (!result.ok) throw new Error(asText(result.value ?? result.text));
+      if (draft) {
+        if (args[0].step === 'bind' && result.value?.contextId) {
+          context.state.drafts.set(result.value.contextId, {...draft, until:performance.now()+(args[0].spec.ttlMs ?? 30_000)});
+        } else if (args[0].step === 'release' || !result.value?.contextId) {
+          context.state.drafts.delete(args[0].contextId);
+        }
+      }
       return result.value;
     };
   }

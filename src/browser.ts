@@ -13,7 +13,9 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { isMainThread, parentPort, Worker } from "node:worker_threads";
-import { resolveBridgeConfig, validateBridgeTarget, type BridgeTarget, type BridgeVersion } from "../scripts/raw-bridge.mjs";
+import { describeDraftEvents, type DraftRequest, type DraftResult } from './managed-draft.ts';
+export { describeDraftEvents, type DraftRequest, type DraftResult, type DraftContext } from './managed-draft.ts';
+import { hasManagedDraft, resolveBridgeConfig, validateBridgeTarget, type BridgeTarget, type BridgeVersion } from "../scripts/raw-bridge.mjs";
 import { truncate } from "./util.ts";
 import { BROWSER_PROFILE, DOWNLOAD_DIR, ensureDir } from "./paths.ts";
 
@@ -33,6 +35,7 @@ export function createPageHandleForTransport(options: {
   knownTargetIds?: Set<string>;
   downloadDirectory?: string;
   externalBridge?: boolean;
+  bridgeVersion?: BridgeVersion;
   signal?: AbortSignal;
 }): PageHandle {
   return new PageHandle(options.pageTransport, 'ws://127.0.0.1/devtools/page/' + encodeURIComponent(options.targetId),
@@ -41,6 +44,7 @@ export function createPageHandleForTransport(options: {
       downloadDirectory: options.downloadDirectory,
       injected: true,
       externalBridge: options.externalBridge ?? true,
+      bridgeVersion: options.bridgeVersion,
       signal: options.signal,
     });
 }
@@ -753,7 +757,7 @@ export type Expectation = { type: "text"; selector?: Locator; text: string; exac
   | ({ type: "download" } & DownloadOptions);
 export type ActionReceipt = { actionAccepted: boolean | null; conditionMatched: boolean; unknown: boolean; evidence: unknown; error?: { code: string; message: string } };
 
-type PageOptions = { browserTransport?: PageTransport; downloadDirectory?: string; injected?: boolean; externalBridge?: boolean; signal?: AbortSignal };
+type PageOptions = { bridgeVersion?: BridgeVersion; browserTransport?: PageTransport; downloadDirectory?: string; injected?: boolean; externalBridge?: boolean; signal?: AbortSignal };
 
 function matching(value: string, pattern?: string | RegExp): boolean {
   if (pattern === undefined) return true;
@@ -2189,11 +2193,41 @@ export class PageHandle {
     });
   }
 
+  /** Opt-in, top-document draft protocol. No fallback to unguarded input. */
+  async managedDraft(request: DraftRequest): Promise<DraftResult> {
+    if (request?.version !== 1 || ('spec' in request && request.spec?.version !== 1)) {
+      throw bridgeTargetError('DRAFT_UNSUPPORTED_VERSION','a managed draft v1 request is required');
+    }
+    if (!['bind','prepare','commit','verify','release','reconcile'].includes(request.step)) {
+      throw bridgeTargetError('DRAFT_INVALID_REQUEST','unsupported draft step');
+    }
+    const version = this.options.injected ? this.options.bridgeVersion : EXTERNAL_BRIDGE ? await verifyBridgeIdentity() : undefined;
+    if (this.options.externalBridge === false || !hasManagedDraft(version)) {
+      throw bridgeTargetError('CAPABILITY_UNSUPPORTED','managed draft v1 requires a ready extension, profile and host epoch');
+    }
+    const result = await this.cdp.send('Raw.managedDraft', request) as DraftResult;
+    const invalid = () => bridgeTargetError('DRAFT_INVALID_RESULT','unrecognized draft response. Inspect before any further action');
+    if (result?.version !== 1 || !Array.isArray(result.events) || typeof result.operationId !== 'string' || !result.operationId ||
+        typeof result.epoch !== 'string' || !result.epoch || !['matched','unknown','ambiguous','mismatch'].includes(result.identity) ||
+        !['untouched','prepared','uncertain'].includes(result.draft) || !['observing','ready','blocked','yielded','released'].includes(result.control) ||
+        !['not_dispatched','possibly_dispatched','accepted'].includes(result.dispatch) ||
+        !['E0','E1','E2','E3'].includes(result.verification?.level) || result.verification?.required !== 'E3' ||
+        typeof result.verification.preExisting !== 'boolean' ||
+        ('contextId' in request && result.contextId !== undefined && result.contextId !== request.contextId)) throw invalid();
+    const facts = describeDraftEvents(result,result.events);
+    if (facts.outcome !== result.outcome || (!facts.gap && facts.dispatch !== result.dispatch) ||
+        result.outcome.startsWith('confirmed_') !== (result.verification.level === 'E3')) throw invalid();
+    return result;
+  }
+
   /** Run one action and verify a declared browser observation; never replay the action. */
   async perform(action: ActionSpec, opts: { expect: Expectation; timeoutMs?: number }): Promise<ActionReceipt> {
     let actionAccepted: boolean | null = false;
     let actionStarted = false;
     try {
+      if ((opts && Object.hasOwn(opts, 'verification')) || (action && Object.hasOwn(action, 'verification'))) {
+        throw bridgeTargetError('DRAFT_STRONG_MODE_REQUIRED','use managedDraft for correlated site proof');
+      }
       if (!opts?.expect || !["click", "fill", "press", "goto"].includes(action?.type)) throw bridgeTargetError("INVALID_ACTION", "a supported action and expectation are required");
       return await this.withDeadline(opts.timeoutMs ?? 30_000, async () => {
         const runAction = async () => {

@@ -15,7 +15,7 @@ export const PAGE_OPERATIONS = Object.freeze({
   waitForDownload: 'write', waitForNavigation: 'write',
   screenshot: 'read', fetch: 'write',
   pause: 'write', controlState: 'read', resume: 'write',
-  perform: 'write', frameResolve: 'read', frameOperation: 'write',
+  perform: 'write', managedDraft: 'write', frameResolve: 'read', frameOperation: 'write',
 });
 export const PAGE_ALIASES = Object.freeze({ select: 'selectOption', waitFor: 'waitForSelector' });
 export function resolvePageOperation(name) {

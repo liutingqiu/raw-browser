@@ -446,3 +446,16 @@ test("TabOwnership: failed close with unavailable verification preserves the ori
     assert.equal(tabs.data.find((tab) => tab.id === tabId).owned, true);
   } finally { a.close(); b.close(); }
 });
+
+test('external adapter exposes a readable page and explicitly refuses managed drafts or foreign writes',async () => {
+  const world=makeWorld(), a=await boot(world), b=await boot(world);
+  try {
+    assert.equal((await a.tool('raw_claim',{label:'only',tabId:'999'})).isError,false);
+    const code='return await page.managedDraft({version:1,step:"bind"})';
+    const before=fs.readFileSync(world.stateFile,'utf8');
+    assert.match((await a.tool('raw_run',{code})).text,/PAGE_METHOD_UNSUPPORTED/);
+    assert.match((await b.tool('raw_run',{tabId:'999',code})).text,/read-only/);
+    assert.equal((await a.tool('raw_tabs')).isError,false);
+    assert.equal(fs.readFileSync(world.stateFile,'utf8'),before);
+  } finally { await Promise.all([a.close(),b.close()]); fs.rmSync(world.home,{recursive:true,force:true}); }
+});

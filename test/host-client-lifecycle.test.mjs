@@ -103,10 +103,18 @@ test("Native host: per-socket identity, addressed events, disconnect cleanup and
     const b = await socket(port, token, '/devtools/browser/raw-chrome'); sockets.push(b.ws);
     const p = await socket(port, token, '/devtools/page/101'); sockets.push(p.ws);
     const q = await socket(port, token, '/devtools/page/101'); sockets.push(q.ws);
+    p.ws.send(JSON.stringify({id:901,method:'Raw.managedDraft',params:{version:1,step:'bind'}}));
+    const weak = await until(() => p.received.find(m => m.id === 901));
+    assert.match(weak.error.message,/CAPABILITY_UNSUPPORTED/);
+    assert.equal(requests.some(r=>r.payload?.method==='Raw.managedDraft'),false);
+    child.stdin.write(frame({kind:'hello',profileId:'test-profile',protocolVersion:'1',version:'test',
+      capabilities:['client-lifecycle-v1','managed-draft-v1']}));
+    await until(()=>nativeMessages.find(m=>m.kind==='helloAck' && m.capabilities.includes('managed-draft-v1')));
     const aid = (await a.call('Target.setDiscoverTargets', { discover: true })).clientId;
     const bid = (await b.call('Target.setDiscoverTargets', { discover: false })).clientId;
     const pid = (await p.call('Page.enable')).clientId;
     const qid = (await q.call('Page.enable')).clientId;
+    assert.equal((await p.call('Raw.managedDraft',{version:1,step:'bind'})).clientId,pid);
     assert.equal(new Set([aid, bid, pid, qid]).size, 4);
     assert.match(aid, /^[a-f0-9]{32}$/);
     child.stdin.write(frame({ kind: 'browserEvent', clientId: aid, method: 'Test.discovery', params: {} }));

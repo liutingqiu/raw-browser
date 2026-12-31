@@ -856,7 +856,7 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
     string? maintenanceRequestId;
     TaskCompletionSource<JsonObject>? maintenanceAck;
     int nativeClosed;
-    sealed record ExtensionIdentity(string? Version, string? UserAgent, string? Protocol, string? ProfileId, string? Email, bool ClientLifecycle, bool MaintenanceHold);
+    sealed record ExtensionIdentity(string? Version, string? UserAgent, string? Protocol, string? ProfileId, string? Email, bool ClientLifecycle, bool MaintenanceHold, bool ManagedDraft);
     ExtensionIdentity? extensionIdentity;
     ExtensionIdentity? Identity => Volatile.Read(ref extensionIdentity);
     public string? ExtensionVersion => Identity?.Version;
@@ -871,14 +871,15 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
     public bool ClientLifecycleCompatible => Identity is { Protocol: "1", ClientLifecycle: true };
     public bool MaintenanceHoldCompatible => Identity is { Protocol: "1", MaintenanceHold: true };
     public bool Maintenance { get { lock (operationGate) return maintenance; } }
-    static JsonArray DescribeCapabilities(bool lifecycle, bool hold)
+    static JsonArray DescribeCapabilities(bool lifecycle, bool hold, bool draft)
     {
         var result = new JsonArray("host-maintenance-retire-v1");
         if (lifecycle) result.Add("client-lifecycle-v1");
         if (hold) result.Add("maintenance-reconnect-hold-v1");
+        if (lifecycle && draft) result.Add("managed-draft-v1");
         return result;
     }
-    public JsonArray Capabilities => DescribeCapabilities(ClientLifecycleCompatible, MaintenanceHoldCompatible);
+    public JsonArray Capabilities => Describe().Capabilities;
     public bool Ready => !Maintenance && NativeConnected && ClientLifecycleCompatible && !string.IsNullOrWhiteSpace(ProfileId);
 
     public sealed record StatusSnapshot(string? ExtensionVersion, string? ExtensionUserAgent, string? ExtensionProtocol,
@@ -895,7 +896,7 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
         return new StatusSnapshot(identity?.Version, identity?.UserAgent, identity?.Protocol, identity?.ProfileId,
             identity?.Email, identity is not null, connected, protocol, lifecycle,
             !retiring && connected && lifecycle && !string.IsNullOrWhiteSpace(identity?.ProfileId), retiring, active,
-            DescribeCapabilities(lifecycle, protocol && identity?.MaintenanceHold == true));
+            DescribeCapabilities(lifecycle, protocol && identity?.MaintenanceHold == true, identity?.ManagedDraft == true));
     }
 
     sealed class OperationLease(NativeChannel owner) : IDisposable
@@ -1099,6 +1100,9 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
             throw new InvalidOperationException("PROTOCOL_UNSUPPORTED: update the extension and native host to compatible versions");
         if (op == "cdp" && payload["clientId"] is not null && !ClientLifecycleCompatible)
             throw new InvalidOperationException("CAPABILITY_UNSUPPORTED: update the extension and native host together for isolated client sessions");
+        if (op == "cdp" && payload["method"]?.GetValue<string>() == "Raw.managedDraft" &&
+            (!Ready || Identity?.ManagedDraft != true || payload["tabId"] is null || payload["clientId"] is null))
+            throw new InvalidOperationException("CAPABILITY_UNSUPPORTED: managed draft v1 requires a ready page channel");
         var requestId = Guid.NewGuid().ToString("N");
         var completion = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
         var requestSent = false;
@@ -1287,6 +1291,8 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
                             capabilities.Any(capability => capability is JsonValue value && value.TryGetValue<string>(out var name) && name == "client-lifecycle-v1");
                         var maintenanceHold = message["capabilities"] is JsonArray holdCapabilities &&
                             holdCapabilities.Any(capability => capability is JsonValue value && value.TryGetValue<string>(out var name) && name == "maintenance-reconnect-hold-v1");
+                        var managedDraft = message["capabilities"] is JsonArray draftCapabilities &&
+                            draftCapabilities.Any(capability => capability is JsonValue value && value.TryGetValue<string>(out var name) && name == "managed-draft-v1");
                         var profileId = message["profileId"]?.GetValue<string>();
                         var accountEmail = message["email"]?.GetValue<string>();
                         if (string.IsNullOrEmpty(accountEmail) &&
@@ -1296,7 +1302,7 @@ sealed class NativeChannel(Stream input, Stream output, string browserKind, Acti
                             if (!string.IsNullOrEmpty(accountEmail)) message["email"] = accountEmail;
                         }
                         Volatile.Write(ref extensionIdentity, new ExtensionIdentity(extensionVersion, extensionUserAgent,
-                            extensionProtocol, profileId, accountEmail, clientLifecycle, maintenanceHold));
+                            extensionProtocol, profileId, accountEmail, clientLifecycle, maintenanceHold, managedDraft));
                         message["bridgeEpoch"] = bridgeEpoch;
                         log($"extension hello version={ExtensionVersion} protocol={ExtensionProtocol} profileResolved={!string.IsNullOrEmpty(ProfileId)}");
                         if (!string.IsNullOrEmpty(ExtensionProtocol) && ExtensionProtocol != "1")

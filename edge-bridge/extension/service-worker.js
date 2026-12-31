@@ -2,7 +2,7 @@ const HOST = "com.raw.edge_bridge";
 const KEEPALIVE_ALARM = "raw-bridge-keepalive";
 const MAINTENANCE_STORAGE_KEY = "rawMaintenanceHold";
 const SCOPED_CONTROLS_STORAGE_KEY = "rawScopedControls";
-importScripts("bridge-core.js");
+importScripts("draft-contract.js", "draft-page.js", "draft-proof.js", "draft-pending.js", "draft-control.js", "bridge-core.js");
 
 let nativePort;
 let reconnectTimer;
@@ -154,6 +154,7 @@ function post(message, sourcePort) {
 
 function dropPort(port) {
   if (nativePort !== port) return;
+  bridge.setDraftAvailability(false);
   nativePort = undefined;
   helloSent = false;
   hostReady = null;
@@ -229,7 +230,8 @@ function connect() {
         protocolVersion: "1",
         userAgent: navigator.userAgent,
         profileId: identity.profileId,
-        capabilities: ["client-lifecycle-v1", ...(chrome.storage.session ? ["maintenance-reconnect-hold-v1"] : [])],
+        capabilities: ["client-lifecycle-v1", ...(chrome.storage.session ? ["maintenance-reconnect-hold-v1"] : []),
+          ...(globalThis.RawDraftControl && chrome.scripting?.executeScript && chrome.storage.session ? ["managed-draft-v1"] : [])],
       }, port);
       if (helloSent) connectionCode = "AWAITING_HOST";
     })
@@ -253,10 +255,12 @@ async function handleNativeMessage(message, sourcePort = nativePort) {
   if (sourcePort !== nativePort) return;
   if (message?.kind === "helloAck") {
     hostCapabilities = Array.isArray(message.capabilities) ? message.capabilities.filter((value) =>
-      ["client-lifecycle-v1", "host-maintenance-retire-v1", "maintenance-reconnect-hold-v1"].includes(value)) : [];
+      ["client-lifecycle-v1", "host-maintenance-retire-v1", "maintenance-reconnect-hold-v1", "managed-draft-v1"].includes(value)) : [];
     const profileMatches = Boolean(identity.profileId) && message.profileId === identity.profileId;
+    if (hostEpoch && hostEpoch !== message.bridgeEpoch) bridge.setDraftAvailability(false);
     hostEpoch = typeof message.bridgeEpoch === "string" ? message.bridgeEpoch : "";
     hostReady = message.ready === true && message.protocolVersion === "1" && profileMatches && Boolean(hostEpoch) && hostCapabilities.includes("client-lifecycle-v1");
+    bridge.setDraftAvailability(hostReady && hostCapabilities.includes("managed-draft-v1"));
     connectionCode = !profileMatches ? "PROFILE_MISMATCH" : hostReady ? "READY"
       : message.protocolVersion !== "1" ? "PROTOCOL_UNSUPPORTED" : !hostCapabilities.includes("client-lifecycle-v1") ? "CAPABILITY_UNSUPPORTED" : !hostEpoch ? "HOST_IDENTITY_UNRESOLVED" : "PROFILE_UNRESOLVED";
     return;

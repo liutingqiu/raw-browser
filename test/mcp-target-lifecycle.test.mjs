@@ -127,3 +127,42 @@ test('a later deny revokes session approval before any navigation', { timeout: 2
     assert.equal(w.bridges[0].state.calls.some((call) => call.path?.startsWith('/json/new')), false);
   } finally { await w.close(); }
 });
+
+for (const subprocess of [false,true]) test('managed draft preserves ownership and refuses weak MCP modes with readable legacy pages, subprocess='+subprocess,async () => {
+  const w = await world(subprocess);
+  try {
+    const client = w.client;
+    assert.equal((await client.tool('raw_claim',{label:'worker',tabId:'1'})).isError,false);
+    const code = "return await page.managedDraft({version:1,step:'bind',spec:{version:1,origin:'https://profile-a.test'}})";
+    const weak = await client.tool('raw_run',{code});
+    assert.equal(weak.isError,true);
+    assert.match(weak.text,subprocess ? /PAGE_METHOD_UNSUPPORTED/ : /CAPABILITY_UNSUPPORTED/);
+    const read = await client.tool('raw_run',{code:'return await page.url()'});
+    assert.equal(read.text,'returned: https://profile-a.test/');
+    assert.equal(w.bridges[0].state.calls.some(c=>c.method==='Raw.managedDraft' || c.method==='Raw.click'),false);
+  } finally { await w.close(); }
+});
+
+test('a new origin denial blocks prepare and commit even after the original managed binding',async () => {
+  const w = await world();
+  try {
+    const client=w.client, state=w.bridges[0].state;
+    state.version={'Raw-Extension-Protocol':'1','Raw-Capabilities':['client-lifecycle-v1','managed-draft-v1']};
+    const epoch=crypto.randomUUID(),operationId=crypto.randomUUID(),contextId=crypto.randomUUID();
+    state.draft=()=>({version:1,operationId,epoch,contextId,control:'observing',identity:'matched',draft:'untouched',
+      dispatch:'not_dispatched',outcome:'not_dispatched',verification:{level:'E1',required:'E3',preExisting:false},
+      events:['proposed','bound'].map((phase,i)=>({phase,seq:i+1,elapsedMs:i,operationId,epoch}))});
+    const spec=(await import('../test-support/draft-site.mjs')).draftSpec('https://profile-a.test/draft/one/');
+    const run=request=>client.tool('raw_run',{code:'return await page.managedDraft('+JSON.stringify(request)+')'});
+    assert.equal((await client.tool('raw_claim',{label:'worker',tabId:'1'})).isError,false);
+    const b=await run({version:1,step:'bind',spec});
+    assert.equal(b.isError,false,b.text);
+    fs.writeFileSync(path.join(w.home,'permissions.json'),JSON.stringify({defaultAccess:'allow',origins:{[spec.origin]:{access:'deny'}}}));
+    for (const step of ['prepare','commit','verify']) assert.match((await run({version:1,step,contextId})).text,/blocked/);
+    assert.match((await run({version:1,step:'reconcile',spec})).text,/blocked/);
+    assert.equal(state.calls.filter(c=>c.method==='Raw.managedDraft').length,1);
+    assert.equal((await run({version:1,step:'release',contextId})).isError,false);
+    assert.match((await run({version:1,step:'commit',contextId})).text,/DRAFT_CONTEXT_INVALID/);
+    assert.deepEqual(state.calls.filter(c=>c.method==='Raw.managedDraft').map(c=>c.params.step),['bind','release']);
+  } finally { await w.close(); }
+});

@@ -191,6 +191,16 @@ export function validateBridgeTarget(target, version) {
   });
 }
 
+/** A successful legacy handshake alone cannot promise draft arbitration. */
+export function hasManagedDraft(version) {
+  const capabilities = version?.['Raw-Capabilities'];
+  return version?.['Raw-Ready'] === true && version['Raw-Maintenance'] !== true &&
+    version['Raw-Extension-Protocol'] === '1' && Array.isArray(capabilities) &&
+    ['client-lifecycle-v1','managed-draft-v1'].every(item => capabilities.includes(item)) &&
+    ['Raw-Profile-Id','Raw-Bridge-Epoch','Raw-Extension-Version'].every(key =>
+      typeof version[key] === 'string' && version[key].trim() !== '');
+}
+
 export function resolveBridgeConfig({
   browser = isChromeTarget ? "chrome" : "edge",
   env = process.env,
@@ -712,6 +722,7 @@ export function createBridgeClient({
         try {
           socket.send(JSON.stringify({ id, method, params, timeoutMs: remaining,
             ...(trace ? { traceId: trace.id, traceTimings: trace.timings } : {}) }));
+          channel.sent++;
         } catch (error) {
           if (pending.delete(id)) {
             clearTimeout(timer);
@@ -736,6 +747,7 @@ export function createBridgeClient({
       on,
       opened: false,
       closed: false,
+      sent: 0,
       helpersInstalled: false,
       inFlight: 0,
       lastUsedAt: Date.now(),
@@ -957,15 +969,19 @@ export function createBridgeClient({
     return String(active.id);
   }
 
-  async function withPage(tabId, fn, ctx = {}, { idempotent = false } = {}) {
+  async function withPage(tabId, fn, ctx = {}, { idempotent = false, replay = true } = {}) {
     const resolvedId = await resolveTab(tabId, ctx);
     const attempt = async (fresh) => {
       const { channel, reused, key } = acquireChannel("page", resolvedId, ctx, fresh);
       channel.inFlight += 1;
+      const sentAtStart = channel.sent;
       try {
         return await fn(channel, resolvedId);
       } catch (error) {
-        const canRetry = reused && !fresh && error?.code === "WS_CLOSED" && (error.beforeSend === true || idempotent);
+        // A subsequent observation may fail *before* its send, even though a
+        // previous action already ran. Never replay that compound operation.
+        const canRetry = replay && reused && !fresh && error?.code === "WS_CLOSED" &&
+          (idempotent || (error.beforeSend === true && channel.sent === sentAtStart));
         if (canRetry) {
           evictChannel(key, channel);
           return await attempt(true);
@@ -1035,10 +1051,17 @@ export function createBridgeClient({
       if (!method) throw targetError('PAGE_METHOD_UNSUPPORTED', 'unsupported tab-bound page operation: ' + name);
       const args = typeof rawArgs === 'string' ? JSON.parse(rawArgs) : rawArgs;
       if (!Array.isArray(args)) throw new Error('page-api arguments must be an array');
+      const draft = method === 'managedDraft';
+      if (draft) {
+        if (!pooling || !tabId || !hasManagedDraft(ctx.target.version)) {
+          throw targetError('CAPABILITY_UNSUPPORTED','managed draft v1 requires an explicit tab and a verified persistent bridge');
+        }
+        if (args.length !== 1) throw targetError('DRAFT_INVALID_REQUEST','expected one managed draft request');
+      }
       const id = await resolveTab(tabId, ctx);
       return await withPage(id, async (channel) => {
-        const { channel: browserChannel } = acquireChannel('browser', null, ctx);
-        browserChannel.inFlight++;
+        const browserChannel = draft ? undefined : acquireChannel('browser', null, ctx).channel;
+        if (browserChannel) browserChannel.inFlight++;
         const deadline = Date.now() + ctx.timeoutMs;
         const unsubscribers = [];
         const transport = (socket) => ({
@@ -1057,12 +1080,13 @@ export function createBridgeClient({
         try {
           const { createPageHandleForTransport } = await import('../dist/browser.js');
           const page = createPageHandleForTransport({
-            pageTransport: transport(channel), browserTransport: transport(browserChannel),
+            pageTransport: transport(channel), browserTransport: browserChannel && transport(browserChannel),
+            bridgeVersion: ctx.target.version,
             targetId: id, externalBridge: true, signal: ctx.signal,
             downloadDirectory: env.RAW_DOWNLOAD_DIR || path.join(env.RAW_HOME || path.join(os.homedir(), '.raw'), 'downloads'),
           });
           // A detached target must fail here; never silently use the active tab.
-          await channel.send('Page.enable', {}, Math.max(1, deadline - Date.now()), ctx.signal);
+          if (!draft) await channel.send('Page.enable', {}, Math.max(1, deadline - Date.now()), ctx.signal);
           if (method === 'frameResolve') {
             const frame = await page.frame(args[0]);
             return { id: frame.id, url: frame.url, loaderId: frame.loaderId };
@@ -1080,11 +1104,13 @@ export function createBridgeClient({
           return await page[method](...args);
         } finally {
           for (const off of unsubscribers) off();
-          browserChannel.inFlight = Math.max(0, browserChannel.inFlight - 1);
-          browserChannel.lastUsedAt = Date.now();
-          if (!pooling) await browserChannel.close();
+          if (browserChannel) {
+            browserChannel.inFlight = Math.max(0, browserChannel.inFlight - 1);
+            browserChannel.lastUsedAt = Date.now();
+            if (!pooling) await browserChannel.close();
+          }
         }
-      }, ctx);
+      }, ctx, { replay:false });
     },
     async status(ctx) {
       const cfg = ctx.target;

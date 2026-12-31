@@ -15,3 +15,4 @@ export function resolveBridgeConfig(options?: {
   env?: NodeJS.ProcessEnv;
 }): BridgeTarget;
 export function validateBridgeTarget(target: BridgeTarget, version: BridgeVersion): BridgeTarget;
+export function hasManagedDraft(version?: BridgeVersion): boolean;

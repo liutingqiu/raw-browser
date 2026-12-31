@@ -69,3 +69,11 @@ U04、U13、U16 对应 C01–03 和 V1。接线前新增的四条失败路径在
 - 一次下发后仅对明确缺失的回执在 750 ms 预算内最多查询三次，不追加动作。观测按顺序保留。跨客户端恢复核查不并发，不恢复批准。按下尚未落定时仍挡住资源。
 
 node --no-warnings --test --test-concurrency=2 test/{draft-*,client-lifecycle,extension-browser-cancel,extension-input,scoped-handoff}.test.mjs 128/128，npm run typecheck 与真实 Chrome smoke-page-contracts 11/11。默认并发首跑 127/128，旧别名模拟测试的第二次存储在 15 ms 测试用时限内未完成，后续需复查。此时新入口仍未在运行时开放。回退先停止受管写入、逐笔查证，不能删除未决记录后重发。
+
+## R1 / A07　固定通道与混合版本 · 起点 7820a91
+
+U04、U11、U13、U16，C01–03。四项新路由测试接入前 0/4。新增 page.managedDraft({version:1,step,…})，使用现有脚本 RPC 的动态方法表、MCP 会话、profile 与 host epoch 固定的 page socket，每步只发送一条 Raw.managedDraft，不另开浏览器 socket、MCP 或常驻服务。扩展和宿主双方必须有 managed-draft-v1、client-lifecycle-v1、就绪及身份。受管请求的原始来源按每一步当前策略复查，跨客户端句柄无效。授权未扩展，不读取登录材料。原始 CDP 与任意脚本不受此仲裁保证。原 perform 保持条件语义，带 verification 强要求时先拒绝，避免未知选项悄悄执行点击。
+
+- npm run build、npm run typecheck 与新版原生宿主构建通过。test/draft-routing.test.mjs 从 0/4 到 4/4，加入第二命令发送前断线反例后 5/5。复用通道上的第二条命令失败不得重做第一条输入。page-api 整体不再自动重跑。
+- test/{draft-routing,mcp-target-lifecycle,page-script,tab-ownership-mcp,raw-bridge,runtime-workflows}.test.mjs 82/82（追加第五个路由样例前）。含强制子进程、外部适配器、无能力、origin 被撤销、陌生标签、取消与旧读取。test/host-client-lifecycle.test.mjs 2/2，真实 Linux host 与模拟旧扩展握手无该能力时拒绝受管操作，新握手使用同一 page 客户端。
+- 入口须调用者显式选择，旧宿主不会回传能力；不足时停写，回退可撤销该能力声明并仅查证结果。环境和正式候选均待 A08，未替换日常安装。

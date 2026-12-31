@@ -11,7 +11,7 @@ export async function identityBridge(profileId, token = 'fixture-token') {
   const sockets = new Set();
   const state = { profileId, epoch: 'epoch-' + profileId, token, calls: [], groupId: -1, onUrl: null, traceEcho: false, responseDelay: null };
   const version = () => ({ Browser: "RawChromeBridge/0.9.2", "Raw-Extension-Version": "0.9.2",
-    "Raw-Profile-Id": state.profileId, "Raw-Bridge-Epoch": state.epoch, "Raw-Ready": true });
+    "Raw-Profile-Id": state.profileId, "Raw-Bridge-Epoch": state.epoch, "Raw-Ready": true, ...state.version });
   const server = http.createServer((req, res) => {
     state.calls.push({ path: req.url, epoch: req.headers['x-raw-bridge-epoch'], traceId: req.headers['x-raw-trace-id'] });
     if (state.traceEcho && req.headers['x-raw-trace-id']) {
@@ -34,6 +34,7 @@ export async function identityBridge(profileId, token = 'fixture-token') {
   server.on('upgrade', (req, socket) => {
     const url = new URL(req.url, 'http://localhost');
     if (url.searchParams.get('bridgeEpoch') !== state.epoch) { socket.end('HTTP/1.1 409 Conflict\r\n\r\n'); return; }
+    (state.channels ??= []).push(url.pathname);
     sockets.add(socket); socket.on('close', () => sockets.delete(socket));
     const accept = crypto.createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
     socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n\r\n');
@@ -62,6 +63,7 @@ export async function identityBridge(profileId, token = 'fixture-token') {
           if (isUrl) state.onUrl?.();
           result = { result: { value: isUrl ? 'https://' + profileId + '.test/' : true } };
         }
+        if (message.method === 'Raw.managedDraft') result = state.draft?.(message.params) ?? {};
         if (message.method === 'Raw.findGroup') result = { groupId: null };
         if (message.method === 'Raw.groupTabs') { state.groupId = 5; result = { groupId: 5 }; }
         const rawTrace = state.traceEcho && message.traceId ? { traceId: typeof state.traceEcho === 'string' ? state.traceEcho : message.traceId, hostMs: 2, extensionObserved: true, extensionMs: 1 } : undefined;
