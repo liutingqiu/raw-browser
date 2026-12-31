@@ -1,9 +1,9 @@
 // Standalone research material; no imports from the browser runtime.
 import { readFileSync, readdirSync, realpathSync, existsSync, mkdirSync, writeFileSync, linkSync, unlinkSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { join, dirname } from 'node:path';
+import { join, dirname, basename } from 'node:path';
 import { strict as assert } from 'node:assert';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
 const origin = '2026-12-30';
@@ -81,12 +81,41 @@ export function resume(id, baseDir = root) {
     assert.equal(realpathSync(history), history, '续档目录不得为链接');
     for (const file of readdirSync(history).filter(f => f.endsWith('.json')).sort()) {
       assert.equal(file, revisionFile(data.revision + 1), '续档缺失或重复');
-      advance(data, JSON.parse(ownFile(join(history, file))));
+      advance(data, readRevision(history, data.revision + 1));
     }
   }
   return data;
 }
 const revisionFile = n => String(n).padStart(8, '0') + '.json';
+// Never replace a published revision. A reviewed erratum may incorporate only
+// the author's wording from the same dated row. Both source versions are pinned.
+const digest = s => createHash('sha256').update(s).digest('hex');
+export function readRevision(history, n) {
+  const file = join(history, revisionFile(n));
+  const raw = ownFile(file), update = JSON.parse(raw);
+  if (!existsSync(file + '.correction')) return update;
+  const note = JSON.parse(ownFile(file + '.correction'));
+  assert.deepEqual(Object.keys(note).sort(), ['authored','fields','id','line','original','part','reason']);
+  assert.equal(note.original, digest(raw));
+  assert.equal(update.memories.length, 1);
+  const memory = update.memories[0];
+  assert.equal(note.id, memory.id);
+  assert(nonempty(note.reason) && Number.isInteger(note.part) && note.part >= 1 && note.part <= 5);
+  assert(Number.isInteger(note.line) && note.line >= 1 && note.line <= 7);
+  assert(Array.isArray(note.fields) && note.fields.length && note.fields.every(f => ['now', 'trace', 'event'].includes(f)));
+  const source = join(dirname(dirname(history)), 'journal', basename(history), 'part-' + note.part + '.jsonl');
+  const row = JSON.parse(ownFile(source).split(/\r?\n/)[note.line - 1]);
+  assert.equal(note.authored, digest(JSON.stringify(row)));
+  assert.equal(row.date, memory.date);
+  assert.equal(row.time, memory.time);
+  for (const field of note.fields) {
+    assert(nonempty(row[field]));
+    if (field === 'now') update.state.now = row.date + ' ' + row.time + '，' + row.now;
+    else memory[field] = row[field];
+  }
+  return update;
+}
+
 function advance(data, update) {
   assert.deepEqual(Object.keys(update).sort(), ['base', 'memories', 'state']);
   assert.equal(update.base, data.revision, '续档版本冲突，请重新载入');
@@ -134,14 +163,14 @@ export function importDays(id, rows, baseDir = root) {
     revision: 0, memories: current.memories.filter(m => !m.time) };
   assert(dateOK(rows[0].date), '起始日期无效');
   for (let i = 1; i <= current.revision; i++) {
-    const saved = JSON.parse(ownFile(join(current.history, revisionFile(i))));
+    const saved = readRevision(current.history, i);
     if (saved.state.as_of >= rows[0].date) break;
     advance(replay, saved);
   }
   for (const row of rows) {
     const update = dailyUpdate(replay, row);
     if (replay.revision < current.revision) {
-      assert.deepEqual(update, JSON.parse(ownFile(join(current.history, revisionFile(replay.revision + 1)))), '已保存的日期不可改写');
+      assert.deepEqual(update, readRevision(current.history, replay.revision + 1), '已保存的日期不可改写');
     } else planned.push(update);
     advance(replay, update);
   }

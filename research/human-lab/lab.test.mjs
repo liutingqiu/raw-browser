@@ -1,4 +1,6 @@
 import { test } from 'node:test';
+import { createHash } from 'node:crypto';
+const digest = s => createHash('sha256').update(s).digest('hex');
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, writeFileSync, readdirSync, mkdirSync, copyFileSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -90,4 +92,37 @@ test('daily import preflights the full segment, detects gaps and resumes identic
   assert.equal(d.memories.at(-1).id,'U01-M010');
   assert.equal(d.state.as_of,'2027-01-01');
   assert.equal(d.state.city, resume('U01', dir).state.city);
+});
+
+test('a late author correction stays separate, pinned to one original and a single authored day', t => {
+  const dir = fixture(t), rows = [row('2026-12-31'), row('2027-01-01')];
+  importDays('U01', rows, dir);
+  const { history } = resume('U01', dir);
+  const file = join(history, '00000002.json');
+  const original = readFileSync(file, 'utf8');
+  const path = join(dir, '.local', 'journal', 'U01');
+  mkdirSync(path, {recursive:true});
+  const final = { ...rows[1], now:'门口。', event:'想起的是今天的事。' };
+  const source = join(path, 'part-1.jsonl');
+  writeFileSync(source, JSON.stringify(rows[0]) + '\n' + JSON.stringify(final) + '\n');
+  assert.throws(() => importDays('U01', [rows[0],final], dir), /不可改写/);
+  const note = { id:'U01-M010', part:1, line:2, reason:'本人在导入之后改正笔误。',
+    original: digest(original.trim()), authored: digest(JSON.stringify(final)), fields:['now','event'] };
+  const publish = delta => writeFileSync(file + '.correction', JSON.stringify({ ...note, ...delta }));
+  publish({});
+  const corrected = resume('U01', dir);
+  assert.equal(corrected.revision, 2);
+  assert.equal(corrected.memories.at(-1).event, final.event);
+  assert.equal(corrected.state.now, '2027-01-01 20:15，门口。');
+  assert.equal(importDays('U01', [rows[0],final], dir), 0);
+  assert.throws(() => importDays('U01', rows, dir), /不可改写/);
+  assert.equal(readFileSync(file,'utf8'), original);
+  for (const delta of [{id:'U02-M010'}, {original:'bad'}, {authored:'bad'}, {part:'../U02'},
+    {fields:['date']}, {line:1}, {fields:['event','born']}]) {
+    publish(delta);
+    assert.throws(() => resume('U01', dir));
+  }
+  publish({});
+  writeFileSync(source, JSON.stringify(rows[0]) + '\n' + JSON.stringify(rows[1]) + '\n');
+  assert.throws(() => resume('U01', dir));
 });
