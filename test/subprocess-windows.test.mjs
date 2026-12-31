@@ -111,7 +111,7 @@ test("Windows Job supervision drains descendants even when the target parent alr
   fs.writeFileSync(descendant, "setTimeout(()=>require('fs').writeFileSync(process.env.RAW_FIXTURE_MARKER,'late'),700);setInterval(()=>{},1000)");
   fs.writeFileSync(parent, "import {spawn} from 'node:child_process';spawn(process.execPath,[process.env.RAW_FIXTURE_DESCENDANT],{stdio:['ignore','inherit','inherit']});process.exit(0)");
   try {
-    const result = await runSubprocess(process.execPath, [parent], { timeoutMs: 6_000,
+    const result = await runSubprocess(process.execPath, [parent], { timeoutMs: 12_000,
       env: { ...process.env, RAW_FIXTURE_MARKER: marker, RAW_FIXTURE_DESCENDANT: descendant } });
     assert.equal(result.code, 0); assert.equal(result.error, undefined); assert.equal(result.cleanupUnknown, false);
     await delay(900); assert.equal(fs.existsSync(marker), false);

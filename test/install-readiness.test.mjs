@@ -329,7 +329,8 @@ test("readiness committed cleanup failure cannot roll back a healthy candidate u
   const f = transactionFixture(t), remove = fs.rmSync;
   let injected = false;
   fs.rmSync = function (target, options) {
-    if (!injected && path.dirname(String(target)) === f.plan.installRoot && path.basename(String(target)).startsWith(".rollback-")) {
+    const norm = (p) => process.platform === "win32" ? path.resolve(String(p)).toLowerCase() : path.resolve(String(p));
+    if (!injected && norm(path.dirname(String(target))) === norm(f.plan.installRoot) && path.basename(String(target)).startsWith(".rollback-")) {
       injected = true;
       remove.call(this, target, options);
       throw Object.assign(new Error("fixture post-commit cleanup failure"), { code: "EIO" });

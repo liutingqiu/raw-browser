@@ -367,7 +367,7 @@ try {
           if (-not $snapshot.Exists) {
             if (Test-Path -LiteralPath $snapshot.Key) { Remove-Item -LiteralPath $snapshot.Key -Recurse -Force }
           } elseif ($snapshot.HasDefault) {
-            New-Item -Path $snapshot.Key -Force | Out-Null
+            if (-not (Test-Path -LiteralPath $snapshot.Key)) { New-Item -Path $snapshot.Key -Force | Out-Null }
             $subKey = ($snapshot.Key -replace '^HKCU:[/\\]+', '').Replace('/', '\')
             $reg = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($subKey, $true)
             if ($null -eq $reg) { throw "cannot open registry key for rollback: $($snapshot.Key)" }

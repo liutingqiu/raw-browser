@@ -118,7 +118,7 @@ test("Onboarding: explicit select atomically updates only current.json and prese
   assert.deepEqual(JSON.parse(fs.readFileSync(world.current, "utf8")), { mode: "chrome-extension", profile: "/private/direct-profile", account: "profile-1", custom: { keep: true } });
   const after = snapshot(world.rawHome);
   const changed = Object.keys(after).filter((file) => after[file] !== before[file]);
-  assert.deepEqual(changed.sort(), ["browser-profiles/current.json", path.relative(world.rawHome, data.backup)].sort());
+  assert.deepEqual(changed.sort(), [path.join("browser-profiles", "current.json"), path.relative(world.rawHome, data.backup)].sort());
   assert.ok(!Object.keys(after).some((file) => file.endsWith(".lock") || file.includes(".new-")));
   if (process.platform !== "win32") { assert.equal(fs.statSync(data.backup).mode & 0o777, 0o600); assert.equal(fs.statSync(world.current).mode & 0o777, 0o600); }
   assert.doesNotMatch(result.stdout + result.stderr, /secret-|private-account|direct-profile|custom/);

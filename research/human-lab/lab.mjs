@@ -1,7 +1,7 @@
 // Standalone research material; no imports from the browser runtime.
 import { readFileSync, readdirSync, realpathSync, existsSync, mkdirSync, writeFileSync, linkSync, unlinkSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { join, dirname, basename } from 'node:path';
+import { join, dirname, basename, relative } from 'node:path';
 import { strict as assert } from 'node:assert';
 import { randomUUID, createHash } from 'node:crypto';
 
@@ -74,24 +74,31 @@ function validate(state, memories, person, previous) {
   assert.equal(last, as_of, '最后一次记忆和现场日期不符');
 }
 
-function ownFile(path) {
-  assert.equal(realpathSync(path), path, '禁止通过链接跨档读取');
+function assertNoSymlinkUnder(rootDir, target) {
+  const realRoot = realpathSync(rootDir);
+  const expected = join(realRoot, relative(rootDir, target));
+  assert.equal(realpathSync(target), expected, '禁止通过链接跨档读取');
+}
+
+function ownFile(rootDir, path) {
+  assertNoSymlinkUnder(rootDir, path);
   return readFileSync(path, 'utf8').trim();
 }
 
 export function resume(id, baseDir = root) {
   const person = cast.find(p => p.id === id);
   assert(person && /^U(0[1-9]|1[0-9])$/.test(id), '请输入 U01 至 U19');
-  const dir = join(baseDir, 'people', id);
-  const life = ownFile(join(dir, 'life.md'));
+  const realBase = realpathSync(baseDir);
+  const dir = join(realBase, 'people', id);
+  const life = ownFile(realBase, join(dir, 'life.md'));
   assert.equal(digest(life),biographies[id],id + ' 自传与初始档案不一致');
-  const state = JSON.parse(ownFile(join(dir, 'state.json')));
-  const memories = ownFile(join(dir, 'memory.jsonl')).split(/\r?\n/).map(line => JSON.parse(line));
+  const state = JSON.parse(ownFile(realBase, join(dir, 'state.json')));
+  const memories = ownFile(realBase, join(dir, 'memory.jsonl')).split(/\r?\n/).map(line => JSON.parse(line));
   validate(state, memories, person);
-  const history = join(baseDir, '.local', 'continuity', id);
+  const history = join(realBase, '.local', 'continuity', id);
   const data = {person:structuredClone(person), life, state, memories, history, revision: 0};
   if (existsSync(history)) {
-    assert.equal(realpathSync(history), history, '续档目录不得为链接');
+    assertNoSymlinkUnder(realBase, history);
     const names = readdirSync(history);
     for (const file of names.filter(f=>f.endsWith('.correction'))) {
       assert(/^\d{8}\.json\.correction$/.test(file) && names.includes(file.slice(0,-'.correction'.length)), '勘误缺少对应的原始版本');
@@ -107,10 +114,11 @@ const revisionFile = n => String(n).padStart(8, '0') + '.json';
 // Never replace a published revision. A reviewed erratum may incorporate only
 // the author's wording from the same dated row. Both source versions are pinned.
 export function readRevision(history, n) {
+  const base = realpathSync(dirname(dirname(dirname(history))));
   const file = join(history, revisionFile(n));
-  const raw = ownFile(file), update = JSON.parse(raw);
+  const raw = ownFile(base, file), update = JSON.parse(raw);
   if (!existsSync(file + '.correction')) return update;
-  const note = JSON.parse(ownFile(file + '.correction'));
+  const note = JSON.parse(ownFile(base, file + '.correction'));
   assert.deepEqual(Object.keys(note).sort(), ['authored','fields','id','line','original','part','reason']);
   assert.equal(note.original, digest(raw));
   assert.equal(update.memories.length, 1);
@@ -120,7 +128,7 @@ export function readRevision(history, n) {
   assert(Number.isInteger(note.line) && note.line >= 1 && note.line <= 7);
   assert(Array.isArray(note.fields) && note.fields.length && note.fields.every(f => ['now', 'trace', 'event'].includes(f)));
   const source = join(dirname(dirname(history)), 'journal', basename(history), 'part-' + note.part + '.jsonl');
-  const row = JSON.parse(ownFile(source).split(/\r?\n/)[note.line - 1]);
+  const row = JSON.parse(ownFile(base, source).split(/\r?\n/)[note.line - 1]);
   assert.equal(note.authored, digest(JSON.stringify(row)));
   assert.equal(row.date, memory.date);
   assert.equal(row.time, memory.time);
@@ -148,7 +156,7 @@ export function save(data, update) {
   const {history, revision} = next;
   for (const dir of [dirname(dirname(history)), dirname(history), history]) {
     try { mkdirSync(dir, {mode: 0o700}); } catch (e) { if (e.code !== 'EEXIST') throw e; }
-    assert.equal(realpathSync(dir), dir, '续档目录不得为链接');
+    assertNoSymlinkUnder(realpathSync(dirname(dirname(dirname(history)))), dir);
   }
   const tmp = join(history, randomUUID() + '.tmp');
   writeFileSync(tmp, JSON.stringify(update, null, 2) + '\n', {mode: 0o600, flag: 'wx'});
@@ -177,7 +185,8 @@ export function importDays(id, rows, baseDir = root) {
   assert(Array.isArray(rows) && rows.length > 0, '日记为空');
   const current = resume(id, baseDir);
   const planned = [];
-  const replay = { ...current, state: JSON.parse(ownFile(join(baseDir, 'people', id, 'state.json'))),
+  const realBase = realpathSync(baseDir);
+  const replay = { ...current, state: JSON.parse(ownFile(realBase, join(realBase, 'people', id, 'state.json'))),
     revision: 0, memories: current.memories.filter(m => !m.time) };
   assert(dateOK(rows[0].date), '起始日期无效');
   for (let i = 1; i <= current.revision; i++) {
@@ -222,7 +231,7 @@ function check() {
       if (other === data) continue;
       assert(!packet.includes(other.state.id + '-M') && !packet.includes(other.life), state.id + ' 混入他人档案');
     }
-    const after = ownFile(join(root, 'sealed', state.id + '.md'));
+    const after = ownFile(realpathSync(root), join(realpathSync(root), 'sealed', state.id + '.md'));
     assert(after.includes(state.name) && after.length > 200 && !packet.includes(after), state.id + ' 后记异常');
     console.log(state.id, state.name, state.born, memories.length + ' 条记忆', '版本 ' + revision);
   }
@@ -239,7 +248,7 @@ if (import.meta.main) try {
   } else if (command === 'journal') {
     resume(id);
     assert(/^[1-5]$/.test(part), '分段编号 1–5');
-    const rows = ownFile(join(root, '.local', 'journal', id, 'part-' + part + '.jsonl')).split(/\r?\n/).map(line => JSON.parse(line));
+    const rows = ownFile(realpathSync(root), join(realpathSync(root), '.local', 'journal', id, 'part-' + part + '.jsonl')).split(/\r?\n/).map(line => JSON.parse(line));
     const [date, count] = [['2026-12-31',7], ['2027-01-07',7], ['2027-01-14',7], ['2027-01-21',6], ['2027-01-27',3]][part-1];
     assert.equal(rows.length, count, '日记天数不符');
     assert.equal(rows[0].date, date, '分段日期不符');
