@@ -131,6 +131,9 @@ export async function exerciseManagedDrafts({clients,pipe,extensionPage,waitFor,
       assert.equal(result.outcome,'confirmed_applied',JSON.stringify(result));
       assert.equal(result.verification.level,'E3'); assert.equal(result.dispatch,'accepted');
       assert.equal(result.control,'observing',JSON.stringify(result)); assert.equal(result.cleanup,'confirmed');
+      const rejected=await clients[0].tool('raw_run',{tabId:tabs[0],code:'return await page.managedDraft('+
+        JSON.stringify({version:1,step:'prepare',contextId:id})+');'});
+      assert.equal(rejected.isError,true);assert.match(rejected.text,/DRAFT_STEP_INVALID/);
       const again=await step(0,id,'commit'); assert.deepEqual(again.events,result.events);
       await evalPage(0,'fixture.flush()');
       checkLedger(log,{attempts:1,applied:1});

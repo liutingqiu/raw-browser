@@ -331,6 +331,9 @@
         block(c,'EXPIRED');
         await dropWatch(c);
       }
+      // A prepare response can never describe an earlier save as its own.
+      // Keep that history available to verify, release and duplicate commits.
+      if (step === 'prepare' && c.dispatch !== 'not_dispatched') throw fault('DRAFT_STEP_INVALID');
       if (step === 'verify' && c.dispatch === 'not_dispatched') return result(c);
       if (step === 'verify' && c.events.length >= 40) throw fault('DRAFT_OBSERVATION_LIMIT');
       if (step !== 'verify' && (c.revoked || c.dispatch !== 'not_dispatched')) return result(c);

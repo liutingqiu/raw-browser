@@ -14,7 +14,7 @@ function fixture(hooks = {}) {
   const crypto = hooks.digest ? { randomUUID:()=>webcrypto.randomUUID(),subtle:{digest:async(...args)=>{
     await hooks.digest(); return webcrypto.subtle.digest(...args);
   }}} : webcrypto;
-  const timer = (fn,ms,...args) => setTimeout(ms===20 && hooks.stability ? async()=>{await hooks.stability();fn();}:fn,ms,...args);
+  const timer = (fn,ms,...args) => setTimeout(ms===20 && hooks.stability ? async()=>{await hooks.stability();fn();}:fn,hooks.delay?.(ms) ?? ms,...args);
   const ctx = vm.createContext({URL, TextEncoder, crypto, Date:hooks.wall ? {now:hooks.wall} : Date,
     performance:{ now:() => now }, setTimeout:timer, clearTimeout});
   for (const file of ['draft-contract','draft-page','draft-proof','draft-pending','draft-control','bridge-core']) {
@@ -104,6 +104,53 @@ test('a duplicate commit never issues a second press, lost proof stays unknown a
   assert.deepEqual(w.inputs(), ['mousePressed','mouseReleased']);
   assert.equal(JSON.stringify(one.events).includes('731'), false);
   assert.equal(w.actions.some(x=>x[1]==='Emulation.setFocusEmulationEnabled'),false);
+});
+
+test('prepare after a save reports an invalid step without presenting the old dispatch as a new answer',async()=>{
+  const w=fixture(); const id=await prepared(w.first);
+  const saved=await w.first.step(id,'commit');
+  const snapshot=plain(w.actions);
+  await assert.rejects(w.first.step(id,'prepare'),/DRAFT_STEP_INVALID/);
+  assert.deepEqual(w.actions,snapshot);
+  assert.deepEqual((await w.first.step(id,'commit')).events,saved.events);
+  assert.deepEqual(w.inputs(),['mousePressed','mouseReleased']);
+  await w.first.step(id,'release');await w.bridge.releaseAllClients();
+});
+
+for (const cause of ['time limit','disconnect','expiry']) test('a delayed renderer edit after '+cause+' stays fenced and is never reported as untouched',async()=>{
+  const gate=Promise.withResolvers(), started=Promise.withResolvers();
+  let issued=false;
+  const w=fixture({delay:ms=>issued && ms===3000?30:ms,script:async(step,model,tab)=>{
+    if(step==='prepare' && tab===11){issued=true;started.resolve();await gate.promise;}
+  }});
+  try {
+    const {contextId:id}=await w.first.bind();
+    const work=w.first.step(id,'prepare');
+    await started.promise;
+    if(cause==='disconnect') w.bridge.setDraftAvailability(false);
+    if(cause==='expiry') w.advance(30001);
+    const r=await work;
+    assert.equal(r.draft,'uncertain');assert.equal(r.dispatch,'not_dispatched');
+    assert.equal(r.control,'blocked');assert.equal(r.cleanup,'confirmed');
+    if(cause==='disconnect') w.bridge.setDraftAvailability(true);
+    else {
+      const releasing=await w.first.step(id,'release');
+      assert.equal(releasing.reason,'BROWSER_EFFECT_PENDING');assert.equal(releasing.draft,'uncertain');
+      assert.equal(releasing.events.some(e=>e.phase==='released'),false);
+    }
+    const b=await w.second.bind();
+    assert.equal((await w.second.step(b.contextId,'prepare')).reason,'RESOURCE_BUSY');
+    gate.resolve(); await turn();
+    if(cause!=='disconnect') {
+      assert.equal((await w.first.step(id,'commit')).dispatch,'not_dispatched');
+      const released=await w.first.step(id,'release');
+      assert.equal(released.control,'released');assert.equal(released.draft,'uncertain');
+    }
+    await w.second.step(b.contextId,'release');
+    await w.second.step(await prepared(w.second),'release');
+    assert.deepEqual(w.inputs(),[]);
+    assert.deepEqual(w.actions.filter(row=>row[1]==='prepare'),[[11,'prepare'],[12,'prepare']]);
+  } finally {gate.resolve();await w.bridge.releaseAllClients();}
 });
 
 for (const fault of ['pause','expired','document','human','cancel','move','role']) {
