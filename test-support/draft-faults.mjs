@@ -22,7 +22,7 @@ export async function exerciseDraftFaults(h) {
     JSON.stringify({version:1,contextId:id,step})+');'});
   await check('missing, duplicate and stale anchors reject binding before editing',async()=>{
     for (const [expression,identity] of [
-      ['subject.remove()','unknown'],['document.body.append(tenant.cloneNode(true))','ambiguous'],
+      ['subject.remove()','unknown'],['tenant.setAttribute("aria-hidden","true")','unknown'],['document.body.append(tenant.cloneNode(true))','ambiguous'],
       ['revision.textContent="17"','mismatch'],['role.textContent="supervisor"','mismatch'],
     ]) {
       const log=site.scenario(); await open(0,log);
@@ -39,6 +39,7 @@ export async function exerciseDraftFaults(h) {
       ['revision.textContent="19"','IDENTITY_CHANGED'],
       ['save.replaceWith(save.cloneNode(true))','NODE_REPLACED'],
       ['save.style.marginLeft="14px"','TARGET_MOVED'],
+      ['role.style.clipPath="inset(100%)"','ANCHOR_OBSCURED'],
       ['document.body.append(Object.assign(document.createElement("div"),{style:"position:fixed;inset:0"}))','TARGET_BLOCKED'],
       ['document.body.style.height="2000px";window.scrollTo(0,32);save.style.marginLeft="10px"','HUMAN_INTERVENTION'],
     ]) {

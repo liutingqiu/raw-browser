@@ -65,6 +65,22 @@ export async function checkDraftPage({ check, send, sessionId, evaluate, waitFor
         await run('clear');
       }
     });
+    await check('only visible unambiguous identity text can authorize a draft',async()=>{
+      for (const expr of [
+        'tenant.setAttribute("aria-hidden","true")',
+        'role.style.clipPath="inset(100%)"',
+        'tenant.style.fontSize="0px";tenant.style.height="22px"',
+        'const cover=document.createElement("div");cover.style="position:absolute;top:0;left:0;width:100%;height:32px;background:white";document.body.append(cover)',
+        'tenant.innerHTML="<span>河岸书店</span>";tenant.firstChild.style.opacity="0"',
+      ]) {
+        const {run,log}=await load();
+        await evaluate('(()=>{'+expr+'})()');
+        const result=await run('bind');
+        assert.equal(result.ok,false,expr);
+        assert.equal(result.identity,'unknown');
+        assert.equal(log.inputs.length,0);
+      }
+    });
     await check('one controlled field edit, competing user input wins, cleanup is idempotent',async () => {
       const { run, log, isolated } = await load();
       await run('bind');

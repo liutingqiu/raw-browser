@@ -116,3 +116,28 @@ test('a missing cleanup fact or a false release cannot turn a live watch into a 
     assert.equal((await run()).value.code,'DRAFT_INVALID_RESULT');
   }
 });
+
+
+test('the runtime rejects confirmation for a different operation, a non-writing bind, or a foreign event stream',async t=>{
+  const {state,run}=await fixture(t);
+  state.version=version;
+  const b=boundDraft(), old=randomUUID(), requested=randomUUID();
+  const events=['proposed','reconciling','observed','confirmed','released'].map((phase,i)=>({
+    phase,seq:i+1,elapsedMs:i,operationId:b.operationId,epoch:b.epoch,
+    ...(phase==='confirmed'?{outcome:'confirmed_applied',level:'E3'}:{}),
+    ...(phase==='observed'?{level:'E3'}:{}),
+  }));
+  const report={...b,contextId:undefined,relatedOperationId:old,events,dispatch:'possibly_dispatched',cleanup:'not_required',
+    control:'released',outcome:'confirmed_applied',verification:{...b.verification,level:'E3'}};
+  const query={version:1,step:'reconcile',spec,relatedOperationId:requested};
+  state.draft=()=>report;
+  assert.equal((await run(query)).value.code,'DRAFT_INVALID_RESULT');
+  assert.equal((await run()).value.code,'DRAFT_INVALID_RESULT');
+  for(const change of [{relatedOperationId:undefined},{events:[...events,{...events[2],epoch:randomUUID()}]},
+    {events:events.map(e=>({...e,unexpected:'not event metadata'}))}, {identity:'mismatch'}]) {
+    state.draft=()=>({...report,relatedOperationId:requested,...change});
+    assert.equal((await run(query)).value.code,'DRAFT_INVALID_RESULT');
+  }
+  state.draft=()=>({...report,relatedOperationId:requested});
+  assert.equal((await run(query)).value.outcome,'confirmed_applied');
+});

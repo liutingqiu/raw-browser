@@ -5,6 +5,7 @@ const scope = {epoch:'session',operationId:'operation'};
 const events = ['proposed','bound','prepared','attempted','yielded','accepted','observed','confirmed','released'].map((phase,i) => ({
   ...scope, phase, seq:i+1, elapsedMs:i,
   ...(phase === 'confirmed' ? {level:'E3',outcome:'confirmed_applied'} : {}),
+  ...(phase === 'observed' ? {level:'E3'} : {}),
 }));
 const describe = input => describeDraftEvents(scope,input);
 
@@ -40,4 +41,24 @@ test('a dispute on a previous operation can block a new intent without implying 
   assert.equal(stopped.outcome,'not_dispatched');
   assert.equal(stopped.active,false);
   assert.equal(stopped.gap,false);
+});
+
+
+test('an old delivery stays historical after its display window and cannot reset the observation clock',()=>{
+  const fresh=events.slice(0,3).map(e=>e.phase==='proposed'?{...e,ttlMs:30000,expiresAt:100000}:e);
+  assert.equal(describeDraftEvents(scope,fresh,99999).active,true);
+  for(const now of [100000,100001,69999,NaN]) assert.equal(describeDraftEvents(scope,fresh,now).active,false);
+  assert.equal(describeDraftEvents(scope,fresh.slice(0,1),90000).active,false);
+  assert.equal(describeDraftEvents(scope,events.slice(0,3)).active,false);
+  assert.equal(describeDraftEvents(scope,[...fresh,...events.slice(3)],100000).outcome,'confirmed_applied');
+});
+
+test('an unrelated or missing observation cannot be used to confirm, an explicit decline never implies a save',()=>{
+  for(const observation of [{reason:'RECEIPT_MISSING'}, {reason:'RECEIPT_MISMATCH'}, {level:'E2'}]) {
+    const altered=events.map(e=>e.phase==='observed'?{...e,...observation}:e);
+    assert.equal(describe(altered).outcome,'unknown');
+    assert.equal(describe(altered).gap,true);
+  }
+  const refused=events.map(e=>e.phase==='confirmed'?{...e,outcome:'confirmed_not_applied'}:e);
+  assert.equal(describe(refused).outcome,'confirmed_not_applied');
 });

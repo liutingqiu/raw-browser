@@ -28,7 +28,8 @@ globalThis.RawDraftPage = function draftPage({ step, spec, watchId, ttlMs, point
     if (!(box.width > 0 && box.height > 0) || box.bottom <= 0 || box.right <= 0 || box.top >= innerHeight || box.left >= innerWidth) return false;
     for (let n=el; n; n=n.parentElement) {
       const style = getComputedStyle(n);
-      if (n.hidden || n.inert || style.visibility !== 'visible' || style.display === 'none' || Number(style.opacity) === 0) return false;
+      if (n.hidden || n.inert || n.getAttribute('aria-hidden')?.toLowerCase() === 'true' || style.visibility !== 'visible' ||
+          style.display === 'none' || Number(style.opacity) === 0) return false;
     }
     return true;
   };
@@ -48,9 +49,24 @@ globalThis.RawDraftPage = function draftPage({ step, spec, watchId, ttlMs, point
   if (!/^[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/i.test(operationId) ||
       !(receipt instanceof HTMLAnchorElement) || receipt.href !== spec.origin + spec.receiptPath + operationId ||
       (current && (current.operationId !== operationId || current.url !== location.href))) return fail('REQUEST_CHANGED','mismatch');
+  // The v1 adapter expects plain business labels. Check their text fragments,
+  // not an empty spot at the centre of a much wider containing block. A
+  // nested or obscured source cannot be used as a visible identity claim.
+  const readable = () => [...Object.keys(spec.anchors),'request','receipt'].every(key => {
+    const node = nodes[key];
+    if (node.children.length || !node.textContent?.trim()) return false;
+    const style = getComputedStyle(node);
+    if (!(parseFloat(style.fontSize) > 0) || [style.color,style.webkitTextFillColor].some(v=>v && /^rgba\(.*, 0\)$/.test(v))) return false;
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    const boxes = Array.from(range.getClientRects());
+    return boxes.length > 0 && boxes.every(r => r.width > 0 && r.height > 0 &&
+      r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight &&
+      document.elementFromPoint(r.x + r.width/2, r.y + r.height/2) === node);
+  });
   // Recovery only checks the original business identity and receipt route.
   // The value and revision may have advanced. No handler, input or lease.
-  if (recovering) return {ok:true, identity:'matched'};
+  if (recovering) return readable() ? {ok:true, identity:'matched'} : fail('ANCHOR_OBSCURED');
   if (!(field instanceof HTMLInputElement) || field.type !== 'text' || field.readOnly || field.matches(':disabled') ||
       !(button instanceof HTMLButtonElement) || button.type !== 'button' || button.matches(':disabled') ||
       field.closest('[aria-disabled="true"]') || button.closest('[aria-disabled="true"]') ||
@@ -64,6 +80,7 @@ globalThis.RawDraftPage = function draftPage({ step, spec, watchId, ttlMs, point
   };
   const buttonBox = hit(button), fieldBox = hit(field);
   if (!buttonBox || !fieldBox) return fail('TARGET_BLOCKED');
+  if (!readable()) return fail('ANCHOR_OBSCURED');
   const changed = (a,b) => Object.keys(a).some(k => a[k] !== b[k]);
   if ((point && changed(point,buttonBox)) || (current &&
       (changed(current.buttonBox,buttonBox) || changed(current.fieldBox,fieldBox)))) return fail('TARGET_MOVED');

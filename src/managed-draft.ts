@@ -29,6 +29,9 @@ export type DraftEvent = {
   phase: "proposed" | "reconciling" | "bound" | "prepared" | "attempted" | "prevented" | "accepted" | "observed" | "confirmed"
     | "blocked" | "yielded" | "gap" | "expired" | "released";
   elapsedMs: number;
+  /** Proposed event only. Bounds the display of active work, never authority. */
+  ttlMs?: number;
+  expiresAt?: number;
   reason?: string;
   outcome?: DraftOutcome;
   level?: DraftResult['verification']['level'];
@@ -58,6 +61,7 @@ export type DraftResult = {
 export function describeDraftEvents(
   { operationId, epoch }: Pick<DraftResult, 'operationId' | 'epoch'>,
   input: readonly DraftEvent[],
+  now = Date.now(),
 ) {
   const bySeq = new Map<number, DraftEvent>();
   let gap = input.length > 96;
@@ -66,11 +70,12 @@ export function describeDraftEvents(
     if (!Number.isSafeInteger(e.seq) || e.seq < 1 || e.seq > 48) { gap = true; continue; }
     const old = bySeq.get(e.seq);
     if (old && (old.phase !== e.phase || old.elapsedMs !== e.elapsedMs || old.reason !== e.reason ||
-        old.outcome !== e.outcome || old.level !== e.level)) gap = true;
+        old.outcome !== e.outcome || old.level !== e.level || old.expiresAt !== e.expiresAt || old.ttlMs !== e.ttlMs)) gap = true;
     else bySeq.set(e.seq, e);
   }
   let active = false, bound = false, prepared = false, yielded = false, stopped = false, released = false, observed = false;
-  let seq = 0, at = 0;
+  let seq = 0, at = 0, ttl = 0, expires = 0;
+  let reconciling = false;
   let dispatch: DraftResult['dispatch'] = 'not_dispatched';
   let outcome: DraftOutcome = 'not_dispatched';
   for (const e of [...bySeq.values()].sort((a,b) => a.seq - b.seq)) {
@@ -81,9 +86,13 @@ export function describeDraftEvents(
       case 'proposed':
         if (seq !== 1) gap = true;
         active = true;
+        if (Number.isSafeInteger(e.ttlMs) && Number.isSafeInteger(e.expiresAt) && e.ttlMs! > 0 && e.ttlMs! <= 60_000) {
+          ttl = e.ttlMs!; expires = e.expiresAt!;
+        }
         break;
       case 'reconciling':
         if (!active || bound || stopped || seq !== 2) gap = true;
+        reconciling = true;
         stopped = true;
         dispatch = 'possibly_dispatched'; outcome = 'unknown';
         break;
@@ -108,7 +117,7 @@ export function describeDraftEvents(
         dispatch = 'accepted';
         break;
       case 'confirmed':
-        if (!observed || dispatch === 'not_dispatched' || e.level !== 'E3' ||
+        if (!observed || dispatch === 'not_dispatched' || e.level !== 'E3' || e.reason !== undefined ||
             (e.outcome !== 'confirmed_applied' && e.outcome !== 'confirmed_not_applied') ||
             (outcome !== 'unknown' && outcome !== e.outcome)) gap = true;
         else outcome = e.outcome;
@@ -123,14 +132,14 @@ export function describeDraftEvents(
       case 'released': released = true; stopped = true; break;
       case 'observed':
         if (dispatch === 'not_dispatched') gap = true;
-        observed = true;
+        observed = e.reason === undefined && e.level === 'E3';
         break;
       default: gap = true;
     }
   }
   if (!active || !epoch || !operationId) gap = true;
-  return Object.freeze({ through:seq, gap, yielded, released,
-    active:active && !stopped && !gap && dispatch === 'not_dispatched',
+  return Object.freeze({ through:seq, gap, yielded, released, reconciling,
+    active:bound && !stopped && !gap && dispatch === 'not_dispatched' && at < ttl && now >= expires - ttl && now < expires,
     dispatch:gap && dispatch === 'not_dispatched' ? 'possibly_dispatched' : dispatch,
     outcome:gap ? 'unknown' : outcome });
 }

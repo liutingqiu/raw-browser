@@ -2,10 +2,33 @@
  * Chrome pipe observe input, stored rows and focus independently of Raw. */
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
+import {join} from 'node:path';
+import {pathToFileURL} from 'node:url';
 import {exerciseDraftFaults, exerciseDraftDisputes, exerciseDraftInputs} from './draft-faults.mjs';
 import {draftSite,draftSpec,shop,otherShop} from './draft-site.mjs';
 
 export async function exerciseManagedDrafts({clients,pipe,extensionPage,waitFor,tabState,human,display,packageRoot,profile,rawHome,originalIds}) {
+  const {describeDraftEvents} = await import(pathToFileURL(join(packageRoot,'dist/managed-draft.js')).href);
+  let projections=0;
+  function replay(result) {
+    const rows=result.events;
+    const status=describeDraftEvents(result,rows);
+    const stale=rows.map(event=>({...event,epoch:'retired'}));
+    assert.deepEqual(describeDraftEvents(result,[...rows.toReversed(),...rows,...stale]),status);
+    assert.equal(describeDraftEvents(result,stale).active,false);
+    assert.equal(describeDraftEvents(result,rows.slice(1)).outcome,'unknown');
+    assert.equal(describeDraftEvents(result,rows,rows[0].expiresAt).active,false);
+    assert.equal(status.outcome,result.outcome);
+    assert.equal(status.dispatch,result.dispatch);
+    if(result.control==='yielded') assert.equal(status.yielded,true);
+    for(const event of rows){
+      if(event.phase==='confirmed'){
+        assert.equal(rows[event.seq-2].phase,'observed'); assert.equal(rows[event.seq-2].level,'E3');
+      }
+    }
+    assert.equal(JSON.stringify(rows).includes(result.contextId??'never-a-context'),false);
+    projections++;
+  }
   const site = await draftSite();
   const backgroundSpec = log => ({...draftSpec(log.url),activation:'element'});
   const checks = [];
@@ -22,7 +45,11 @@ export async function exerciseManagedDrafts({clients,pipe,extensionPage,waitFor,
     assert.match(r.text,/^returned: /);
     return JSON.parse(r.text.slice('returned: '.length));
   };
-  const draft = (i,request) => run(i,'return await page.managedDraft('+JSON.stringify({version:1,...request})+');');
+  const draft = async(i,request) => {
+    const result=await run(i,'return await page.managedDraft('+JSON.stringify({version:1,...request})+');');
+    replay(result);
+    return result;
+  };
   const step = (i,contextId,step) => draft(i,{step,contextId});
   const evalPage = async (i,expression) => (await tool(i,'raw_eval',{tabId:tabs[i],expression})).data;
   async function open(i,log) {
@@ -220,6 +247,7 @@ export async function exerciseManagedDrafts({clients,pipe,extensionPage,waitFor,
     } finally { await activate(human.id); }
     assert.deepEqual(await popup.evaluate('chrome.storage.session.get("rawDraftPending").then(r=>r.rawDraftPending)'),[]);
     await exerciseDraftDisputes(helpers);
+    console.log('Passive event replays OK',projections);
     return checks;
   } finally {
     try {

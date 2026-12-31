@@ -18,11 +18,13 @@
     const epoch = token();
     let fence = 0;
     const fault = reason => Object.assign(new Error(reason), { draftReason:reason });
-    const event = (c,phase,reason) => {
+    const event = (c,phase,reason,level) => {
       if (c.events.length >= 48) return;
       if (c.events.length === 47 && phase !== 'released') { phase='gap'; reason='EVENT_LIMIT'; }
       c.events.push({operationId:c.id, epoch, seq:c.events.length+1, phase,
+        ...(phase === 'proposed' ? {ttlMs:c.wallEnd-c.wallStart,expiresAt:c.wallEnd} : {}),
         ...(phase === 'confirmed' ? {outcome:c.outcome, level:c.level} : {}),
+        ...(phase === 'observed' ? {level} : {}),
         elapsedMs:Math.max(0,Math.round(now()-c.start)), ...(reason ? {reason} : {})});
     };
     function result(c) {
@@ -228,7 +230,7 @@
         if (expired(c)) { block(c,'EXPIRED'); return; }
         if (proof.intervened && c.control !== 'yielded') block(c,'HUMAN_INTERVENTION');
         assessment = root.RawDraftProof.classify(c.spec,c.siteOp,proof);
-        event(c,'observed',assessment.reason);
+        event(c,'observed',assessment.reason,assessment.level);
         if (proof.state !== 'absent') break;
       }
       if (expired(c)) { block(c,'EXPIRED'); return; }
@@ -324,6 +326,10 @@
         if (c.pending) { block(c,'BROWSER_EFFECT_PENDING'); return result(c); }
         c.control='released'; event(c,'released'); dispose(c);
         return result(c);
+      }
+      if (!c.revoked && expired(c)) {
+        block(c,'EXPIRED');
+        await dropWatch(c);
       }
       if (step === 'verify' && c.dispatch === 'not_dispatched') return result(c);
       if (step === 'verify' && c.events.length >= 40) throw fault('DRAFT_OBSERVATION_LIMIT');

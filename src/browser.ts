@@ -2215,7 +2215,21 @@ export class PageHandle {
         !['E0','E1','E2','E3'].includes(result.verification?.level) || result.verification?.required !== 'E3' ||
         typeof result.verification.preExisting !== 'boolean' ||
         ('contextId' in request && result.contextId !== undefined && result.contextId !== request.contextId)) throw invalid();
+    // The passive projector tolerates mixed streams. A single RPC response
+    // must describe exactly one operation, including a recovery's parent.
+    if (result.events.length > 48 || result.events.some(e => !e || e.operationId !== result.operationId || e.epoch !== result.epoch ||
+        Object.keys(e).some(key => !['operationId','epoch','phase','seq','elapsedMs','reason','level','outcome','ttlMs','expiresAt'].includes(key)) ||
+        (e.reason !== undefined && (typeof e.reason !== 'string' || !/^[A-Z_0-9]{1,64}$/.test(e.reason))))) throw invalid();
     const facts = describeDraftEvents(result,result.events);
+    if (request.step === 'reconcile') {
+      if (result.contextId !== undefined || result.draft !== 'untouched' ||
+          facts.reconciling !== (typeof result.relatedOperationId === 'string' && !!result.relatedOperationId) ||
+          (facts.reconciling && request.relatedOperationId && result.relatedOperationId !== request.relatedOperationId) ||
+          (result.dispatch !== 'not_dispatched' && (!facts.reconciling || result.dispatch !== 'possibly_dispatched'))) throw invalid();
+    } else if (facts.reconciling || result.relatedOperationId !== undefined ||
+        (request.step === 'bind' && result.draft !== 'untouched') ||
+        (['bind','prepare'].includes(request.step) && result.dispatch !== 'not_dispatched')) throw invalid();
+    if (result.verification.level === 'E3' && result.identity !== 'matched') throw invalid();
     if ((result.control === 'ready' && (!facts.active || result.identity !== 'matched' || result.draft !== 'prepared' ||
           result.cleanup !== 'active' || !result.contextId)) ||
         (result.control === 'released' && (!facts.released || result.contextId !== undefined ||
