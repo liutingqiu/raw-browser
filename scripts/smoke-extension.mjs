@@ -33,6 +33,8 @@ fs.copyFileSync(host, stableHost); fs.chmodSync(stableHost, 0o700);
 const traceFile = path.join(rawHome, 'private-trace.jsonl');
 const compatibilityOnly = process.argv.includes('--compat-only');
 const recoveryOnly = process.argv.includes('--recovery-only');
+const measureOnly = process.argv.includes('--measure-only');
+assert.ok([compatibilityOnly,recoveryOnly,measureOnly].filter(Boolean).length <= 1);
 const selectedExtension = compatibilityOnly && process.env.RAW_TEST_PREVIOUS_EXTENSION || path.join(packageRoot,'edge-bridge/extension');
 const extension = path.join(root, 'extension'); fs.cpSync(selectedExtension, extension, { recursive: true });
 const manifest = JSON.parse(fs.readFileSync(path.join(extension, 'manifest.json'), 'utf8'));
@@ -120,6 +122,7 @@ async function stop(child) {
   }
 }
 async function runAcceptance() {
+  const launchedAt = performance.now();
   displayServer = spawn(process.env.RAW_TEST_XVFB || 'Xvfb', ['-displayfd', '3', '-screen', '0', '1280x900x24', '-nolisten', 'tcp'],
     { detached: true, stdio: ['ignore', 'ignore', 'pipe', 'pipe'] });
   let displayText = ''; displayServer.stdio[3].on('data', (b) => { displayText += b; });
@@ -150,7 +153,7 @@ async function runAcceptance() {
   });
   await new Promise((r) => fixture.listen(0, '127.0.0.1', r));
   const url = 'http://127.0.0.1:' + fixture.address().port;
-  const profileCount = compatibilityOnly || recoveryOnly ? 1 : 2;
+  const profileCount = compatibilityOnly || recoveryOnly || measureOnly ? 1 : 2;
   for (let i = 0; i < profileCount; i++) {
     const home = path.join(root, 'home-' + i); fs.mkdirSync(home); homes.push(home);
     const downloadDir = path.join(home, 'Downloads'); fs.mkdirSync(downloadDir);
@@ -219,7 +222,7 @@ async function runAcceptance() {
       RAW_TEST_LEGACY_CLI: path.join(packageRoot,'scripts/raw-bridge.mjs'), RAW_MCP_SUBPROCESS: mode==='subprocess' ? '1' : '0',
       RAW_PERMISSIONS_FILE: path.join(rawHome, 'permissions.json'), RAW_MCP_TIMEOUT_MS: '5000', RAW_BRIDGE_CONNECT_TIMEOUT_MS: '1000',
       RAW_DOWNLOAD_DIR: path.join(homes[profileOrder.indexOf(profile.profileId)], 'Downloads'),
-      RAW_TRACE_FILE: clients.length === 0 ? traceFile : '', RAW_TRACE_DURATIONS: '1',
+      RAW_TRACE_FILE: !measureOnly && clients.length === 0 ? traceFile : '', RAW_TRACE_DURATIONS: '1',
     }, { timeoutMs: 20_000 });
     clients.push(client); await client.call('initialize'); return client;
   };
@@ -228,6 +231,13 @@ async function runAcceptance() {
   const restart = () => exerciseRestart({profile:sessions[0],pipe:controls[0],extensionPage:()=>extensionPage(0),
     waitFor,tabState,createClient,extensionId,resolveSession:()=>JSON.parse(fs.readFileSync(path.join(rawHome,'chrome-sessions.json'),'utf8')).sessions
       .find(item=>item.profileId===profileOrder[0])});
+  if (measureOnly) {
+    const startupMs=performance.now()-launchedAt;
+    const {measureDrafts}=await import('../test-support/draft-measure.mjs');
+    const mode=process.argv.find(arg=>arg.startsWith('--load='))?.slice(7) ?? 'static';
+    return measureDrafts({mode,startupMs,profile:sessions[0],pipe:controls[0],extensionPage:()=>extensionPage(0),
+      tabState:()=>tabState(sessions[0]),waitFor,createClient,packageRoot});
+  }
   if (recoveryOnly) {await restart();return;}
   if (compatibilityOnly) {
     const routes = await checkVersions();

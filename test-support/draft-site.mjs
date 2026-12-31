@@ -81,8 +81,7 @@ export async function draftSite() {
     if (prefix !== 'draft' || !ledger) return reply(404, {});
     if (req.method === 'GET') {
       if (!route) {
-        const operationId = randomUUID();
-        ledger.issued.add(operationId);
+        const operationId = ledger.issue();
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
         return res.end(page(operationId));
       }
@@ -141,7 +140,7 @@ export async function draftSite() {
     scenario({ drop = false, reject = false } = {}) {
       const id = randomUUID();
       const data = { url: origin + '/draft/' + id + '/', drop, reject, hidden: drop, override: {},
-        issued: new Set(), receipts: new Map(), attempts: [], changes: [], postings: [], inputs: [], lookups: [], polls: [],
+        issued: new Set(), issue() { const op = randomUUID(); this.issued.add(op); return op; }, receipts: new Map(), attempts: [], changes: [], postings: [], inputs: [], lookups: [], polls: [],
         books: { [shop.tenant]: { ...shop, value: '12' }, [otherShop]: { ...shop, tenant: otherShop, value: '12' } } };
       cases.set(id, data);
       return data;
