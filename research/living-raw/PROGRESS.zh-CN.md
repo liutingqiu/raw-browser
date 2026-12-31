@@ -209,3 +209,11 @@ U11、U18，第 30、32 节。fa32916 有三档汇总，但只有分位数无法
 - 独立回读 19 个 Gemini Helium 子会话，95 段、570 个模拟日与初始 150 条记忆相符。重放新增 0。七人接触消息，无人试用。不增加推荐、默认接管、默认跨日续做或视觉实现。
 - [只读复核](audit-candidate.mjs)与[配对复算](audit-measurements.mjs)校验原始证据。静态档 12 个异常副本、全批 7 个异常副本均被拒绝。完整副本还原后通过。私有批次保留在本机忽略目录，未进入 npm 或 Git。无需安装候选即可复查。
 - 接替时和复测后日常 raw_status 均可响应，桥接器 0.10.0、扩展 0.9.2。现有 MCP 入口磁盘声明 0.9.2。未重启或升级日常服务，不推定其已载入候选。保留唯一工作目录和本地分支，不变更公开远端。
+
+## 2026-12-31　R2 共同操作 · 起点 fd71ab1
+
+- 先在真实 Chrome 159 探测未修改的 `edge-bridge/extension/draft-page.js`，确认 `window` 的 `blur`、`document` 的 `resume`、`keyup`、`touchmove`、`touchend`、`touchcancel`、`pointercancel`、`dragstart`、`drop`、`paste`、`cut`、`contextmenu` 共 12 类事件全部漏检。编写 `test/draft-r2.test.mjs` 并扩展 `test-support/draft-page-checks.mjs`，复现 13 项单元失败与 `smoke-page-contracts.mjs` 的 `keyup` 失败，日志保存在 `research/living-raw/.local/r2-run.BZGvNC8O`。
+- 最小修改 `edge-bridge/extension/draft-page.js`，补齐上述 12 类监听并忽略非 `window` 的元素级 `blur`，防止 Raw 自身点击移走其他非输入控件焦点时误判。同时为 `test-support/draft-site.mjs` 增加向后兼容的可选 `record`/`item` 参数，新增 `test-support/draft-r2.mjs` 与 `scripts/smoke-extension.mjs --r2-only`。
+- 调试过程发现三个有效问题并已如实收口。首先 `page.pause` 固定为 `tab` 作用域，`client` 作用域隔离由单元覆盖。其次首轮 `element x10` 竞态因复用同一 MCP 客户端而排队在 `commit` 后，改为独立 CDP `Shift` 注入后真实命中 `waitMs=60` 窗口。再次 Xvfb 导航后迟到的 `resize` 会触发产品侧主动让位，已在测试 `navigate()` 后等待布局稳定 150 ms。
+- 验证结果见 [R2 验收记录](R2-ACCEPTANCE.zh-CN.md)。全量 Node 测试 550 项中 546 通过、0 失败、4 项 Windows 跳过，`smoke-browser.mjs` 通过，源码与解包版 `smoke-page-contracts.mjs` 均 16/16，`smoke-extension.mjs --r2-only` 源码与解包均 18/18，解包版完整 `smoke-extension.mjs` 通过全部 27 项草稿场景、188 份回放、15 项基础设施及升级回滚，R0/R1 批次 `run.djCm907h` 只读复核与离线重放继续通过。
+- 只读复查 `raw_status` 返回 `RawChromeBridge/0.10.0`、扩展 `0.9.2`、协议 `1.3`，`owned tabs` 为空。未改动日常安装、前端视觉动效或公开远端，无残留测试浏览器或 `Xvfb` 进程。回退只需撤回 `edge-bridge/extension/draft-page.js` 改动。

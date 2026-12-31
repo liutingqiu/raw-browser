@@ -15,6 +15,7 @@ import { mcpClient } from "../test-support/mcp-client.mjs";
 import { exerciseRestart } from '../test-support/draft-restart.mjs';
 import { exerciseVersions } from '../test-support/draft-compatibility.mjs';
 import { exerciseManagedDrafts } from '../test-support/draft-extension.mjs';
+import { exerciseR2 } from '../test-support/draft-r2.mjs';
 import { exerciseRealInstallTransaction } from "../test-support/extension-install-transaction.mjs";
 
 if (process.platform !== 'linux') throw new Error('This isolated extension smoke currently requires Linux/Xvfb.');
@@ -34,7 +35,8 @@ const traceFile = path.join(rawHome, 'private-trace.jsonl');
 const compatibilityOnly = process.argv.includes('--compat-only');
 const recoveryOnly = process.argv.includes('--recovery-only');
 const measureOnly = process.argv.includes('--measure-only');
-assert.ok([compatibilityOnly,recoveryOnly,measureOnly].filter(Boolean).length <= 1);
+const r2Only = process.argv.includes('--r2-only');
+assert.ok([compatibilityOnly,recoveryOnly,measureOnly,r2Only].filter(Boolean).length <= 1);
 const selectedExtension = compatibilityOnly && process.env.RAW_TEST_PREVIOUS_EXTENSION || path.join(packageRoot,'edge-bridge/extension');
 const extension = path.join(root, 'extension'); fs.cpSync(selectedExtension, extension, { recursive: true });
 const manifest = JSON.parse(fs.readFileSync(path.join(extension, 'manifest.json'), 'utf8'));
@@ -240,6 +242,17 @@ async function runAcceptance() {
   const restart = () => exerciseRestart({profile:sessions[0],pipe:controls[0],extensionPage:()=>extensionPage(0),
     waitFor,tabState,createClient,extensionId,resolveSession:()=>JSON.parse(fs.readFileSync(path.join(rawHome,'chrome-sessions.json'),'utf8')).sessions
       .find(item=>item.profileId===profileOrder[0])});
+  if (r2Only) {
+    const mode = process.argv.find(a => a.startsWith('--r2-part='))?.slice(10) ?? 'all';
+    const report = await exerciseR2({
+      profile: sessions[0], pipe: controls[0], extensionPage: () => extensionPage(0),
+      waitFor, tabState: (p = sessions[0]) => tabState(p), createClient, packageRoot, rawHome,
+      display, extensionId, part: mode,
+      resolveSession: () => JSON.parse(fs.readFileSync(path.join(rawHome, 'chrome-sessions.json'), 'utf8')).sessions.find(item => item.profileId === profileOrder[0]),
+    });
+    console.log('R2_REPORT ' + JSON.stringify(report));
+    return;
+  }
   if (measureOnly) {
     const startupMs=performance.now()-launchedAt;
     const {measureDrafts}=await import('../test-support/draft-measure.mjs');

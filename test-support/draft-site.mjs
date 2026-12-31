@@ -4,13 +4,16 @@ import { randomUUID } from 'node:crypto';
 
 export const shop = Object.freeze({ tenant: '河岸书店', subject: 'actor-5', role: 'clerk', kind: '入库草稿', record: '731', item: '潮汐图册', revision: '18' });
 export const otherShop = '松坡书店';
-export const draftSpec = pageUrl => ({
-  version: 1, origin: new URL(pageUrl).origin, expected: { ...shop },
+export const draftSpec = (pageUrl, overrides = {}) => {
+  const expected = { ...shop, ...overrides };
+  return {
+  version: 1, origin: new URL(pageUrl).origin, expected,
   receiptPath: new URL('receipts/', pageUrl).pathname,
   anchors: Object.fromEntries(Object.keys(shop).map(key => [key, '#' + key])),
   field: '#quantity', fieldText: '册数', before: '12', value: '18', button: '#save', buttonText: '保存草稿',
   request: '#operation', receipt: '#receipt',
-});
+};
+};
 
 function fixturePage() {
   const byId = id => document.getElementById(id);
@@ -61,9 +64,9 @@ function fixturePage() {
   };
 }
 
-function page(operationId) {
-  return '<!doctype html><meta charset="utf-8"><title>入库草稿 731</title>' +
-    Object.entries(shop).map(([id,text]) => '<div id="' + id + '">' + text + '</div>').join('') +
+function page(operationId, base = shop) {
+  return '<!doctype html><meta charset="utf-8"><title>' + base.kind + ' ' + base.record + '</title>' +
+    Object.entries(base).map(([id,text]) => '<div id="' + id + '">' + text + '</div>').join('') +
     '<div id="operation">' + operationId + '</div><label>册数<input id="quantity" value="12" type="text"></label>' +
     '<button type="button" id="save">保存草稿</button><button type="button" id="post">正式入库</button>' +
     '<a id="receipt" href="receipts/' + operationId + '">核对本次回执</a>' +
@@ -83,7 +86,7 @@ export async function draftSite() {
       if (!route) {
         const operationId = ledger.issue();
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
-        return res.end(page(operationId));
+        return res.end(page(operationId, ledger.base));
       }
       if (route === 'receipts') {
         ledger.lookups.push(op);
@@ -137,11 +140,12 @@ export async function draftSite() {
   const origin = 'http://127.0.0.1:' + server.address().port;
   return {
     origin,
-    scenario({ drop = false, reject = false } = {}) {
+    scenario({ drop = false, reject = false, record = shop.record, item = shop.item } = {}) {
       const id = randomUUID();
-      const data = { url: origin + '/draft/' + id + '/', drop, reject, hidden: drop, override: {},
+      const base = { ...shop, record, item };
+      const data = { url: origin + '/draft/' + id + '/', base, drop, reject, hidden: drop, override: {},
         issued: new Set(), issue() { const op = randomUUID(); this.issued.add(op); return op; }, receipts: new Map(), attempts: [], changes: [], postings: [], inputs: [], lookups: [], polls: [],
-        books: { [shop.tenant]: { ...shop, value: '12' }, [otherShop]: { ...shop, tenant: otherShop, value: '12' } } };
+        books: { [base.tenant]: { ...base, value: '12' }, [otherShop]: { ...base, tenant: otherShop, value: '12' } } };
       cases.set(id, data);
       return data;
     },

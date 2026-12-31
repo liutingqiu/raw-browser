@@ -145,6 +145,9 @@ globalThis.RawDraftPage = function draftPage({ step, spec, watchId, ttlMs, point
     // unfocused caret notification, and one exact, short-lived button sequence.
     const observe = event => {
       if (event === watch.own || watch.intervened) return;
+      // Element blur can fire during Raw's own click when moving focus off a
+      // non-input control. Only window blur marks loss of document focus.
+      if (event.type === 'blur' && event.target !== window) return;
       if (event.type === 'selectionchange' && watch.awaitCaret && event.target === field &&
           document.activeElement !== field && field.selectionStart === field.selectionEnd && field.value === spec.value) {
         watch.awaitCaret = false;
@@ -162,9 +165,11 @@ globalThis.RawDraftPage = function draftPage({ step, spec, watchId, ttlMs, point
       }
       watch.intervened = true;
     };
-    const names = ['pointerdown','pointerup','mousedown','mouseup','click','touchstart','keydown','beforeinput','input',
-      'change','compositionstart','compositionupdate','compositionend','focusin','selectionchange','wheel','scroll',
-      'resize','visibilitychange','pagehide','freeze','popstate','hashchange'];
+    const names = ['pointerdown','pointerup','pointercancel','mousedown','mouseup','click',
+      'touchstart','touchmove','touchend','touchcancel','keydown','keyup','beforeinput','input',
+      'change','compositionstart','compositionupdate','compositionend','focusin','blur','selectionchange',
+      'wheel','scroll','dragstart','drop','paste','cut','contextmenu',
+      'resize','visibilitychange','pagehide','freeze','resume','popstate','hashchange'];
     for (const name of names) window.addEventListener(name, observe, {capture:true, passive:true, signal:controller.signal});
     watches.set(watchId, watch);
     watch.timer = setTimeout(clear, ttlMs);

@@ -130,16 +130,35 @@ export async function checkDraftPage({ check, send, sessionId, evaluate, waitFor
       assert.equal(await isolated('globalThis.__rawDraftWatches.size'),0);
     });
     await check('ambiguous input, composition, touch, scroll, selection, and overlays prevent a save', async () => {
-      for (const action of ['keydown','compositionstart','touchstart','pointerdown','beforeinput','selectionchange','wheel','overlay']) {
+      for (const action of ['keydown','keyup','compositionstart','touchstart','touchmove','touchend','touchcancel','pointerdown','pointercancel','beforeinput','selectionchange','wheel','dragstart','drop','paste','cut','contextmenu','blur','resume','overlay']) {
         const {run} = await load();
         await run('bind'); assert.equal((await run('prepare')).ok, true);
         assert.equal((await run('inspect')).ok, true);
         await evaluate(action === 'overlay' ? 'document.body.insertAdjacentHTML("beforeend",\'<div style="position:fixed;inset:0;opacity:0"></div>\')' :
+          action === 'blur' ? 'window.dispatchEvent(new FocusEvent("blur"))' :
+          action === 'resume' ? 'document.dispatchEvent(new Event("resume"))' :
           'document.dispatchEvent(new Event(' + JSON.stringify(action) + ', {bubbles:true}))');
         const result = await run('inspect');
         assert.equal(result.ok,false,action);
         assert.equal(result.reason,action === 'overlay' ? 'TARGET_BLOCKED' : 'HUMAN_INTERVENTION');
+        await run('clear');
       }
+    });
+    await check('element blur on an unrelated button does not falsely latch while window blur and CDP freeze do', async () => {
+      const {run} = await load();
+      await evaluate('const o=document.createElement("button");o.id="other";o.textContent="Other";document.body.append(o);o.focus()');
+      await run('bind'); assert.equal((await run('prepare')).ok, true);
+      await evaluate('save.focus()');
+      const afterFocus = await run('inspect');
+      assert.equal(afterFocus.reason, 'HUMAN_INTERVENTION');
+      await run('clear');
+      const b = await load();
+      await b.run('bind'); assert.equal((await b.run('prepare')).ok, true);
+      await evaluate('const other=document.createElement("button");other.id="other2";other.textContent="Other2";document.body.append(other);other.dispatchEvent(new FocusEvent("blur"))');
+      assert.equal((await b.run('inspect')).ok, true);
+      await evaluate('window.dispatchEvent(new FocusEvent("blur"))');
+      assert.equal((await b.run('inspect')).reason, 'HUMAN_INTERVENTION');
+      await b.run('clear');
     });
   } finally { await site.close(); }
 }
