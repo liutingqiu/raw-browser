@@ -13,7 +13,7 @@
   }
   function validate(input) {
     requireValue(object(input) && input.version === 1, 'DRAFT_UNSUPPORTED_VERSION');
-    if (input.step !== 'bind') {
+    if (input.step !== 'bind' && input.step !== 'reconcile') {
       requireValue(exact(input, ['version','step','contextId']) && ['prepare','commit','verify','release'].includes(input.step));
       requireValue(typeof input.contextId === 'string' && uuid.test(input.contextId));
       return input;

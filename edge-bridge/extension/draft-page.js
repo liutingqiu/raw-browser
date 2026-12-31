@@ -8,8 +8,9 @@ globalThis.RawDraftPage = function draftPage({ step, spec, watchId, ttlMs, point
     current?.clear();
     return { ok:true };
   }
-  if (step === 'bind') {
-    if (current || watches.size >= 32) return fail('WATCH_LIMIT');
+  const recovering = step === 'reconcile';
+  if (step === 'bind' || recovering) {
+    if (!recovering && (current || watches.size >= 32)) return fail('WATCH_LIMIT');
   } else {
     if (!current || performance.now() >= current.until) return fail('WATCH_EXPIRED');
     if (current.intervened) return fail('HUMAN_INTERVENTION');
@@ -32,7 +33,8 @@ globalThis.RawDraftPage = function draftPage({ step, spec, watchId, ttlMs, point
     const node = results[0];
     if (!node || !visible(node)) return fail('MISSING_ANCHOR');
     if (current && current.nodes[key] !== node) return fail('NODE_REPLACED','mismatch');
-    if (Object.hasOwn(spec.expected,key) && node.innerText.trim() !== spec.expected[key]) return fail('IDENTITY_CHANGED','mismatch');
+    if (Object.hasOwn(spec.expected,key) && !(recovering && key === 'revision') &&
+        node.innerText?.trim() !== spec.expected[key]) return fail('IDENTITY_CHANGED','mismatch');
     nodes[key] = node;
   }
   const { field, button, request, receipt } = nodes;
@@ -40,6 +42,9 @@ globalThis.RawDraftPage = function draftPage({ step, spec, watchId, ttlMs, point
   if (!/^[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/i.test(operationId) ||
       !(receipt instanceof HTMLAnchorElement) || receipt.href !== spec.origin + spec.receiptPath + operationId ||
       (current && (current.operationId !== operationId || current.url !== location.href))) return fail('REQUEST_CHANGED','mismatch');
+  // Recovery only checks the original business identity and receipt route.
+  // The value and revision may have advanced. No handler, input or lease.
+  if (recovering) return {ok:true, identity:'matched'};
   if (!(field instanceof HTMLInputElement) || field.type !== 'text' || field.readOnly || field.matches(':disabled') ||
       !(button instanceof HTMLButtonElement) || button.type !== 'button' || button.matches(':disabled') ||
       field.closest('[aria-disabled="true"]') || button.closest('[aria-disabled="true"]') ||

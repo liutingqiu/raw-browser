@@ -11,8 +11,8 @@ const spec = () => draftSpec('http://127.0.0.1:9200/draft/a/');
 function fixture(hooks = {}) {
   let now = 21;
   const actions = [];
-  const ctx = vm.createContext({URL, crypto:webcrypto, performance:{ now:() => now }, setTimeout, clearTimeout});
-  for (const file of ['draft-contract','draft-page','draft-proof','draft-control','bridge-core']) {
+  const ctx = vm.createContext({URL, TextEncoder, crypto:webcrypto, performance:{ now:() => now }, setTimeout, clearTimeout});
+  for (const file of ['draft-contract','draft-page','draft-proof','draft-pending','draft-control','bridge-core']) {
     vm.runInContext(fs.readFileSync(new URL('../edge-bridge/extension/' + file + '.js',import.meta.url),'utf8'),ctx);
   }
   const site = new Map();
@@ -20,7 +20,12 @@ function fixture(hooks = {}) {
     if (!site.has(tab)) site.set(tab,{ documentId:'doc-'+tab, operationId:webcrypto.randomUUID(), point:{x:55,y:22,width:31,height:19} });
     return site.get(tab);
   };
+  const storage = hooks.storage ?? {};
   const chrome = {
+    storage:{ session:{
+      get:async key => { await hooks.storageRead?.(); return { [key]:structuredClone(storage[key]) }; },
+      set:async values => { await hooks.storageWrite?.(values); Object.assign(storage,structuredClone(values)); },
+    } },
     tabs:{ get: async id => ({id, url:'http://127.0.0.1:9200/draft/a/', active:false}) },
     debugger:{ attach:async () => {}, detach:async () => {}, sendCommand:async ({tabId},method,params) => {
       actions.push([tabId,method,params.type ?? params.enabled]);
@@ -45,6 +50,7 @@ function fixture(hooks = {}) {
   const pause = tabId => bridge.execute({op:'browserCdp',payload:{clientId:'manual',method:'Raw.pause',params:{tabId}}});
   const handle = (clientId,tabId) => ({
     bind: (s=spec()) => run(clientId,tabId,{version:1,step:'bind',spec:s}),
+    reconcile: (s=spec()) => run(clientId,tabId,{version:1,step:'reconcile',spec:s}),
     step: (contextId,step,signal) => run(clientId,tabId,{version:1,step,contextId},signal),
   });
   return {bridge,run,actions,state,pause,handle,advance:ms=>now+=ms,
@@ -151,8 +157,8 @@ test('a navigation during a pending press holds the cross-tab fence until the un
   const b = await w.second.bind();
   assert.equal((await w.second.step(b.contextId,'prepare')).reason,'RESOURCE_BUSY');
   resolveDown(); await turn();
-  const id2 = await prepared(w.second);
-  await w.second.step(id2,'release');
+  const next = await w.second.bind();
+  assert.equal((await w.second.step(next.contextId,'prepare')).reason,'OUTCOME_UNRESOLVED');
   assert.deepEqual(w.inputs(),['mousePressed']);
   await w.bridge.releaseAllClients();
 });
@@ -221,4 +227,124 @@ test('an explicit opt-in can skip an already satisfied draft without making an e
   assert.equal(result.verification.preExisting,true);
   assert.equal(result.contextId,undefined);
   assert.deepEqual(w.inputs(),[]);
+});
+
+function confirm(id) {
+  return { state:'found', receipt:{ ...spec().expected, operationId:id, value:'18', previousRevision:'18',
+    revision:'19', status:'applied', applied:true } };
+}
+
+test('an unresolved resource survives release, client loss and worker restart. Only an independent receipt retires it', async () => {
+  const storage = {};
+  const w = fixture({storage});
+  const id = await prepared(w.first);
+  const op = w.state(11).operationId;
+  const outcome = await w.first.step(id,'commit');
+  assert.equal(outcome.outcome,'unknown');
+  await w.first.step(id,'release');
+  const denied = async h => {
+    const b = await h.bind();
+    const blocked = await h.step(b.contextId,'prepare');
+    assert.equal(blocked.reason,'OUTCOME_UNRESOLVED');
+    assert.equal(blocked.draft,'untouched');
+    await h.step(b.contextId,'release');
+  };
+  await denied(w.second);
+  await w.bridge.releaseAllClients();
+  assert.ok(!/actor-5|"731"|河岸|receipts|https?:|潮汐|clerk/.test(JSON.stringify(storage)));
+  let visible = false;
+  const again = fixture({storage, script:async (step, model, tab, args) => {
+    if (step === 'lookup' && visible && args.operationId === op) return confirm(op);
+  }});
+  await denied(again.second);
+  const different = spec(); different.expected.role='different';
+  const mismatch = await again.second.reconcile(different);
+  assert.equal(mismatch.reason,'RECONCILE_MISMATCH');
+  assert.equal((await again.second.reconcile()).outcome,'unknown');
+  await denied(again.second);
+  visible = true;
+  const proof = await again.second.reconcile();
+  assert.equal(proof.outcome,'confirmed_applied');
+  assert.equal(proof.verification.level,'E3');
+  assert.equal(proof.contextId,undefined);
+  assert.deepEqual(again.inputs(),[]);
+  assert.equal(again.actions.some(x=>x[1]==='prepare'),false);
+  const newId = await prepared(again.second);
+  assert.notEqual(newId,id);
+  await again.second.step(newId,'release');
+  await again.bridge.releaseAllClients();
+});
+
+test('transient absent receipt admits budgeted GETs and one press only', async () => {
+  let after = 0, clicked = false;
+  const w = fixture({command:async (_,p) => { if (p.type==='mouseReleased') clicked=true; },
+    script:async (step,model) => { if (step==='lookup' && clicked && ++after===2) return confirm(model.operationId); }});
+  const result = await w.first.step(await prepared(w.first),'commit');
+  assert.equal(after,2); assert.equal(result.outcome,'confirmed_applied');
+  assert.deepEqual(w.inputs(),['mousePressed','mouseReleased']);
+  assert.deepEqual(result.events.filter(x=>x.phase==='observed').map(x=>x.reason),['RECEIPT_MISSING',undefined]);
+  await w.bridge.releaseAllClients();
+});
+
+test('a malformed, missing or unconfirmed session ledger fails closed before any press', async () => {
+  for (const options of [{storage:{rawDraftPending:null}}, {storageRead(){throw Error('unavailable');}},
+    {storageWrite(){throw Error('full');}}, {storage:{rawDraftPending:[{}]}}]) {
+    const w = fixture(options);
+    const {contextId} = await w.first.bind();
+    const p = await w.first.step(contextId,'prepare');
+    const result = p.reason ? p : await w.first.step(contextId,'commit');
+    assert.equal(result.reason,'DRAFT_STORAGE_UNCONFIRMED');
+    assert.deepEqual(w.inputs(),[]);
+    await w.bridge.releaseAllClients();
+  }
+});
+
+test('pre-dispatch cancellation during reservation retires only its own marker and never edits again',async () => {
+  let tick = 0;
+  const storage = {};
+  const w = fixture({storage, storageWrite:async () => { if (++tick===1) await w.pause(11); }});
+  const id = await prepared(w.first);
+  const result = await w.first.step(id,'commit');
+  assert.equal(result.control,'yielded'); assert.equal(result.dispatch,'not_dispatched');
+  assert.deepEqual(w.inputs(),[]); assert.deepEqual(storage.rawDraftPending,[]);
+  const next = await prepared(w.second);
+  await w.second.step(next,'release');
+  await w.bridge.releaseAllClients();
+});
+
+test('a pending site read cannot use a second recovery, retired or disputed proof to release a new write',async () => {
+  let start,finish, late = false;
+  const started = new Promise(resolve=>start=resolve), gate = new Promise(resolve=>finish=resolve);
+  const storage = {};
+  const w = fixture({storage,script:async (step,model,tab,args) => {
+    if (step!=='lookup' || !late) return;
+    start(); await gate;
+    return confirm(args.operationId);
+  }});
+  const id = await prepared(w.first);
+  await w.first.step(id,'commit');
+  assert.equal((await w.second.reconcile()).reason,'USE_ORIGINAL_CONTEXT');
+  await w.first.step(id,'release'); late=true;
+  const work = w.second.reconcile();
+  await started;
+  assert.equal((await w.first.reconcile()).reason,'RESOURCE_BUSY');
+  const b = await w.first.bind();
+  assert.equal((await w.first.step(b.contextId,'prepare')).reason,'RESOURCE_BUSY');
+  finish();
+  assert.equal((await work).outcome,'confirmed_applied');
+  assert.deepEqual(storage.rawDraftPending,[]);
+  assert.equal((await w.first.reconcile()).reason,'RECONCILE_MISMATCH');
+  await w.bridge.releaseAllClients();
+});
+
+test('silently deleting the session ledger does not make an unresolved object writable',async () => {
+  const storage = {};
+  const w = fixture({storage});
+  const id = await prepared(w.first);
+  await w.first.step(id,'commit'); await w.first.step(id,'release');
+  delete storage.rawDraftPending;
+  const b = await w.second.bind();
+  assert.equal((await w.second.step(b.contextId,'prepare')).reason,'DRAFT_STORAGE_UNCONFIRMED');
+  assert.deepEqual(w.inputs(),['mousePressed','mouseReleased']);
+  await w.bridge.releaseAllClients();
 });

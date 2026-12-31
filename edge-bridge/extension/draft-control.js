@@ -3,6 +3,8 @@
 (function installDraftControl(root) {
   function create({ chromeApi, assertLive, command, trackEdit, focusState }) {
     const contexts = new Map(), leases = new Map(), spent = new Map();
+    const journal = root.RawDraftPending(chromeApi.storage?.session);
+    const disputes = new Set(), recovering = new Set();
     const now = () => performance.now();
     const token = () => crypto.randomUUID();
     const epoch = token();
@@ -17,6 +19,7 @@
     };
     function result(c) {
       return {version:1, operationId:c.id, epoch, ...(contexts.has(c.handle) ? {contextId:c.handle} : {}),
+        ...(c.relatedOperationId ? {relatedOperationId:c.relatedOperationId} : {}),
         identity:c.identity, control:c.control, draft:c.draft, dispatch:c.dispatch,
         outcome:c.outcome, verification:{level:c.level, preExisting:c.preExisting, required:'E3'},
         ...(c.reason ? {reason:c.reason} : {}), ...(c.skipped ? {alreadySatisfied:true} : {}),
@@ -31,7 +34,7 @@
       c.pending++;
       const settled = () => {
         c.pending--;
-        if (!c.busy && c.revoked) relinquish(c);
+        if (!c.busy && (c.revoked || c.dispatch !== 'not_dispatched')) relinquish(c);
       };
       pending.then(settled, settled);
     }
@@ -43,7 +46,7 @@
       if (!c.busy && c.dispatch === 'not_dispatched') relinquish(c);
     }
     function dropWatch(c) {
-      if (!c.documentId || c.cleared) return;
+      if (!c.documentId || c.cleared || c.recovery) return;
       c.cleared = true;
       // Only this isolated-world listener is removed. The renderer also owns
       // an independent expiry timer if its page becomes unreachable.
@@ -69,6 +72,8 @@
       if (now() >= c.until) throw fault('EXPIRED');
       if (c.revoked || contexts.get(c.handle) !== c) throw fault(c.reason || 'CONTEXT_REVOKED');
       if (writing && (leases.get(c.key) !== c || !c.fence)) throw fault('LEASE_LOST');
+      if (writing && !journal.healthy()) throw fault('DRAFT_STORAGE_UNCONFIRMED');
+      if (writing && disputes.has(c.resource)) throw fault('CONFLICTING_PROOF');
       assertLive(c);
     }
     async function script(c, step, data = {}) {
@@ -113,11 +118,14 @@
     async function prepare(c, signal) {
       live(c,signal);
       if (c.draft !== 'untouched') throw fault('STEP_INVALID');
-      if (leases.has(c.key)) throw fault('RESOURCE_BUSY');
+      if (leases.has(c.key) || recovering.has(c.key)) throw fault('RESOURCE_BUSY');
       for (const [key, until] of spent) if (until <= now()) spent.delete(key);
       if (spent.has(c.siteKey)) throw fault('REQUEST_SPENT');
       c.fence = ++fence;
       leases.set(c.key, c);
+      await journal.identify(c);
+      live(c,signal,true);
+      if (await journal.transact(c,'read')) throw fault('OUTCOME_UNRESOLVED');
       await preflight(c,signal);
       live(c,signal,true);
       c.draft = 'uncertain';
@@ -129,22 +137,61 @@
       c.control = 'ready';
       event(c,'prepared');
     }
-    async function verify(c) {
+    async function reconcile(c, signal) {
+      live(c,signal);
+      if (leases.has(c.key)) throw fault('RESOURCE_BUSY');
+      await journal.identify(c);
+      live(c,signal);
+      const row = await journal.transact(c,'read');
+      live(c,signal);
+      if (!row || row[1] !== c.intent) throw fault('RECONCILE_MISMATCH');
+      if (leases.has(c.key) || recovering.has(c.key)) throw fault('RESOURCE_BUSY');
+      if ([...contexts.values()].some(other => other.id === row[3])) throw fault('USE_ORIGINAL_CONTEXT');
+      recovering.add(c.key); c.recovering = true;
+      c.siteOp = row[2]; c.relatedOperationId = row[3];
+      c.dispatch = 'possibly_dispatched'; c.outcome = 'unknown';
+      event(c,'reconciling');
+      if (row[4] === 'disputed') throw fault('CONFLICTING_PROOF');
+      const sample = await script(c,'reconcile');
+      live(c,signal);
+      c.identity = sample.identity;
+      if (!sample.ok || sample.identity !== 'matched') throw fault(sample.reason || 'SCOPE_UNKNOWN');
+      await verify(c,signal);
+    }
+    async function verify(c,signal,initial = false) {
       if (c.dispatch === 'not_dispatched') return;
-      let proof;
-      try { proof = await script(c,'lookup',{operationId:c.siteOp}); }
-      catch { proof = {state:'unavailable'}; }
-      const assessment = root.RawDraftProof.classify(c.spec,c.siteOp,proof);
-      event(c,'observed',assessment.reason);
+      // One click can precede its HTTP request. Probe only an explicitly
+      // absent receipt again, within one short monotonic budget. A later
+      // caller-initiated verify is a single, independent read.
+      const end = Math.min(c.until,now()+(initial ? 750 : 1500));
+      let assessment;
+      for (const delay of initial ? [0,30,90] : [0]) {
+        if (delay) {
+          if (now()+delay >= end || c.revoked) break;
+          await new Promise(resolve => setTimeout(resolve,delay));
+        }
+        if (signal?.aborted || now() >= end || !contexts.has(c.handle) || (delay && c.revoked)) break;
+        let proof;
+        try { proof = await script(c,'lookup',{operationId:c.siteOp,ttlMs:Math.max(1,Math.ceil(end-now()))}); }
+        catch { proof = {state:'unavailable'}; }
+        if (signal?.aborted || now() >= c.until || !contexts.has(c.handle)) return;
+        assessment = root.RawDraftProof.classify(c.spec,c.siteOp,proof);
+        event(c,'observed',assessment.reason);
+        if (proof.state !== 'absent') break;
+      }
+      if (!assessment) return;
       if (assessment.level === 'E3') {
         if (c.outcome !== 'unknown' && c.outcome !== assessment.outcome) {
           c.disputed = true;
           c.outcome = 'unknown'; c.level = 'E0';
           block(c,'CONFLICTING_PROOF');
+          disputes.add(c.resource);
+          await journal.transact(c,'dispute');
         } else if (!c.disputed) {
           c.outcome = assessment.outcome; c.level = 'E3';
           if (!c.revoked) c.reason = undefined;
           event(c,'confirmed');
+          await journal.transact(c,'retire');
         }
       } else if (c.outcome === 'unknown' && !c.revoked) {
         c.level = assessment.level; c.reason = assessment.reason;
@@ -160,6 +207,11 @@
         const first = accept(c,await script(c,'inspect'));
         live(c,signal,true);
         await preflight(c,signal);
+        // Reserve before the last observation. Even a worker loss between
+        // pressing and receiving the reply must not reopen this resource.
+        await journal.transact(c,'reserve');
+        c.reserved = true;
+        live(c,signal,true);
         // Stability is sampled across a read-only site probe and a frame-sized
         // interval. Nothing is retried after a failed observation.
         await new Promise(resolve => setTimeout(resolve,20));
@@ -184,15 +236,15 @@
         try { await command(c,'Emulation.setFocusEmulationEnabled',{enabled:previous},undefined,true); }
         catch { block(c,'FOCUS_RESTORE_FAILED'); }
       }
-      if (!signal?.aborted) await verify(c);
+      if (!signal?.aborted) await verify(c,signal,true);
     }
     async function execute(request, scope, signal) {
       const {step, spec, ttlMs, contextId} = root.RawDraftContract.validate(request);
       let c;
-      if (step === 'bind') {
+      if (step === 'bind' || step === 'reconcile') {
         if (contexts.size >= 128) throw fault('DRAFT_CONTEXT_LIMIT');
         const start = now();
-        c = { ...scope, spec, start, until:start+ttlMs, handle:token(), id:token(), watch:token(), pending:0,
+        c = { ...scope, spec, recovery:step === 'reconcile', start, until:start+ttlMs, handle:token(), id:token(), watch:token(), pending:0,
           key:root.RawDraftContract.resourceKey(spec), identity:'unknown', control:'observing', draft:'untouched',
           dispatch:'not_dispatched', outcome:'not_dispatched', level:'E0', preExisting:false, events:[] };
         c.timer = setTimeout(() => { block(c,'EXPIRED'); dispose(c); },ttlMs);
@@ -219,18 +271,29 @@
         if (step === 'bind') await bind(c,signal);
         if (step === 'prepare') await prepare(c,signal);
         if (step === 'commit') await commit(c,signal);
-        if (step === 'verify') await verify(c);
+        if (step === 'verify') await verify(c,signal);
+        if (step === 'reconcile') await reconcile(c,signal);
       } catch (error) {
         const reason = error.draftReason ?? (String(error.message).startsWith('CONTROL_PAUSED') ? 'CONTROL_PAUSED' :
           signal?.aborted ? 'CANCELLED' : 'DRAFT_OPERATION_INTERRUPTED');
         block(c,reason);
       } finally {
+        if (c.reserved && c.dispatch === 'not_dispatched') {
+          // Only a local failure *before* the press can discard a reservation.
+          try { await journal.transact(c,'retire'); }
+          catch { block(c,'DRAFT_STORAGE_UNCONFIRMED'); }
+          c.reserved = false;
+        }
         c.busy=false;
         if (c.revoked || c.dispatch !== 'not_dispatched') {
-          if (c.dispatch === 'not_dispatched' || c.outcome !== 'unknown' || !contexts.has(c.handle)) relinquish(c);
+          relinquish(c);
           dropWatch(c);
         }
-        if (step === 'bind' && c.revoked) dispose(c);
+        if (c.recovery) {
+          if (c.recovering) recovering.delete(c.key);
+          if (!c.revoked) c.control='released';
+          event(c,'released'); dispose(c);
+        } else if (step === 'bind' && c.revoked) dispose(c);
       }
       return result(c);
     }

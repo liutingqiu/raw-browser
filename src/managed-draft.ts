@@ -15,7 +15,7 @@ export type DraftContext = {
   ttlMs?: number;
   skipIfSatisfied?: boolean;
 };
-export type DraftRequest = { version: 1; step: "bind"; spec: DraftContext }
+export type DraftRequest = { version: 1; step: "bind" | "reconcile"; spec: DraftContext }
   | { version: 1; step: "prepare" | "commit" | "verify" | "release"; contextId: string };
 
 export type DraftOutcome = "not_dispatched" | "unknown" | "confirmed_applied" | "confirmed_not_applied";
@@ -23,7 +23,7 @@ export type DraftEvent = {
   operationId: string;
   epoch: string;
   seq: number;
-  phase: "proposed" | "bound" | "prepared" | "attempted" | "accepted" | "observed" | "confirmed"
+  phase: "proposed" | "reconciling" | "bound" | "prepared" | "attempted" | "accepted" | "observed" | "confirmed"
     | "blocked" | "yielded" | "gap" | "expired" | "released";
   elapsedMs: number;
   reason?: string;
@@ -35,6 +35,7 @@ export type DraftResult = {
   epoch: string;
   operationId: string;
   contextId?: string;
+  relatedOperationId?: string;
   identity: "matched" | "unknown" | "ambiguous" | "mismatch";
   control: "observing" | "ready" | "blocked" | "yielded" | "released";
   draft: "untouched" | "prepared" | "uncertain";
@@ -76,6 +77,11 @@ export function describeDraftEvents(
         if (seq !== 1) gap = true;
         active = true;
         break;
+      case 'reconciling':
+        if (!active || bound || stopped || seq !== 2) gap = true;
+        stopped = true;
+        dispatch = 'possibly_dispatched'; outcome = 'unknown';
+        break;
       case 'bound':
         if (!active || bound || stopped) gap = true;
         bound = true;
@@ -89,7 +95,7 @@ export function describeDraftEvents(
         dispatch = 'possibly_dispatched'; outcome = 'unknown';
         break;
       case 'accepted':
-        if (dispatch !== 'possibly_dispatched') gap = true;
+        if (!prepared || dispatch !== 'possibly_dispatched') gap = true;
         dispatch = 'accepted';
         break;
       case 'confirmed':
