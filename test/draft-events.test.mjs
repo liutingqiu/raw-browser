@@ -9,6 +9,55 @@ const events = ['proposed','bound','prepared','attempted','yielded','accepted','
 }));
 const describe = input => describeDraftEvents(scope,input);
 
+function afterAttempt(...tail) {
+  return [...events.slice(0,4),...tail].map((event,i)=>({...scope,...event,seq:i+1,elapsedMs:i}));
+}
+
+test('an explicit pre-click refusal can follow a takeover but cannot clear it',()=>{
+  for(const prefix of [[],[{phase:'yielded',reason:'HUMAN_INTERVENTION'}]]) {
+    const rows=afterAttempt(...prefix,{phase:'prevented',reason:'TARGET_MOVED'});
+    const facts=describe(rows);
+    assert.equal(facts.gap,false);
+    assert.equal(facts.yielded,prefix.length>0);
+    assert.equal(facts.active,false);
+    assert.equal(facts.dispatch,'not_dispatched');
+    assert.equal(facts.outcome,'not_dispatched');
+  }
+});
+
+test('a late refusal cannot erase a weak observation or a previously confirmed receipt',()=>{
+  const observed={phase:'observed',level:'E3'};
+  for(const evidence of [
+    ...['E0','E1','E2'].map(level=>[{phase:'observed',level,reason:'RECEIPT_MISSING'}]),
+    [observed],
+    ...['confirmed_applied','confirmed_not_applied'].map(outcome=>[observed,{phase:'confirmed',level:'E3',outcome}]),
+  ]) {
+    const prior=describe(afterAttempt(...evidence));
+    assert.equal(prior.gap,false);
+    assert.equal(prior.outcome,evidence[1]?.outcome ?? 'unknown');
+    for(const takeover of [[],[{phase:'yielded'}]]) {
+      const rows=afterAttempt(...evidence,...takeover,{phase:'prevented'});
+      const facts=describe(rows);
+      assert.equal(facts.gap,true,JSON.stringify(evidence));
+      assert.equal(facts.outcome,'unknown');
+      assert.equal(facts.dispatch,'possibly_dispatched');
+      assert.equal(facts.yielded,takeover.length>0);
+      assert.equal(facts.active,false);
+      assert.deepEqual(describe([...rows.toReversed(),...rows]),facts);
+    }
+  }
+});
+
+test('conflicting events cannot downgrade an already accepted input',()=>{
+  for(const suffix of [['prevented'],['attempted'],['attempted','prevented'],['reconciling']]) {
+    const facts=describe(afterAttempt({phase:'accepted'},...suffix.map(phase=>({phase}))));
+    assert.equal(facts.gap,true);
+    assert.equal(facts.outcome,'unknown');
+    assert.equal(facts.dispatch,'accepted');
+    assert.equal(facts.active,false);
+  }
+});
+
 test('read-only events keep takeover and late confirmation separate, ignoring duplicates and stale scopes', () => {
   const receipt = describe(events);
   assert.equal(receipt.yielded,true);

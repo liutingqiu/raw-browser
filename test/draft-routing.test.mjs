@@ -175,6 +175,18 @@ for (const route of ['pooled','direct']) test(route+' draft steps must extend th
     state.draft=()=>fake;assert.equal((await call(request('commit'))).value.code,'DRAFT_INVALID_RESULT');
   }
   state.draft=()=>receipt;assert.equal((await call(request('commit'))).value.outcome,'confirmed_applied');
+  // Even ambiguous evidence must preserve the accepted input. A rejected
+  // suffix must not enter the history or prevent a subsequent real release.
+  for (const phase of ['gap','prevented','attempted']) {
+    const invalid=['not_dispatched','possibly_dispatched'];
+    // A fabricated transition is invalid even with a conservative summary.
+    if (phase!=='gap') invalid.push('accepted');
+    for (const dispatch of invalid) {
+      state.draft=()=>({...receipt,control:'blocked',dispatch,outcome:'unknown',verification:{...b.verification,level:'E0'},
+        events:[...receipt.events,{...b.events[1],seq:8,elapsedMs:7,phase}]});
+      assert.equal((await call(request('verify'))).value.code,'DRAFT_INVALID_RESULT',phase+' '+dispatch);
+    }
+  }
   state.draft=()=>ready;assert.equal((await call(request('verify'))).value.code,'DRAFT_INVALID_RESULT');
   const released={...receipt,contextId:undefined,control:'released',events:[...receipt.events,{...b.events[1],seq:8,elapsedMs:7,phase:'released'}]};
   state.draft=()=>released;assert.equal((await call(request('release'))).value.control,'released');

@@ -61,97 +61,118 @@ export type DraftResult = {
 /** A passive projection for one already-selected operation. A different epoch
  * or operation can never advance it. No page handle or capability is needed. */
 export function describeDraftEvents(
-  { operationId, epoch }: Pick<DraftResult, 'operationId' | 'epoch'>,
+  scope: Pick<DraftResult, 'operationId' | 'epoch'>,
   input: readonly DraftEvent[],
   now = Date.now(),
 ) {
+  return projectDraftEvents(scope, input, now).facts;
+}
+
+// Passive readers keep conservative facts even when a transition is invalid.
+// RPC history may include an explicit gap or dispute, never an invalid suffix.
+function projectDraftEvents(
+  { operationId, epoch }: Pick<DraftResult, 'operationId' | 'epoch'>,
+  input: readonly DraftEvent[],
+  now: number,
+) {
   const bySeq = new Map<number, DraftEvent>();
-  let gap = input.length > 96;
+  let incomplete = false;
+  let invalid = input.length > 96;
   for (const e of input.slice(0, 96)) {
     if (!e || e.operationId !== operationId || e.epoch !== epoch) continue;
-    if (!Number.isSafeInteger(e.seq) || e.seq < 1 || e.seq > 48) { gap = true; continue; }
+    if (!Number.isSafeInteger(e.seq) || e.seq < 1 || e.seq > 48) { invalid = true; continue; }
     const old = bySeq.get(e.seq);
     if (old && (old.phase !== e.phase || old.elapsedMs !== e.elapsedMs || old.reason !== e.reason ||
-        old.outcome !== e.outcome || old.level !== e.level || old.expiresAt !== e.expiresAt || old.ttlMs !== e.ttlMs)) gap = true;
+        old.outcome !== e.outcome || old.level !== e.level || old.expiresAt !== e.expiresAt || old.ttlMs !== e.ttlMs)) invalid = true;
     else bySeq.set(e.seq, e);
   }
-  let active = false, bound = false, prepared = false, yielded = false, stopped = false, released = false, observed = false;
+  let active = false, bound = false, prepared = false, yielded = false, stopped = false, released = false;
+  // A receipt can confirm only the immediately preceding E3 sample. Even a
+  // weak sample permanently rules out a subsequent pre-click refusal.
+  let hasObservation = false, canConfirm = false;
   let seq = 0, at = 0, ttl = 0, expires = 0;
   let reconciling = false, expired = false;
   let dispatch: DraftResult['dispatch'] = 'not_dispatched';
   let outcome: DraftOutcome = 'not_dispatched';
   for (const e of [...bySeq.values()].sort((a,b) => a.seq - b.seq)) {
-    if (e.seq !== seq+1 || !Number.isFinite(e.elapsedMs) || e.elapsedMs < at || released) gap = true;
+    if (e.seq !== seq+1 || !Number.isFinite(e.elapsedMs) || e.elapsedMs < at || released) invalid = true;
     seq = e.seq;
     at = e.elapsedMs;
     // Acceptance can arrive after an issued press outlives its lease. New
     // evidence must have been observed within the selected operation window.
-    if (e.phase !== 'confirmed') observed = false;
+    if (e.phase !== 'confirmed') canConfirm = false;
     if ((e.outcome !== undefined && e.phase !== 'confirmed') ||
         (e.level !== undefined && !['observed','confirmed'].includes(e.phase)) ||
-        (e.phase !== 'proposed' && (e.ttlMs !== undefined || e.expiresAt !== undefined))) gap = true;
+        (e.phase !== 'proposed' && (e.ttlMs !== undefined || e.expiresAt !== undefined))) invalid = true;
     switch (e.phase) {
       case 'proposed':
-        if (seq !== 1) gap = true;
+        if (seq !== 1) invalid = true;
         active = true;
         if (Number.isSafeInteger(e.ttlMs) && Number.isSafeInteger(e.expiresAt) && e.ttlMs! > 0 && e.ttlMs! <= 60_000) {
           ttl = e.ttlMs!; expires = e.expiresAt!;
         }
         break;
       case 'reconciling':
-        if (!active || bound || stopped || seq !== 2) gap = true;
+        if (!active || bound || stopped || seq !== 2) { invalid = true; break; }
         reconciling = true;
         stopped = true;
         dispatch = 'possibly_dispatched'; outcome = 'unknown';
         break;
       case 'bound':
-        if (!active || bound || stopped) gap = true;
+        if (!active || bound || stopped) invalid = true;
         bound = true;
         break;
       case 'prepared':
-        if (!bound || prepared || stopped) gap = true;
+        if (!bound || prepared || stopped) invalid = true;
         prepared = true;
         break;
       case 'attempted':
-        if (!prepared || stopped || dispatch !== 'not_dispatched') gap = true;
-        dispatch = 'possibly_dispatched'; outcome = 'unknown';
+        if (!prepared || stopped || dispatch !== 'not_dispatched') invalid = true;
+        else { dispatch = 'possibly_dispatched'; outcome = 'unknown'; }
         break;
       case 'prevented':
-        if (!prepared || dispatch !== 'possibly_dispatched' || observed) gap = true;
+        if (!prepared || dispatch !== 'possibly_dispatched' || hasObservation || outcome !== 'unknown') {
+          invalid = true;
+          break;
+        }
         stopped = true; dispatch='not_dispatched'; outcome='not_dispatched';
         break;
       case 'accepted':
-        if (!prepared || dispatch !== 'possibly_dispatched') gap = true;
+        if (!prepared || dispatch !== 'possibly_dispatched') { invalid = true; break; }
         dispatch = 'accepted';
         break;
       case 'confirmed':
-        if (!observed || dispatch === 'not_dispatched' || e.level !== 'E3' || e.reason !== undefined ||
+        if (!canConfirm || dispatch === 'not_dispatched' || e.level !== 'E3' || e.reason !== undefined ||
             (e.outcome !== 'confirmed_applied' && e.outcome !== 'confirmed_not_applied') ||
-            (outcome !== 'unknown' && outcome !== e.outcome)) gap = true;
+            (outcome !== 'unknown' && outcome !== e.outcome)) invalid = true;
         else outcome = e.outcome;
-        observed = false;
+        canConfirm = false;
         break;
       case 'yielded': yielded = true; stopped = true; break;
       case 'expired': case 'blocked':
         if (e.phase === 'expired') expired = true;
         // A new handle denied by an older dispute has never dispatched.
-        if (e.reason === 'CONFLICTING_PROOF' && dispatch !== 'not_dispatched') gap = true;
+        if (e.reason === 'CONFLICTING_PROOF' && dispatch !== 'not_dispatched') incomplete = true;
         stopped = true;
         break;
+      case 'gap': incomplete = true; break;
       case 'released': released = true; stopped = true; break;
       case 'observed':
         if (dispatch === 'not_dispatched' || expired || (ttl > 0 && at > ttl) ||
-            !['E0','E1','E2','E3'].includes(e.level ?? '')) gap = true;
-        observed = e.reason === undefined && e.level === 'E3';
+            !['E0','E1','E2','E3'].includes(e.level ?? '')) invalid = true;
+        hasObservation = true;
+        canConfirm = e.reason === undefined && e.level === 'E3';
         break;
-      default: gap = true;
+      default: invalid = true;
     }
   }
-  if (!active || !epoch || !operationId) gap = true;
-  return Object.freeze({ through:seq, gap, prepared, yielded, released, reconciling,
+  if (!active || !epoch || !operationId) invalid = true;
+  const gap = invalid || incomplete;
+  const facts = Object.freeze({ through:seq, gap, prepared, yielded, released, reconciling,
     active:bound && !stopped && !gap && dispatch === 'not_dispatched' && at < ttl && now >= expires - ttl && now < expires,
     dispatch:gap && dispatch === 'not_dispatched' ? 'possibly_dispatched' : dispatch,
     outcome:gap ? 'unknown' : outcome });
+  return { facts, invalid };
 }
 
 /** One history map per page channel. A fresh PageHandle may wrap that same
@@ -183,7 +204,8 @@ export function recordDraftResult(request: DraftRequest, result: DraftResult, hi
   if (result.events.length > 48 || result.events.some(e => !e || e.operationId !== result.operationId || e.epoch !== result.epoch ||
       Object.keys(e).some(key => !['operationId','epoch','phase','seq','elapsedMs','reason','level','outcome','ttlMs','expiresAt'].includes(key)) ||
       (e.reason !== undefined && !reasonCode(e.reason)))) return false;
-  const facts = describeDraftEvents(result,result.events);
+  const {facts, invalid} = projectDraftEvents(result,result.events,Date.now());
+  if (invalid) return false;
   if (request.step === 'reconcile') {
     if (result.contextId !== undefined || result.draft !== 'untouched' ||
         facts.reconciling !== (typeof result.relatedOperationId === 'string' && !!result.relatedOperationId) ||
@@ -199,7 +221,7 @@ export function recordDraftResult(request: DraftRequest, result: DraftResult, hi
         !['confirmed','not_required'].includes(result.cleanup))) ||
       (result.cleanup === 'active' && !result.contextId) ||
       (result.control === 'yielded' && !facts.yielded) ||
-      facts.outcome !== result.outcome || (!facts.gap && facts.dispatch !== result.dispatch) ||
+      facts.outcome !== result.outcome || facts.dispatch !== result.dispatch ||
       result.outcome.startsWith('confirmed_') !== (result.verification.level === 'E3')) return false;
   if (Object.keys(result).some(k => !['version','operationId','epoch','contextId','relatedOperationId','identity','control',
         'cleanup','draft','dispatch','outcome','verification','reason','alreadySatisfied','events'].includes(k)) ||

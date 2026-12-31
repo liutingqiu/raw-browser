@@ -291,6 +291,12 @@ confirmations. A handle can carry up to 48 events. Explicit checks stop when
 40 events have accumulated. Consumers sort within one generation and
 operation, ignore duplicate facts, treat gaps and disputes as unresolved
 and expire live displays. A later timeout cannot overturn a valid confirmation.
+An explicit refusal before activation can establish that the save input was
+never sent, even if a takeover has already occurred. After any receipt check
+or input acceptance, a contradictory refusal makes the passive view report a
+gap and an unknown outcome. An accepted input stays accepted. A reply with an
+invalid event transition or inconsistent dispatch fails with
+`DRAFT_INVALID_RESULT` and leaves the previous channel history intact.
 Releasing a handle confirms only the stated cleanup scope. To withdraw the
 feature, stop new writes, resolve outstanding operations as far as possible,
 release listeners and withdraw the capability. Preserve pauses, human tabs

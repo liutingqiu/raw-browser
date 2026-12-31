@@ -11,6 +11,24 @@ import {draftSite,draftSpec,shop,otherShop} from './draft-site.mjs';
 export async function exerciseManagedDrafts({clients,pipe,extensionPage,waitFor,tabState,human,display,packageRoot,profile,rawHome,originalIds}) {
   const {describeDraftEvents} = await import(pathToFileURL(join(packageRoot,'dist/managed-draft.js')).href);
   let projections=0;
+  // Inject a contradictory refusal only into an offline copy of a real reply.
+  // Exercise both an acknowledged input and a missing acknowledgement.
+  function checkLateRefusal(result) {
+    assert.ok(result.events.some(e=>e.phase==='observed'));
+    assert.ok(result.events.some(e=>e.phase==='accepted'));
+    for (const acknowledged of [true,false]) {
+      const rows=result.events.filter(e=>acknowledged || e.phase!=='accepted').map((e,i)=>({...e,seq:i+1}));
+      const {epoch,operationId,elapsedMs}=rows.at(-1);
+      assert.equal(describeDraftEvents(result,rows).outcome,result.outcome);
+      rows.push({epoch,operationId,elapsedMs,seq:rows.length+1,phase:'prevented'});
+      const facts=describeDraftEvents(result,rows.toReversed());
+      assert.equal(facts.gap,true);
+      assert.equal(facts.active,false);
+      assert.equal(facts.outcome,'unknown');
+      assert.equal(facts.dispatch,acknowledged?'accepted':'possibly_dispatched');
+    }
+    console.log('Late refusal replay OK',result.outcome);
+  }
   function replay(result) {
     const rows=result.events;
     const status=describeDraftEvents(result,rows);
@@ -131,6 +149,7 @@ export async function exerciseManagedDrafts({clients,pipe,extensionPage,waitFor,
       assert.deepEqual(await focus(human.id),userFocus);
       assert.equal(result.outcome,'confirmed_applied',JSON.stringify(result));
       assert.equal(result.verification.level,'E3'); assert.equal(result.dispatch,'accepted');
+      checkLateRefusal(result);
       assert.equal(result.control,'observing',JSON.stringify(result)); assert.equal(result.cleanup,'confirmed');
       const rejected=await clients[0].tool('raw_run',{tabId:tabs[0],code:'return await page.managedDraft('+
         JSON.stringify({version:1,step:'prepare',contextId:id})+');'});
@@ -165,6 +184,7 @@ export async function exerciseManagedDrafts({clients,pipe,extensionPage,waitFor,
       const unknown=await step(0,left,'commit');
       assert.equal(unknown.outcome,'unknown',JSON.stringify(unknown));
       assert.equal(unknown.reason,'RECEIPT_MISSING'); assert.equal(unknown.dispatch,'accepted');
+      checkLateRefusal(unknown);
       await evalPage(0,'fixture.flush()'); checkLedger(log,{attempts:1,applied:1});
       assert.equal((await step(0,left,'verify')).outcome,'unknown');
       await clear(0,left);
