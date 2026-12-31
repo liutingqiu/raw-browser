@@ -479,3 +479,110 @@ for (const trigger of ['pause','cancel']) test(trigger+' at each asynchronous wr
     await w.bridge.releaseAllClients();
   }));
 });
+
+function rejection(id) {
+  const proof = confirm(id);
+  return {state:'found',receipt:{...proof.receipt,status:'rejected',applied:false,revision:'18'}};
+}
+
+for (const sameIntent of [true,false]) test('a late dispute for A cannot replace pending B after restart, same intent: '+sameIntent, async()=>{
+  const storage={};
+  const answers=new Map();
+  const options={storage,script:async (step,_,tab,args)=>step==='lookup'?answers.get(args.operationId):undefined,
+    command:async (_,p,tab)=>{
+      if (tab===11 && p.type==='mouseReleased') answers.set(opA,rejection(opA));
+    }};
+  const w=fixture(options);
+  const opA=w.state(11).operationId, opB=w.state(12).operationId;
+  const id=await prepared(w.first);
+  const a=await w.first.step(id,'commit');
+  assert.equal(a.outcome,'confirmed_not_applied');
+  const next=spec();
+  if(!sameIntent) next.receiptPath='/draft/b/receipts/';
+  const second=await w.second.bind(next);
+  assert.equal((await w.second.step(second.contextId,'prepare')).control,'ready');
+  const b=await w.second.step(second.contextId,'commit');
+  assert.equal(b.outcome,'unknown');
+  const pending=structuredClone(storage.rawDraftPending[0]);
+  answers.set(opA,confirm(opA));
+  const disputed=await w.first.step(id,'verify');
+  assert.equal(disputed.outcome,'unknown');assert.equal(disputed.reason,'CONFLICTING_PROOF');
+  assert.deepEqual(storage.rawDraftPending.find(r=>r[3]===b.operationId),pending);
+  assert.deepEqual(storage.rawDraftPending.filter(r=>r[3]===a.operationId).map(r=>[r[2],r[4]]),[[opA,'disputed']]);
+  assert.deepEqual(w.inputs(),['mousePressed','mouseReleased','mousePressed','mouseReleased']);
+  await w.bridge.releaseAllClients();
+  const fresh=fixture(options);
+  const read=(spec,relatedOperationId)=>fresh.run('recovery',14,{version:1,step:'reconcile',spec,relatedOperationId});
+  assert.equal((await read(next,webcrypto.randomUUID())).reason,'RECONCILE_MISMATCH');
+  if(sameIntent) assert.equal((await fresh.second.reconcile()).reason,'RECONCILE_AMBIGUOUS');
+  assert.equal((await read(spec(),a.operationId)).reason,'CONFLICTING_PROOF');
+  assert.equal((await read(next,b.operationId)).outcome,'unknown');
+  answers.set(opB,confirm(opB));
+  const recovered=await (sameIntent?read(next,b.operationId):fresh.second.reconcile(next));
+  assert.equal(recovered.outcome,'confirmed_applied');assert.equal(recovered.relatedOperationId,b.operationId);
+  assert.deepEqual(storage.rawDraftPending.map(r=>r.slice(2)),[[opA,a.operationId,'disputed']]);
+  const later=await fresh.first.bind();
+  assert.equal((await fresh.first.step(later.contextId,'prepare')).reason,'OUTCOME_UNRESOLVED');
+  assert.equal((await fresh.second.reconcile()).reason,'CONFLICTING_PROOF');
+  assert.deepEqual(fresh.inputs(),[]);
+  await fresh.bridge.releaseAllClients();
+});
+
+test('a dispute discovered during B’s final observation vetoes B and only retires B’s unsent reservation',async()=>{
+  const storage={};
+  let firstSent=false,contradiction=false,checks=0;
+  const w=fixture({storage,command:async(_,p,tab)=>{if(tab===11 && p.type==='mouseReleased') firstSent=true;},
+    script:async(step,model,tab)=>{
+      if(tab===11 && step==='lookup' && firstSent) return contradiction?confirm(model.operationId):rejection(model.operationId);
+      if(tab===12 && step==='inspect' && ++checks===2){
+        contradiction=true;
+        assert.equal((await w.first.step(id,'verify')).reason,'CONFLICTING_PROOF');
+      }
+    }});
+  const id=await prepared(w.first);
+  const first=await w.first.step(id,'commit');
+  assert.equal(first.outcome,'confirmed_not_applied');
+  const b=await w.second.step(await prepared(w.second),'commit');
+  assert.equal(b.reason,'CONFLICTING_PROOF');assert.equal(b.outcome,'not_dispatched');
+  assert.deepEqual(storage.rawDraftPending.map(r=>r.slice(2)),[[w.state(11).operationId,first.operationId,'disputed']]);
+  assert.deepEqual(w.inputs(),['mousePressed','mouseReleased']);
+  await w.bridge.releaseAllClients();
+});
+
+function fullRows(n) {
+  return Array.from({length:n},(_,i)=>[i.toString(16).padStart(64,'0'),'0'.repeat(64),webcrypto.randomUUID(),webcrypto.randomUUID(),'pending']);
+}
+
+test('at capacity, old receipts still have space for a dispute and no new draft field is touched',async()=>{
+  const storage={rawDraftPending:fullRows(127)};
+  let sent=false,conflict=false;
+  const w=fixture({storage,command:async(_,p)=>{if(p.type==='mouseReleased')sent=true;},
+    script:async(step,model,tab)=>{
+      if(tab===11 && step==='lookup' && sent)return conflict?confirm(model.operationId):rejection(model.operationId);
+    }});
+  const id=await prepared(w.first);
+  const a=await w.first.step(id,'commit');
+  assert.equal(a.outcome,'confirmed_not_applied');
+  const b=await w.second.bind();
+  const denied=await w.second.step(b.contextId,'prepare');
+  assert.equal(denied.reason,'DRAFT_RECOVERY_LIMIT');assert.equal(denied.draft,'untouched');
+  conflict=true;
+  assert.equal((await w.first.step(id,'verify')).reason,'CONFLICTING_PROOF');
+  assert.equal(storage.rawDraftPending.length,128);
+  assert.deepEqual(storage.rawDraftPending.at(-1).slice(2),[w.state(11).operationId,a.operationId,'disputed']);
+  assert.deepEqual(w.inputs(),['mousePressed','mouseReleased']);
+  await w.bridge.releaseAllClients();
+});
+
+test('a duplicate reservation, reused operation number or excessive session ledger is never silently repaired',async()=>{
+  for (const change of [r=>r[1][0]=r[0][0],r=>r[1][3]=r[0][3],r=>{r[1][4]='disputed';r[1][0]=r[0][0];r[1][2]=r[0][2];},r=>r.push(...fullRows(127))]) {
+    const rows=fullRows(2);change(rows);
+    const storage={rawDraftPending:structuredClone(rows)};
+    const w=fixture({storage});
+    const b=await w.first.bind();
+    const stop=await w.first.step(b.contextId,'prepare');
+    assert.equal(stop.reason,'DRAFT_STORAGE_UNCONFIRMED');assert.equal(stop.draft,'untouched');
+    assert.deepEqual(storage.rawDraftPending,rows);
+    await w.bridge.releaseAllClients();
+  }
+});

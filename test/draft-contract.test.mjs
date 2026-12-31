@@ -11,6 +11,12 @@ const spec = () => draftSpec('http://127.0.0.1:8080/draft/a/');
 const bind = value => ({ version: 1, step: 'bind', spec: value });
 
 test('the draft protocol admits one explicit operation with a bounded lifetime', () => {
+  const op = '3a2ba90c-6403-4f33-980d-8964262c293f';
+  const retry = {version:1,step:'reconcile',spec:spec(),relatedOperationId:op};
+  assert.equal(validate(retry).relatedOperationId,op);
+  for (const wrong of [{...retry,step:'bind'}, {...retry,relatedOperationId:null}, {...retry,relatedOperationId:'site-key'}]) {
+    assert.throws(()=>validate(wrong),/DRAFT_INVALID_REQUEST/);
+  }
   const validated = validate(bind(spec()));
   assert.equal(validated.ttlMs, 30000);
   assert.equal(validated.spec.receiptPath, '/draft/a/receipts/');

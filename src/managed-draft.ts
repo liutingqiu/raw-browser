@@ -17,7 +17,8 @@ export type DraftContext = {
   /** Default pointer requires an already focused document. No fallback. */
   activation?: 'pointer' | 'element';
 };
-export type DraftRequest = { version: 1; step: "bind" | "reconcile"; spec: DraftContext }
+export type DraftRequest = { version: 1; step: "bind"; spec: DraftContext }
+  | { version: 1; step: "reconcile"; spec: DraftContext; relatedOperationId?: string }
   | { version: 1; step: "prepare" | "commit" | "verify" | "release"; contextId: string };
 
 export type DraftOutcome = "not_dispatched" | "unknown" | "confirmed_applied" | "confirmed_not_applied";

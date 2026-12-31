@@ -162,6 +162,37 @@ export async function exerciseDraftDisputes(h) {
     assert.equal(attempted.outcome,'unknown'); assert.equal(attempted.reason,'CONFLICTING_PROOF');
     await evalPage(0,'fixture.flush()'); checkLedger(log,{attempts:1,applied:1});
   });
+  await check('a late contradiction identifies A without stealing the unavailable receipt for B',async()=>{
+    const other=await draftSite();
+    try {
+      const log=other.scenario({reject:true}); await open(0,log); await open(1,log);
+      const first=await prepare(0,log);
+      const a=await step(0,first,'commit'); assert.equal(a.outcome,'confirmed_not_applied');
+      await evalPage(0,'fixture.flush()');
+      log.reject=false; log.hidden=true; log.drop=true;
+      const second=await prepare(1,log);
+      const b=await step(1,second,'commit'); assert.equal(b.outcome,'unknown');
+      await evalPage(1,'fixture.flush()');
+      log.hidden=false; log.override={applied:true,status:'applied',revision:'19'};
+      const dispute=await step(0,first,'verify'); assert.equal(dispute.reason,'CONFLICTING_PROOF');
+      assert.equal(dispute.outcome,'unknown'); log.override={};
+      await clear(0,first); await clear(1,second);
+      const spec=backgroundSpec(log);
+      const ambiguous=await draft(1,{step:'reconcile',spec});
+      assert.equal(ambiguous.reason,'RECONCILE_AMBIGUOUS'); assert.equal(ambiguous.relatedOperationId,undefined);
+      const original=await draft(1,{step:'reconcile',spec,relatedOperationId:a.operationId});
+      assert.equal(original.reason,'CONFLICTING_PROOF'); assert.equal(original.relatedOperationId,a.operationId);
+      const proof=await draft(1,{step:'reconcile',spec,relatedOperationId:b.operationId});
+      assert.equal(proof.outcome,'confirmed_applied'); assert.equal(proof.relatedOperationId,b.operationId);
+      const left=await draft(1,{step:'reconcile',spec});
+      assert.equal(left.reason,'CONFLICTING_PROOF'); assert.equal(left.relatedOperationId,a.operationId);
+      const [rejected,winner]=log.attempts.map(row=>row.operationId);
+      assert.notEqual(rejected,winner); assert.equal(log.receipts.get(rejected).status,'rejected');
+      assert.deepEqual(log.changes.map(row=>row.operationId),[winner]);
+      assert.equal(log.lookups.at(-1),winner);
+      checkLedger(log,{attempts:2,applied:1,edits:2});
+    } finally {await other.close();}
+  });
   await check('a peer wins the version race with the same value, only E2 for the original operation',async()=>{
     const other=await draftSite();
     try {
@@ -189,7 +220,7 @@ export async function exerciseDraftDisputes(h) {
       checkLedger(log,{attempts:2,applied:1}); await clear(0,id);
     } finally {await other.close();}
   });
-  assert.deepEqual(await popup.evaluate('chrome.storage.session.get("rawDraftPending").then(r=>r.rawDraftPending.map(x=>x[4]).sort())'),['disputed','pending']);
+  assert.deepEqual(await popup.evaluate('chrome.storage.session.get("rawDraftPending").then(r=>r.rawDraftPending.map(x=>x[4]).sort())'),['disputed','disputed','pending']);
 }
 
 // Trusted browser events generated independently of Raw through a separate

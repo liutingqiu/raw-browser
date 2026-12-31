@@ -77,6 +77,7 @@
       c.revoked = true;
       clearTimeout(c.timer);
       contexts.delete(c.handle);
+      journal.forget(c);
       if (c.busy) return;
       relinquish(c);
       dropWatch(c);
@@ -191,7 +192,7 @@
       if (leases.has(c.key)) throw fault('RESOURCE_BUSY');
       await journal.identify(c);
       live(c,signal);
-      const row = await journal.transact(c,'read');
+      const row = await journal.transact(c,'reconcile');
       live(c,signal);
       if (!row || row[1] !== c.intent) throw fault('RECONCILE_MISMATCH');
       if (leases.has(c.key) || recovering.has(c.key)) throw fault('RESOURCE_BUSY');
@@ -298,12 +299,12 @@
       if (!signal?.aborted) await verify(c,signal,true);
     }
     async function execute(request, scope, signal) {
-      const {step, spec, ttlMs, contextId} = root.RawDraftContract.validate(request);
+      const {step, spec, ttlMs, contextId, relatedOperationId} = root.RawDraftContract.validate(request);
       let c;
       if (step === 'bind' || step === 'reconcile') {
         if (contexts.size >= 128) throw fault('DRAFT_CONTEXT_LIMIT');
         const start = now(), wallStart = Date.now();
-        c = { ...scope, spec, recovery:step === 'reconcile', start, until:start+ttlMs, handle:token(), id:token(), watch:token(), pending:0,
+        c = { ...scope, spec, recovery:step === 'reconcile', requestedId:relatedOperationId, start, until:start+ttlMs, handle:token(), id:token(), watch:token(), pending:0,
           wallStart, wallEnd:wallStart+ttlMs, cleanup:'not_required',
           key:root.RawDraftContract.resourceKey(spec), identity:'unknown', control:'observing', draft:'untouched',
           dispatch:'not_dispatched', outcome:'not_dispatched', level:'E0', preExisting:false, events:[] };

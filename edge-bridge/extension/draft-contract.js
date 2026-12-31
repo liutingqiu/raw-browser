@@ -18,7 +18,8 @@
       requireValue(typeof input.contextId === 'string' && uuid.test(input.contextId));
       return input;
     }
-    requireValue(exact(input, ['version','step','spec']));
+    requireValue(exact(input, ['version','step','spec'], input.step === 'reconcile' ? ['relatedOperationId'] : []));
+    if (Object.hasOwn(input,'relatedOperationId')) requireValue(typeof input.relatedOperationId === 'string' && uuid.test(input.relatedOperationId));
     const s = input.spec;
     requireValue(exact(s, ['version','origin','expected','anchors','before','value','receiptPath',...targets], ['ttlMs','skipIfSatisfied','activation']));
     requireValue(s.version === 1, 'DRAFT_UNSUPPORTED_VERSION');
