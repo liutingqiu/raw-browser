@@ -1,7 +1,7 @@
 // Standalone research material; no imports from the browser runtime.
 import { readFileSync, readdirSync, realpathSync, existsSync, mkdirSync, writeFileSync, linkSync, unlinkSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
 import { strict as assert } from 'node:assert';
 import { randomUUID } from 'node:crypto';
 
@@ -12,6 +12,9 @@ const seq = i => String(i).padStart(3, '0');
 const dateOK = s => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) &&
   Number.isFinite(Date.parse(s)) && new Date(s).toISOString().slice(0, 10) === s;
 const nonempty = s => typeof s === 'string' && !!s.trim();
+const clock = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+const stamp = state => state.now.slice(0, 16);
+const nextDay = date => new Date(Date.parse(date) + 86_400_000).toISOString().slice(0, 10);
 
 function fields(o, spec) {
   assert.deepEqual(Object.keys(o).sort(), spec.split(' ').sort(), '字段与约定不符：' + spec);
@@ -27,22 +30,32 @@ function validate(state, memories, person, previous) {
   const {id, name, born, as_of} = state;
   assert(id === person.id && name === person.name, '身份串档');
   assert(dateOK(born) && dateOK(as_of), id + ' 日期错误');
+  assert(state.now.startsWith(as_of + ' ') && clock.test(state.now.slice(11, 16)) &&
+    /^[，, ]\s*\S/.test(state.now.slice(16)), '现场必须以当日 YYYY-MM-DD HH:MM 和地点开始');
+  const refs = JSON.stringify([state, memories]).match(/U\d\d-M\d+/g) ?? [];
+  assert(refs.every(ref => ref.startsWith(id + '-')), '禁止引用他人记忆');
   const age = Number(origin.slice(0, 4)) - Number(born.slice(0, 4)) - Number(origin.slice(5) < born.slice(5));
   assert.equal(age, person.age, id + ' 初始年龄错误');
   if (previous) {
     assert.equal(born, previous.state.born, '生日不可变更');
-    assert(as_of >= previous.state.as_of, '不能倒退日期');
+    assert(stamp(state) > stamp(previous.state), '现场时刻必须前进');
   } else {
     assert.equal(as_of, origin);
     assert(state.open_loops.length >= 3 && memories.length >= 6, id + ' 初始经历不足');
   }
   assert(Array.isArray(memories) && memories.length, id + ' 缺少记忆');
   let last = previous?.state.as_of ?? born;
+  let lastStamp = previous ? stamp(previous.state) : null;
   const offset = previous?.memories.length ?? 0;
   for (const [i, m] of memories.entries()) {
-    fields(m, 'id date event feeling trace certainty');
+    fields(m, 'id date event feeling trace certainty' + (previous ? ' time' : ''));
     assert.equal(m.id, id + '-M' + seq(offset + i + 1));
     assert(dateOK(m.date) && last <= m.date && m.date <= as_of, m.id + ' 时间线不连续');
+    if (previous) {
+      const when = m.date + ' ' + m.time;
+      assert(clock.test(m.time) && when > stamp(previous.state) && when >= lastStamp && when <= stamp(state), m.id + ' 记忆超出现场时间');
+      lastStamp = when;
+    }
     assert(['清楚', '模糊', '转述'].includes(m.certainty), m.id + ' 记忆可信度缺失');
     last = m.date;
   }
@@ -54,17 +67,18 @@ function ownFile(path) {
   return readFileSync(path, 'utf8').trim();
 }
 
-function resume(id) {
+export function resume(id, baseDir = root) {
   const person = cast.find(p => p.id === id);
   assert(person && /^U(0[1-9]|1[0-9])$/.test(id), '请输入 U01 至 U19');
-  const dir = join(root, 'people', id);
+  const dir = join(baseDir, 'people', id);
   const life = ownFile(join(dir, 'life.md'));
   const state = JSON.parse(ownFile(join(dir, 'state.json')));
   const memories = ownFile(join(dir, 'memory.jsonl')).split(/\r?\n/).map(line => JSON.parse(line));
   validate(state, memories, person);
-  const history = join(root, '.local', 'continuity', id);
+  const history = join(baseDir, '.local', 'continuity', id);
   const data = {person, life, state, memories, history, revision: 0};
   if (existsSync(history)) {
+    assert.equal(realpathSync(history), history, '续档目录不得为链接');
     for (const file of readdirSync(history).filter(f => f.endsWith('.json')).sort()) {
       assert.equal(file, revisionFile(data.revision + 1), '续档缺失或重复');
       advance(data, JSON.parse(ownFile(join(history, file))));
@@ -82,21 +96,60 @@ function advance(data, update) {
   data.revision++;
 }
 
-function save(data, update) {
-  advance(data, update);
-  const {history, revision} = data;
-  mkdirSync(history, {recursive: true, mode: 0o700});
-  assert.equal(realpathSync(history), history, '续档目录不得为链接');
+export function save(data, update) {
+  const next = { ...data, memories: [...data.memories] };
+  advance(next, update);
+  const {history, revision} = next;
+  for (const dir of [dirname(dirname(history)), dirname(history), history]) {
+    try { mkdirSync(dir, {mode: 0o700}); } catch (e) { if (e.code !== 'EEXIST') throw e; }
+    assert.equal(realpathSync(dir), dir, '续档目录不得为链接');
+  }
   const tmp = join(history, randomUUID() + '.tmp');
   writeFileSync(tmp, JSON.stringify(update, null, 2) + '\n', {mode: 0o600, flag: 'wx'});
   try {
     // A competing writer can win, but cannot replace a previously accepted revision.
     linkSync(tmp, join(history, revisionFile(revision)));
   } finally { unlinkSync(tmp); }
-  console.log(data.state.id, '续档版本', revision);
+  Object.assign(data, next);
 }
 
-function brief({life, state, memories, revision}) {
+function dailyUpdate(data, row) {
+  const optional = ['city', 'work', 'limits'].filter(key => Object.hasOwn(row, key));
+  fields(row, ['date time now mood event feeling trace certainty open_loops desire', ...optional].join(' '));
+  const { date, time, now, event, feeling, trace, certainty, ...state } = row;
+  const id = data.state.id + '-M' + seq(data.memories.length + 1);
+  assert.equal(date, nextDay(data.state.as_of), '日记必须逐日承接已有现场');
+  return { base: data.revision,
+    state: { ...data.state, ...state, as_of: date, now: date + ' ' + time + '，' + now },
+    memories: [{ id, date, time, event, feeling, trace, certainty }] };
+}
+
+// Validate the whole segment first. An interrupted publish can safely replay an
+// identical prefix. A divergent row or a competing writer never gets replaced.
+export function importDays(id, rows, baseDir = root) {
+  assert(Array.isArray(rows) && rows.length > 0, '日记为空');
+  const current = resume(id, baseDir);
+  const planned = [];
+  const replay = { ...current, state: JSON.parse(ownFile(join(baseDir, 'people', id, 'state.json'))),
+    revision: 0, memories: current.memories.filter(m => !m.time) };
+  assert(dateOK(rows[0].date), '起始日期无效');
+  for (let i = 1; i <= current.revision; i++) {
+    const saved = JSON.parse(ownFile(join(current.history, revisionFile(i))));
+    if (saved.state.as_of >= rows[0].date) break;
+    advance(replay, saved);
+  }
+  for (const row of rows) {
+    const update = dailyUpdate(replay, row);
+    if (replay.revision < current.revision) {
+      assert.deepEqual(update, JSON.parse(ownFile(join(current.history, revisionFile(replay.revision + 1)))), '已保存的日期不可改写');
+    } else planned.push(update);
+    advance(replay, update);
+  }
+  for (const update of planned) save(current, update);
+  return planned.length;
+}
+
+export function brief({life, state, memories, revision}) {
   return [
     '你是虚构人物' + state.name + '。今天是' + state.as_of + '，以当前处境为准。以下是你自己的人生。',
     '只用这些经历和眼前收到的信息，不读额外文件、其他会话或任何外部资料。用第一人称回应。',
@@ -127,12 +180,24 @@ function check() {
   console.log(all.length, '人；', all.reduce((sum, d) => sum + d.memories.length, 0), '条记忆。');
 }
 
-const [command, id] = process.argv.slice(2);
-try {
+if (import.meta.main) try {
+  const [command, id, part] = process.argv.slice(2);
   if (command === 'brief') console.log(brief(resume(id)));
-  else if (command === 'record') save(resume(id), JSON.parse(readFileSync(0, 'utf8')));
+  else if (command === 'record') {
+    const data = resume(id);
+    save(data, JSON.parse(readFileSync(0, 'utf8')));
+    console.log(id, '续档版本', data.revision);
+  } else if (command === 'journal') {
+    resume(id);
+    assert(/^[1-5]$/.test(part), '分段编号 1–5');
+    const rows = ownFile(join(root, '.local', 'journal', id, 'part-' + part + '.jsonl')).split(/\r?\n/).map(line => JSON.parse(line));
+    const [date, count] = [['2026-12-31',7], ['2027-01-07',7], ['2027-01-14',7], ['2027-01-21',6], ['2027-01-27',3]][part-1];
+    assert.equal(rows.length, count, '日记天数不符');
+    assert.equal(rows[0].date, date, '分段日期不符');
+    console.log(id, '新增', importDays(id, rows), '日，当前', resume(id).state.as_of);
+  }
   else if (command === 'check') check();
-  else throw Error('用法：node lab.mjs check | brief U01 | record U01 < update.json');
+  else throw Error('用法：node lab.mjs check | brief U01 | journal U01 1 | record U01 < update.json');
 } catch (error) {
   console.error(error.message);
   process.exitCode = 1;

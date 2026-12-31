@@ -1,0 +1,93 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, writeFileSync, readdirSync, mkdirSync, copyFileSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { spawn } from 'node:child_process';
+import { resume, brief, save, importDays } from './lab.mjs';
+
+function fixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'raw-fiction-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const person = join(dir, 'people', 'U01');
+  mkdirSync(person, { recursive: true });
+  for (const name of ['life.md', 'memory.jsonl', 'state.json']) {
+    copyFileSync(join(import.meta.dirname, 'people', 'U01', name), join(person, name));
+  }
+  return dir;
+}
+function change(d, date = '2026-12-30', time = '18:01') {
+  const index = String(d.memories.length + 1).padStart(3, '0');
+  return { base: d.revision, state: { ...d.state, as_of: date, now: date + ' ' + time + '，刚下班。' },
+    memories: [{ id: 'U01-M' + index, date, time, event: '去车站。', feeling: '冷。', trace: '下次多穿。', certainty: '清楚' }] };
+}
+function row(date) {
+  return { date, time: '20:15', now: '楼梯口。', mood: '还好。', event: '想起 ' + date + ' 的一件小事。', feeling: '困。',
+    trace: '围巾放在墙边。', certainty: '清楚', open_loops: ['买菜'], desire: '休息' };
+}
+
+test('same-day time must advance and every new memory fits the actual window', t => {
+  const dir = fixture(t), d = resume('U01', dir);
+  for (const time of ['17:54', '17:55', '24:00', '18:60', '7:59']) {
+    assert.throws(() => save(d, change(d, '2026-12-30', time)));
+  }
+  for (const patch of [u => u.memories[0].time = '18:02', u => u.memories[0].time = '15:00',
+    u => u.state.as_of = '2026-12-31', u => u.state.id = 'U02', u => u.state.born = '1983-04-18',
+    u => u.memories[0].id = 'U02-M009', u => u.memories[0].event = 'U02-M001', u => u.state.extra = '不可见',
+    u => u.memories[0].date = '2027-01-01', u => u.base = 1, u => delete u.memories[0].time]) {
+    const u = change(d); patch(u); assert.throws(() => save(d, u));
+  }
+  assert.equal(d.revision, 0);
+  save(d, change(d));
+  save(d, change(d, '2026-12-31', '00:01'));
+  const replay = resume('U01', dir);
+  assert.equal(replay.revision, 2);
+  assert.deepEqual(replay.memories, d.memories);
+  assert.equal(replay.state.now, '2026-12-31 00:01，刚下班。');
+  assert(!brief(replay).includes('U02-M'));
+  assert.throws(() => resume('../U02', dir));
+});
+
+test('one of two competing processes publishes a revision, neither replaces it', async t => {
+  const dir = fixture(t);
+  const code = 'import {resume,save} from ' + JSON.stringify(new URL('./lab.mjs', import.meta.url).href) +
+    ';const d=resume("U01",process.argv[1]);save(d,JSON.parse(process.argv[2]))';
+  const run = (time) => new Promise((resolve,reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', code, dir, JSON.stringify(change(resume('U01', dir), '2026-12-30', time))], {stdio:'ignore'});
+    child.on('error', reject); child.on('exit', resolve);
+  });
+  assert.deepEqual((await Promise.all([run('18:01'), run('18:02')])).sort(), [0,1]);
+  const d = resume('U01', dir);
+  assert.deepEqual(readdirSync(d.history), ['00000001.json']);
+  assert.equal(d.revision, 1);
+  assert.throws(() => save(d, { ...change(d), base: 0 }));
+  const entry = join(d.history, '00000001.json');
+  writeFileSync(join(d.history, '00000003.json'), readFileSync(entry));
+  assert.throws(() => resume('U01', dir), /缺失/);
+});
+
+test('foreign files and redirected history are refused', t => {
+  const dir = fixture(t), d = resume('U01', dir);
+  symlinkSync(join(dir, 'people'), join(dir, '.local'));
+  assert.throws(() => save(d, change(d)), /链接/);
+  assert.equal(d.revision, 0);
+  assert.deepEqual(readdirSync(join(dir,'people')), ['U01']);
+  const target = join(dir,'people','U01','life.md');
+  rmSync(target); symlinkSync(join(import.meta.dirname,'people','U02','life.md'), target);
+  assert.throws(() => resume('U01', dir), /链接/);
+});
+
+test('daily import preflights the full segment, detects gaps and resumes identical rows only', t => {
+  const dir = fixture(t), rows = [row('2026-12-31'), row('2027-01-01')];
+  assert.throws(() => importDays('U01', [rows[0], row('2027-01-02')], dir));
+  assert.throws(() => importDays('U01', [rows[0], { ...rows[1], id: 'U02' }], dir));
+  assert.equal(resume('U01', dir).revision, 0);
+  assert.equal(importDays('U01', [rows[0]], dir), 1);
+  assert.equal(importDays('U01', rows, dir), 1);
+  assert.equal(importDays('U01', rows, dir), 0);
+  assert.throws(() => importDays('U01', [{ ...rows[0], event: '改写' }], dir));
+  const d = resume('U01', dir);
+  assert.equal(d.memories.at(-1).id,'U01-M010');
+  assert.equal(d.state.as_of,'2027-01-01');
+  assert.equal(d.state.city, resume('U01', dir).state.city);
+});
