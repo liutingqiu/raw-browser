@@ -146,7 +146,7 @@
     }
     async function preflight(c, signal) {
       live(c, signal, true);
-      const proof = await script(c,'lookup',{operationId:c.siteOp});
+      const proof = await script(c,'lookup',{operationId:c.siteOp,preflight:true});
       live(c, signal, true);
       if (proof.intervened) throw fault('HUMAN_INTERVENTION');
       if (proof.state !== 'absent') throw fault(proof.state === 'found' ? 'PREEXISTING_RECEIPT' : 'BASELINE_UNAVAILABLE');

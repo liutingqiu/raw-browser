@@ -1,8 +1,15 @@
 // Site adapter v1. A GET endpoint must be documented by the caller as a
 // read-only per-operation receipt. Merely seeing a success label is insufficient.
-globalThis.RawDraftLookup = async function draftLookup({ spec, operationId, ttlMs, watchId }) {
+globalThis.RawDraftLookup = async function draftLookup({ spec, operationId, ttlMs, watchId, preflight }) {
   const unavailable = {state:'unavailable'};
   if (location.origin !== spec.origin || !/^[a-f0-9-]{36}$/i.test(operationId)) return unavailable;
+  // Only a live pre-dispatch watch may request a fresh baseline. Evidence
+  // for an already issued save remains readable after yielding or release.
+  if (preflight) {
+    const watch = globalThis.__rawDraftWatches?.get(watchId);
+    if (watch?.intervened) return {state:'unavailable',intervened:true};
+    if (!watch || watch.drifted || performance.now() >= watch.until) return unavailable;
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.min(1500,ttlMs));
   try {

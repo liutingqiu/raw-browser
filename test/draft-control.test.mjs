@@ -434,9 +434,11 @@ test('a late or cancelled lookup leaves a diagnostic and no new business input',
 // Inject a real executor pause/cancel at every async boundary on the happy
 // path. The mock records browser effects when their API is invoked, before
 // resolution, so suppressing the result cannot hide a dispatch.
-for (const trigger of ['pause','cancel']) test(trigger+' at each asynchronous writing boundary fences every subsequent business input',async ()=>{
+for (const activation of ['pointer','element']) for (const trigger of ['pause','cancel'])
+  test(activation+' '+trigger+' at each asynchronous writing boundary fences every subsequent business input',async ()=>{
   const points=['bind','identify','read','preflight','prepare','inspect','baseline','reserveRead','reserveWrite',
-    'reserveCheck','stability','last','mousePressed','mouseReleased','proof','retireRead','retireWrite','retireCheck','clear'];
+    'reserveCheck','stability','last',...(activation==='pointer'?['mousePressed','mouseReleased']:['activate']),
+    'proof','retireRead','retireWrite','retireCheck','clear'];
   await Promise.all(points.map(async point=>{
     const controller=new AbortController();
     let triggered=false, snapshot, reads=0, writes=0, lookups=0, inspections=0;
@@ -453,12 +455,13 @@ for (const trigger of ['pause','cancel']) test(trigger+' at each asynchronous wr
       script:async(step,model)=>{
         const label=step==='lookup'?['preflight','baseline','proof'][lookups++]:step==='inspect'?['inspect','last'][inspections++]:step;
         await inject(label);
+        if(label==='activate')return {ok:true,activated:true};
         if(label==='proof')return confirm(model.operationId);
       }});
     const label=trigger+' at '+point;
     let id,r;
     for (const step of ['bind','prepare','commit']) {
-      const params={version:1,step,...(id?{contextId:id}:{spec:spec()})};
+      const params={version:1,step,...(id?{contextId:id}:{spec:{...spec(),activation}})};
       r=await w.run('a',11,params,controller.signal).catch(error=>error);
       id??=r.contextId;
       if(triggered)break;
@@ -474,7 +477,8 @@ for (const trigger of ['pause','cancel']) test(trigger+' at each asynchronous wr
     const rest=w.actions.slice(snapshot).filter(([,s])=>['prepare','activate','Input.dispatchMouseEvent'].includes(s));
     assert.deepEqual(rest,point==='mousePressed'?[[11,'Input.dispatchMouseEvent','mouseReleased']]:[],label);
     assert.equal(w.actions.filter(([,s])=>s==='prepare').length,points.indexOf(point)>=points.indexOf('prepare')?1:0,label);
-    assert.deepEqual(w.inputs(),points.indexOf(point)>=points.indexOf('mousePressed')?['mousePressed','mouseReleased']:[],label);
+    assert.deepEqual(w.inputs(),activation==='pointer' && points.indexOf(point)>=points.indexOf('mousePressed')?['mousePressed','mouseReleased']:[],label);
+    assert.equal(w.actions.filter(([,s])=>s==='activate').length,activation==='element' && points.indexOf(point)>=points.indexOf('activate')?1:0,label);
     if(id)await w.first.step(id,'release');
     await w.bridge.releaseAllClients();
   }));

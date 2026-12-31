@@ -57,3 +57,24 @@ test('lookup is a bounded, same-origin, no-redirect read that never takes a URL 
     assert.equal(JSON.stringify(observed).includes('do not project'),false);
   }
 });
+
+test('preflight stops at a local takeover before GET, while post-dispatch confirmation remains read only',async()=>{
+  let calls=0;
+  const scope=world(async()=>{calls++;return Response.json(data);});
+  const input={spec,operationId,ttlMs:500,watchId:'test',preflight:true};
+  const watch={intervened:true,until:Infinity};
+  scope.__rawDraftWatches=new Map([['test',watch]]);
+  scope.performance=performance;
+  assert.equal((await scope.RawDraftLookup(input)).intervened,true);
+  assert.equal(calls,0);
+  const after=await scope.RawDraftLookup({...input,preflight:false});
+  assert.equal(after.state,'found'); assert.equal(after.intervened,true);
+  assert.equal(calls,1);
+  watch.intervened=false;watch.drifted=true;
+  assert.equal((await scope.RawDraftLookup(input)).state,'unavailable');
+  watch.drifted=false;watch.until=0;
+  assert.equal((await scope.RawDraftLookup(input)).state,'unavailable');
+  scope.__rawDraftWatches.clear();
+  assert.equal((await scope.RawDraftLookup(input)).state,'unavailable');
+  assert.equal(calls,1);
+});

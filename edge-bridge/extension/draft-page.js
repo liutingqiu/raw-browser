@@ -71,7 +71,10 @@ globalThis.RawDraftPage = function draftPage({ step, spec, watchId, ttlMs, point
       !(button instanceof HTMLButtonElement) || button.type !== 'button' || button.matches(':disabled') ||
       field.closest('[aria-disabled="true"]') || button.closest('[aria-disabled="true"]') ||
       (field.maxLength >= 0 && spec.value.length > field.maxLength)) return fail('CONTROL_UNAVAILABLE');
-  if (field.value !== (current?.prepared ? spec.value : spec.before)) return fail('FIELD_CHANGED','mismatch');
+  // Only a read-only skip may observe the target in place of the expected
+  // prior value. It never issues a writable handle or relaxes prepare.
+  const satisfied = step === 'bind' && spec.skipIfSatisfied === true && field.value === spec.value;
+  if (!satisfied && field.value !== (current?.prepared ? spec.value : spec.before)) return fail('FIELD_CHANGED','mismatch');
   const hit = node => {
     const r = node.getBoundingClientRect();
     const x = Math.round(r.x + r.width/2), y = Math.round(r.y + r.height/2);

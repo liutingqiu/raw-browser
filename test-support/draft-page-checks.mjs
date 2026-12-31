@@ -81,6 +81,18 @@ export async function checkDraftPage({ check, send, sessionId, evaluate, waitFor
         assert.equal(log.inputs.length,0);
       }
     });
+    await check('an explicitly skipped target reports the current value without relaxing the write precondition',async()=>{
+      const {run,spec,log}=await load();
+      await evaluate('quantity.value="18"');
+      assert.equal((await run('bind')).reason,'FIELD_CHANGED');
+      const skip=await run('bind',{spec:{...spec,skipIfSatisfied:true}});
+      assert.equal(skip.ok,true);assert.equal(skip.preExisting,true);await run('clear');
+      await evaluate('quantity.value="27"');
+      assert.equal((await run('bind',{spec:{...spec,skipIfSatisfied:true}})).reason,'FIELD_CHANGED');
+      await evaluate('quantity.value="18";tenant.textContent="松坡书店"');
+      assert.equal((await run('bind',{spec:{...spec,skipIfSatisfied:true}})).reason,'IDENTITY_CHANGED');
+      assert.equal(log.inputs.length,0);assert.equal(log.attempts.length,0);
+    });
     await check('one controlled field edit, competing user input wins, cleanup is idempotent',async () => {
       const { run, log, isolated } = await load();
       await run('bind');

@@ -33,6 +33,14 @@ export async function exerciseDraftFaults(h) {
       await evalPage(0,'fixture.flush()'); checkLedger(log,{edits:0});
     }
   });
+  await check('an intervention before prepare prevents even an unnecessary receipt request',async()=>{
+    const log=site.scenario(); await open(0,log); const id=await bind(0,log);
+    await evalPage(0,'document.dispatchEvent(new KeyboardEvent("keydown",{bubbles:true}))');
+    const refused=await step(0,id,'prepare');
+    assert.equal(refused.control,'yielded');assert.equal(refused.draft,'untouched');
+    assert.equal(refused.reason,'HUMAN_INTERVENTION');assert.deepEqual(log.lookups,[]);
+    checkLedger(log,{edits:0});await clear(0,id);
+  });
   await check('role, version, original node, cover and scroll drift revoke a prepared save',async()=>{
     for (const [expression,cause] of [
       ['role.textContent="supervisor";role.textContent="clerk"','IDENTITY_CHANGED'],
@@ -81,6 +89,14 @@ export async function exerciseDraftFaults(h) {
     assert.equal(b.verification.preExisting,true); assert.equal(b.verification.level,'E1');
     assert.equal(b.cleanup,'confirmed'); assert.equal(b.contextId,undefined);
     checkLedger(log,{edits:0}); assert.equal(log.lookups.length,0);
+    // The human already prepared the correct value while the store was on
+    // revision 18. Never click just to manufacture a new success receipt.
+    await evalPage(0,'quantity.value="18"');
+    const reached=await draft(0,{step:'bind',spec:{...backgroundSpec(log),skipIfSatisfied:true}});
+    assert.equal(reached.alreadySatisfied,true);assert.equal(reached.contextId,undefined);
+    assert.equal(reached.verification.level,'E1');assert.equal(reached.dispatch,'not_dispatched');
+    assert.equal((await evalPage(0,'fixture.flush()')).value,'18');
+    assert.equal(log.lookups.length,0);checkLedger(log,{edits:0});
   });
   await check('an existing receipt blocks preparation before an input',async()=>{
     const log=site.scenario(); await open(0,log); const id=await bind(0,log);
