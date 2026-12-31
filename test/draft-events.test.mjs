@@ -1,0 +1,35 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {describeDraftEvents} from '../src/managed-draft.ts';
+const scope = {epoch:'session',operationId:'operation'};
+const events = ['proposed','bound','prepared','attempted','yielded','accepted','observed','confirmed','released'].map((phase,i) => ({
+  ...scope, phase, seq:i+1, elapsedMs:i,
+  ...(phase === 'confirmed' ? {level:'E3',outcome:'confirmed_applied'} : {}),
+}));
+const describe = input => describeDraftEvents(scope,input);
+
+test('read-only events keep takeover and late confirmation separate, ignoring duplicates and stale scopes', () => {
+  const receipt = describe(events);
+  assert.equal(receipt.yielded,true);
+  assert.equal(receipt.outcome,'confirmed_applied');
+  assert.equal(receipt.released,true);
+  assert.equal(receipt.active,false);
+  assert.equal(receipt.gap,false);
+  assert.deepEqual(describe([...events].reverse().concat(events, [{...events[1],epoch:'old',phase:'expired'}])),receipt);
+  assert.equal(describe(events.slice(0,3)).outcome,'not_dispatched');
+  assert.equal(describe(events.slice(0,4)).outcome,'unknown');
+  assert.equal(describe(events.slice(0,6)).dispatch,'accepted');
+  assert.equal(describe(events.filter(e=>e.phase!=='confirmed').slice(0,-1)).outcome,'unknown');
+  assert.equal(Object.isFrozen(receipt),true);
+  assert.equal(describe([...events.slice(0,-1),{...events.at(-1),phase:'expired'}]).outcome,'confirmed_applied');
+});
+
+test('gaps, expired epochs, tampered or weak claims and malformed transitions never imply completion or admission', () => {
+  for (const input of [[],events.slice(1),events.filter(e=>e.seq!==4),events.map(e=>({...e,epoch:'expired'})),
+    events.map(e=>e.phase==='confirmed'?{...e,level:'E1'}:e),events.map(e=>e.seq===3?{...e,phase:'yielded'}:e),
+    [...events,{...events[2],phase:'gap'}],[...events,{...events[7],seq:10}],events.map(e=>e.seq===8?{...e,elapsedMs:-2}:e),
+    [...events.slice(0,-1),{...events.at(-1),phase:'blocked',reason:'CONFLICTING_PROOF'}],Array(97).fill(events[0])]) {
+    const result = describe(input);
+    assert.equal(result.gap,true); assert.equal(result.outcome,'unknown'); assert.equal(result.active,false);
+  }
+});

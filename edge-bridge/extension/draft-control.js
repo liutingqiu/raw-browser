@@ -5,15 +5,18 @@
     const contexts = new Map(), leases = new Map(), spent = new Map();
     const now = () => performance.now();
     const token = () => crypto.randomUUID();
+    const epoch = token();
     let fence = 0;
     const fault = reason => Object.assign(new Error(reason), { draftReason:reason });
     const event = (c,phase,reason) => {
       if (c.events.length >= 48) return;
-      c.events.push({operationId:c.id, seq:c.events.length+1, phase,
+      if (c.events.length === 47 && phase !== 'released') { phase='gap'; reason='EVENT_LIMIT'; }
+      c.events.push({operationId:c.id, epoch, seq:c.events.length+1, phase,
+        ...(phase === 'confirmed' ? {outcome:c.outcome, level:c.level} : {}),
         elapsedMs:Math.max(0,Math.round(now()-c.start)), ...(reason ? {reason} : {})});
     };
     function result(c) {
-      return {version:1, operationId:c.id, ...(contexts.has(c.handle) ? {contextId:c.handle} : {}),
+      return {version:1, operationId:c.id, epoch, ...(contexts.has(c.handle) ? {contextId:c.handle} : {}),
         identity:c.identity, control:c.control, draft:c.draft, dispatch:c.dispatch,
         outcome:c.outcome, verification:{level:c.level, preExisting:c.preExisting, required:'E3'},
         ...(c.reason ? {reason:c.reason} : {}), ...(c.skipped ? {alreadySatisfied:true} : {}),
@@ -206,6 +209,10 @@
         return result(c);
       }
       if (step === 'verify' && c.dispatch === 'not_dispatched') return result(c);
+      if (step === 'verify' && c.events.length >= 44) {
+        if (!c.events.some(e => e.phase === 'gap')) event(c,'gap','EVENT_LIMIT');
+        return result(c);
+      }
       if (step !== 'verify' && (c.revoked || c.dispatch !== 'not_dispatched')) return result(c);
       c.busy = true;
       try {
