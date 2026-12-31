@@ -186,7 +186,7 @@ test("npm pack smoke: unpacked tarball runs raw-bridge (with dist/page-helpers.j
     // Must not contain src/ or bulky dev assets/scripts.
     assert.equal(fs.existsSync(path.join(pkgRoot, "src")), false, "tarball must not ship src/");
     assert.equal(fs.existsSync(path.join(pkgRoot, "research")), false);
-    for (const module of ["page-helpers", "managed-draft", "scene-state", "page-operations"]) {
+    for (const module of ["page-helpers", "managed-draft", "scene-state", "evidence-ledger", "observation-journal", "complex-scene", "page-operations"]) {
       assert.equal(fs.existsSync(path.join(pkgRoot, "dist", module + ".js")), true);
     }
     for (const module of ["draft-contract", "draft-page", "draft-control", "draft-pending", "draft-proof"]) {

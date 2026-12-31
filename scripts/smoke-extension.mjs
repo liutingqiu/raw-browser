@@ -37,7 +37,8 @@ const recoveryOnly = process.argv.includes('--recovery-only');
 const measureOnly = process.argv.includes('--measure-only');
 const r2Only = process.argv.includes('--r2-only');
 const r3Only = process.argv.includes('--r3-only');
-assert.ok([compatibilityOnly,recoveryOnly,measureOnly,r2Only,r3Only].filter(Boolean).length <= 1);
+const r456Only = process.argv.includes('--r456-only');
+assert.ok([compatibilityOnly,recoveryOnly,measureOnly,r2Only,r3Only,r456Only].filter(Boolean).length <= 1);
 const selectedExtension = compatibilityOnly && process.env.RAW_TEST_PREVIOUS_EXTENSION || path.join(packageRoot,'edge-bridge/extension');
 const extension = path.join(root, 'extension'); fs.cpSync(selectedExtension, extension, { recursive: true });
 const manifest = JSON.parse(fs.readFileSync(path.join(extension, 'manifest.json'), 'utf8'));
@@ -243,6 +244,15 @@ async function runAcceptance() {
   const restart = () => exerciseRestart({profile:sessions[0],pipe:controls[0],extensionPage:()=>extensionPage(0),
     waitFor,tabState,createClient,extensionId,resolveSession:()=>JSON.parse(fs.readFileSync(path.join(rawHome,'chrome-sessions.json'),'utf8')).sessions
       .find(item=>item.profileId===profileOrder[0])});
+  if (r456Only) {
+    const { exerciseR456 } = await import('../test-support/r456-verify.mjs');
+    const report = await exerciseR456({
+      profile: sessions[0], waitFor, tabState: () => tabState(sessions[0]), createClient,
+      packageRoot, downloadDir: path.join(homes[0], 'Downloads'),
+    });
+    console.log('R456_REPORT ' + JSON.stringify(report));
+    return;
+  }
   if (r3Only) {
     const { exerciseR3 } = await import('../test-support/r3-verify.mjs');
     const report = await exerciseR3({

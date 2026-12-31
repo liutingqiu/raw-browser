@@ -223,3 +223,10 @@ U11、U18，第 30、32 节。fa32916 有三档汇总，但只有分位数无法
 - 新增 `src/scene-state.ts` 实现 C04 `rankTabCandidates`、C05 `describeSceneState` / `planSceneRestore` 与 C11 `createReaderSnapshotStore`，并将 `frozen`、`pinned`、`autoDiscardable`、`lastAccessed`、`restricted` 与 `missingFields` 贯穿 `bridge-core.js`、`Program.cs`、`raw-bridge.mjs` 及 `raw-browser-mcp.mjs` 的 `raw_tabs`。
 - 以 `dotnet publish` 重新构建 linux-x64 自包含宿主（`research/living-raw/.local/r3-run.V5HpUIK7/native/raw-edge-bridge`）。修正了受限页 `chrome://version` 按路径匹配失败与过滤输出美化 JSON 触发 20 KB 截断的问题。
 - 全量 Node 测试 555 项中 551 通过、0 失败、4 项 Windows 跳过。源码版与解包版（58 文件）`smoke-extension.mjs --r3-only` 均通过 T04（50 标签含 15 休眠）、T05（三层滚动、脱敏、差异规划）与 T11（双读者 100 次交错快照）。详见 [R3 验收记录](R3-ACCEPTANCE.zh-CN.md)。
+
+## 2026-12-31　R4–R6 与 R7 本地候选 · 起点 18adcbd
+
+- 新增零依赖纯模块 `src/evidence-ledger.ts`（R4 C06/C07）、`src/observation-journal.ts`（R5 C08/C09）与 `src/complex-scene.ts`（R6 C10/C12），编译至 `dist/` 并注册进 `verify-release-assets.mjs`、`test/pack-smoke.test.mjs` 与 `test/release-assets.test.mjs`。
+- 补充单元测试 `test/evidence-ledger.test.mjs`、`test/observation-journal.test.mjs` 与 `test/complex-scene.test.mjs`，以及真实 Chrome 159 验收 `test-support/r456-verify.mjs`（`--r456-only`）。修正了两处测试细节（`raw_eval` 数值 `422` 对比与 `MutationObserver` 微任务刷新）。
+- R7 本地候选批次 `research/living-raw/.local/r7-run.wNxarvWv`（61 文件 npm 包与新构建 linux-x64 宿主）通过发布归档门禁、全量 Node 测试 562 项（558 通过、0 失败、4 项 Windows 跳过）、`smoke-browser.mjs`、解包版 `smoke-page-contracts.mjs`（16/16）、完整解包 `smoke-extension.mjs`、解包 `--r2-only`（18/18）、`--r3-only`（T04/T05/T11）、`--r456-only`（T06/T07/T08/T09/T10/T12，10,000 行复用 30 节点耗时 `2754` ms）以及 3 组新旧混合版本 `--compat-only`（12/12 降级只读）。详见 [R4–R6 验收记录](R4-R6-ACCEPTANCE.zh-CN.md) 与 [R7 候选记录](R7-CANDIDATE.zh-CN.md)。
+- 只读 `raw_status` 返回 `RawChromeBridge/0.10.0`、扩展 `0.9.2`、协议 `1.3`，`owned tabs` 为空。未切换日常安装、未改前端视觉动效、未推送公开远端。

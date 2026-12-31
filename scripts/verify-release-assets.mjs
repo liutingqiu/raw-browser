@@ -114,7 +114,7 @@ export function verifyPackageArchive(file, version) {
     if (!files.get("package/" + name)?.length) fail("missing npm runtime file: " + name);
   }
   const workerModules = ["service-worker", "bridge-core", "draft-contract", "draft-page", "draft-proof", "draft-pending", "draft-control"];
-  for (const name of ["scripts/install-readiness.mjs", "dist/managed-draft.js", "dist/scene-state.js", "dist/page-operations.js",
+  for (const name of ["scripts/install-readiness.mjs", "dist/managed-draft.js", "dist/scene-state.js", "dist/evidence-ledger.js", "dist/observation-journal.js", "dist/complex-scene.js", "dist/page-operations.js",
     "edge-bridge/host/Program.cs", "edge-bridge/host/RawEdgeBridge.csproj",
     ...workerModules.map(module => "edge-bridge/extension/" + module + ".js")]) {
     if (!files.get("package/" + name)?.length) fail("missing npm runtime file: " + name);
