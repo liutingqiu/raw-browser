@@ -474,7 +474,8 @@ static async Task PumpPageSocket(WebSocket socket, Guid connection, string tabId
                 try
                 {
                     var result = method.StartsWith("Target.", StringComparison.Ordinal) ||
-                        method.StartsWith("Browser.", StringComparison.Ordinal)
+                        method.StartsWith("Browser.", StringComparison.Ordinal) ||
+                        method is "Raw.pause" or "Raw.controlState" or "Raw.resume"
                         ? await native.BrowserRequestAsync(method, parameters, tabId: tabId, timeoutMs: timeoutMs, cancellationToken: ct, clientId: connection.ToString("N"))
                         : await native.RequestAsync("cdp", new JsonObject {
                             ["tabId"] = tabId,

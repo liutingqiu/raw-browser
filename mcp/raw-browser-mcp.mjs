@@ -1135,11 +1135,41 @@ async function callTool(name, args = {}, requestId) {
       // Listing tabs is read-only: keep working on the tab we already own.
       const owned = annotated.filter((tab) => tab.owned).map((tab) => String(tab.id));
       if (!sessionState().currentTabId || !owned.includes(sessionState().currentTabId)) sessionState().currentTabId = owned[0] ?? null;
+      const MAX_TABS_CHARS = 20_000;
       const filtering = args && ["query", "origin", "windowId", "group", "includeDiscarded", "includeRestricted", "limit"].some((k) => args[k] !== undefined);
       if (filtering) {
-        return { text: JSON.stringify(rankTabCandidates(annotated, args)), isError: false };
+        const ranked = rankTabCandidates(annotated, args);
+        let text = JSON.stringify(ranked);
+        while (text.length > MAX_TABS_CHARS && ranked.candidates.length > 0) {
+          ranked.candidates.pop();
+          ranked.truncated = true;
+          ranked.omitted = (ranked.omitted ?? 0) + 1;
+          text = JSON.stringify(ranked);
+        }
+        return { text, isError: false };
       }
-      return { text: asText(annotated), isError: false };
+      const pretty = asText(annotated, MAX_TABS_CHARS + 1);
+      if (pretty.length <= MAX_TABS_CHARS) return { text: pretty, isError: false };
+      const compact = JSON.stringify(annotated);
+      if (compact.length <= MAX_TABS_CHARS) return { text: compact, isError: false };
+      const ordered = [...annotated].sort((a, b) =>
+        Number(b.owned === true) - Number(a.owned === true) ||
+        Number(b.active === true) - Number(a.active === true) ||
+        0);
+      const kept = [];
+      const wrap = (tabs) => JSON.stringify({
+        truncated: true,
+        totalTabs: annotated.length,
+        returnedTabs: tabs.length,
+        omittedTabs: annotated.length - tabs.length,
+        hint: "pass query, origin, windowId, group or limit to inspect remaining tabs",
+        tabs,
+      });
+      for (const tab of ordered) {
+        kept.push(tab);
+        if (wrap(kept).length > MAX_TABS_CHARS) { kept.pop(); break; }
+      }
+      return { text: wrap(kept), isError: false };
     }
     case "raw_new": {
       try {

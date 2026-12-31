@@ -230,3 +230,10 @@ U11、U18，第 30、32 节。fa32916 有三档汇总，但只有分位数无法
 - 补充单元测试 `test/evidence-ledger.test.mjs`、`test/observation-journal.test.mjs` 与 `test/complex-scene.test.mjs`，以及真实 Chrome 159 验收 `test-support/r456-verify.mjs`（`--r456-only`）。修正了两处测试细节（`raw_eval` 数值 `422` 对比与 `MutationObserver` 微任务刷新）。
 - R7 本地候选批次 `research/living-raw/.local/r7-run.wNxarvWv`（61 文件 npm 包与新构建 linux-x64 宿主）通过发布归档门禁、全量 Node 测试 562 项（558 通过、0 失败、4 项 Windows 跳过）、`smoke-browser.mjs`、解包版 `smoke-page-contracts.mjs`（16/16）、完整解包 `smoke-extension.mjs`、解包 `--r2-only`（18/18）、`--r3-only`（T04/T05/T11）、`--r456-only`（T06/T07/T08/T09/T10/T12，10,000 行复用 30 节点耗时 `2754` ms）以及 3 组新旧混合版本 `--compat-only`（12/12 降级只读）。详见 [R4–R6 验收记录](R4-R6-ACCEPTANCE.zh-CN.md) 与 [R7 候选记录](R7-CANDIDATE.zh-CN.md)。
 - 只读 `raw_status` 返回 `RawChromeBridge/0.10.0`、扩展 `0.9.2`、协议 `1.3`，`owned tabs` 为空。未切换日常安装、未改前端视觉动效、未推送公开远端。
+
+## 2026-12-31　Linux 隔离缺口收口 · 起点 2127b28
+
+- 修复 `mcp/raw-browser-mcp.mjs` 的 `raw_tabs()` 无筛选超 20 KB 截断为非法 JSON 的缺陷，超限先紧凑序列化，再按 `owned`/`active` 优先截断并返回合法 JSON 摘要。
+- 在真实 Chrome 实测 `page.pause("client-only", "client")` 时发现关键通道缺陷（`browserCdpSend` 使用 `browser` WebSocket 的 `clientId`，导致页面通道绕过暂停）。已在 `edge-bridge/host/Program.cs` 的 `PumpPageSocket` 路由 `Raw.pause` / `Raw.controlState` / `Raw.resume` 至当前页面连接 `clientId`，并在 `src/browser.ts` 让 `scope === "client"` 经 `this.cdp.send` 发出，重新 `dotnet publish` 宿主后在双客户端真 Chrome 中通过验证。
+- 新增 `PageHandle.describeScene()`（注册于 `src/page-operations.js` 为 `read`），并补齐真实 X11 右键 `contextmenu`、52 页无筛选 `raw_tabs()` 合法 JSON、同名下载 `DOWNLOAD_PATH_AMBIGUOUS` 与磁盘改名/覆盖、非合并突变超限 `gapFlagged: true` 与重连、真机 `page.axSnapshot()`（`Accessibility.getFullAXTree`）对齐及 10,000 行复用 30 节点（`2409` ms）。
+- 新增防篡改审计脚本 `research/living-raw/audit-r7.mjs`（正例通过，5 项篡改副本全部拒绝）。全量 Node 测试 565 项中 561 通过、0 失败、4 项 Windows 跳过（记录到此前 `perf-optimizations.test.mjs:352` 出现过一次瞬时 `WS_CLOSED`）。详见 [R7 候选记录](R7-CANDIDATE.zh-CN.md)。

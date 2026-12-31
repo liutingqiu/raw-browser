@@ -93,6 +93,11 @@ export async function exerciseR3({ profile, extensionPage, waitFor, tabState, cr
     const emptyRes = await client.tool('raw_tabs', { query: 'NO_SUCH_R3_TAB_999' });
     assert.deepEqual(JSON.parse(emptyRes.text).candidates, []);
 
+    const unfilteredRaw = await client.tool('raw_tabs');
+    assert.equal(unfilteredRaw.isError, false, unfilteredRaw.text);
+    assert.ok(unfilteredRaw.text.length <= 20_000, 'unfiltered raw_tabs must stay <= 20KB');
+    const unfiltered = JSON.parse(unfilteredRaw.text);
+    assert.ok(Array.isArray(unfiltered) || (unfiltered.truncated === true && Array.isArray(unfiltered.tabs)), 'unfiltered raw_tabs must be valid JSON');
     const compact = JSON.parse((await client.tool('raw_tabs', { limit: 100, origin })).text);
     assert.equal(compact.candidates.length, 49);
     assert.equal(compact.candidates.filter(t => t.discarded === true).length, 15);
@@ -159,7 +164,19 @@ export async function exerciseR3({ profile, extensionPage, waitFor, tabState, cr
     assert.ok(plan.preservedHumanState.some(s => s.startsWith('unsaved-draft:')));
     assert.ok(plan.preservedHumanState.some(s => s.startsWith('revision:19')));
     assert.ok(plan.actions.some(a => a.kind === 'scrollToAnchor' && a.key === '731'));
-    metrics.t05 = { scrollLayers: 3, redacted: true, status: plan.status, missingCount: plan.missingItems.length, preservedCount: plan.preservedHumanState.length };
+    // Verify live PageHandle.describeScene() through raw_run redacts secrets and sees nested scroll layers.
+    const liveCall = await client.tool('raw_run', { tabId: sceneTab, code: 'return await page.describeScene({documentEpoch:"doc-2",recordId:"731",revision:19});' });
+    assert.equal(liveCall.isError, false, liveCall.text);
+    const liveFromHandle = JSON.parse(liveCall.text.slice('returned: '.length));
+    assert.equal(liveFromHandle.schema, 'raw-scene-v1');
+    assert.equal(liveFromHandle.L0.canonicalPath, '/scene');
+    assert.equal(liveFromHandle.L1.scrollChain.length, 3);
+    assert.equal(liveFromHandle.L3.hasUnsavedDraft, true);
+    assert.equal(liveFromHandle.L3.fileControlPresent, true);
+    assert.equal(liveCall.text.includes('TOP_SECRET_PW'), false);
+    assert.equal(liveCall.text.includes('HUMAN_EDITED_DRAFT'), false);
+    assert.equal(liveCall.text.includes('SCENE_SECRET'), false);
+    metrics.t05 = { scrollLayers: 3, redacted: true, handleVerified: true, status: plan.status, missingCount: plan.missingItems.length, preservedCount: plan.preservedHumanState.length };
     console.log('R3 OK T05 scene description & restore plan', JSON.stringify(metrics.t05));
 
     // T11: Dual readers interleaving 100 snapshots on real DOM.

@@ -52,3 +52,32 @@
 - `edge-bridge/extension/{manifest.json,popup.html,popup.js,icons}` 相对 `d36af94` 无改动。
 - 用当前工作区运行历史脚本 `audit-candidate.mjs` 复核 R0/R1 的 57 文件旧归档 `run.djCm907h` 时，因 HEAD 的 `scripts/verify-release-assets.mjs` 已要求新增 `dist/scene-state.js` 等四个模块而被门禁拒绝，属预期行为。复核旧 57 文件归档需在 `fd71ab1` 检出下执行。
 - 后续若需真正对外发布或接入日常安装，仍需先完成 Windows、macOS、Edge 实测，补充真实输入法、物理触摸与完整浏览器重启留存证据，并开展真人感知实验（H1–H4 与 V2–V6）及独立发布审批。
+
+## Linux 收口补强（批次 `r7-close.YGIVPb7A`）
+
+针对此前列出的 Linux 隔离范围内可自主修复与深化的缺口，已在本批完成修正并通过全链路重验。
+
+- **`raw_tabs()` 无筛选超 20 KB 截断修复**　在 [raw-browser-mcp.mjs](../../mcp/raw-browser-mcp.mjs) 中，超过 20 KB 时先切换紧凑序列化，仍超限则优先保留 `owned` 与 `active` 标签页并返回合法 JSON 摘要对象（`truncated: true`、`totalTabs`、`returnedTabs`、`omittedTabs`、`tabs`）。`raw_tabs` 筛选分支同样做安全裁剪，避免返回损坏 JSON。
+- **`page.pause(reason, "client")` 通道归属 bug 修复**　真实 Chrome 验证暴露 `browserCdpSend` 与页面命令使用不同 WebSocket `clientId`，导致旧实现走 `browser` 通道暂停后页面通道仍可继续写入。已在 [Program.cs](../../edge-bridge/host/Program.cs) 的 `PumpPageSocket` 中按当前页面连接 `clientId` 路由 `Raw.pause`、`Raw.controlState` 与 `Raw.resume`，并在 [browser.ts](../../src/browser.ts) 中让 `scope === "client"` 经 `this.cdp.send` 发出。重新以 `dotnet publish` 构建宿主并验证客户端 0 在 `tab0` 被 `CONTROL_PAUSED` 拦截，同时客户端 0 在 `ownSecond` 与客户端 1 在 `peerTab` 均正常运行。
+- **只读入口 `PageHandle.describeScene()`**　已在 [browser.ts](../../src/browser.ts) 实现并在 [page-operations.js](../../src/page-operations.js) 注册为 `read`，实时采集 URL、标题、三层滚动容器与脏字段计数，严格不读取密码、草稿正文与上传控件值。
+- **真实 Chrome 159 深度实测**　R2 增加真实 X11 右键 `contextmenu`（`trusted: true`、`captureFenceMs: 4.3`、零保存按下/释放/变更），`pointer` 与 `element` 各 `10/10` 拦截。R3 验证 52 页无筛选 `raw_tabs()` 返回合法 JSON（<= 20 KB）及 `page.describeScene()` 脱敏。R4 实测同名下载 `same.txt` 碰撞被 `DOWNLOAD_PATH_AMBIGUOUS` 拦截、磁盘改名重关联与覆盖判疑。R5 实测非合并突变超 `maxEvents=5` 触发 `gapFlagged: true` 与 `MAX_EVENTS_REACHED` 并验证 `reconnect()` 禁止离线补全。R6 实测接入真机 `page.axSnapshot()`（`Accessibility.getFullAXTree`）完成真实 AX 按钮对齐，10,000 行复用 30 个 DOM 节点耗时 `2409` ms 返回 `775870` 字节。
+- **防篡改审计脚本**　新增 [audit-r7.mjs](audit-r7.mjs)，核验 61 文件 tarball、逐字节解包目录、新宿主与 10 份日志摘要。完整副本通过，篡改日志、tarball、宿主、新增文件与删减文件 5 项异常副本全部被拒绝。
+
+### 收口批次关键 SHA-256
+
+| 文件 | SHA-256 |
+|---|---|
+| `raw-browser-0.9.2.tgz` (61 文件) | `46da742685b40ae731484500cc003510edf1bbee5f29851b5103e54e78229998` |
+| `native/raw-edge-bridge` | `e42a8cb7078845b127762ae09a76ba12b6f90b7a485c7f8b8077a416486f48c7` |
+| `dist/browser.js` | `5480fc72349726143268567019124fd9a715384d280c91c59c23c4c2c64e332c` |
+| `dist/page-operations.js` | `8c6fff6b036a2929cff61071d3ecb4ef51e3c6f4c23d3209e848252d2fe7eb63` |
+| `node.log`（565 项中 561 通过、0 失败、4 项 Windows 跳过） | `d7e58edbb405b48603e3f02d877c5d4da6faf91023e5a75e597672591872bc23` |
+| `browser.log` | `14d268394ffc87fd5860fa1db4c4d7ec6f9f174a96f9c26da2b7f9f5f60f705a` |
+| `page-unpacked.log`（16/16） | `2df009770b8186783bf8b6c1d26137f9e4c84bdfc681d5a8f3df54f4dd97730e` |
+| `unpacked-full.log`（27/27 草稿、188 回放、15 基础设施） | `61447905593618731a75197ba935c3599ab402d0e485d4c660951e663837cea1` |
+| `r2-unpacked.log`（18/18） | `297e5a887d45e7ea59160330b247430930f428733a19533710750bc50bb7a97d` |
+| `r3-unpacked.log` | `13d8817c8268f69916c2d8a98ae1dae00a77632a6169714a6ffea374013188d0` |
+| `r456-unpacked.log` | `6b5a8298a57340c95b059a008ba86a1a62d3318fe7a9a6f8b82072c4b571e8b8` |
+| `compat-old-old.log` / `compat-old-new.log` / `compat-new-old.log` | `f5c5b6c0...` / `5b7e151b...` / `21d3dcd6...` |
+
+注：`npm test` 期间 `test/perf-optimizations.test.mjs:352` 曾出现一次瞬时 `WS_CLOSED`，单跑 14/14 及重跑全量 565 项均通过（0 失败），记录备查。仍未覆盖的范围包括 Windows、macOS、Edge、真实操作系统输入法候选窗、物理触摸屏、完整浏览器重启后的存储留存、合成 `paste`、真机像素 OCR 冲突、真实账户与真人感知实验、日常安装切换与公开远端发布。

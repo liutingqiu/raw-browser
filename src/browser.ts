@@ -14,6 +14,7 @@ import { spawn } from "node:child_process";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { isMainThread, parentPort, Worker } from "node:worker_threads";
 import { recordDraftResult, type DraftHistory, type DraftRequest, type DraftResult } from './managed-draft.ts';
+import { describeSceneState } from './scene-state.ts';
 export { describeDraftEvents, type DraftRequest, type DraftResult, type DraftContext } from './managed-draft.ts';
 import { hasManagedDraft, resolveBridgeConfig, validateBridgeTarget, type BridgeTarget, type BridgeVersion } from "../scripts/raw-bridge.mjs";
 import { truncate } from "./util.ts";
@@ -2325,9 +2326,59 @@ export class PageHandle {
     return handoffHook(message, timeoutMs);
   }
 
-  /** Pause writes to this exact tab while the person completes a manual step. */
-  pause(reason = "manual handoff") {
-    return this.browserCdpSend("Raw.pause", { tabId: Number(this.targetId()), reason, scope: "tab" });
+  /** Pause writes to this tab (or only this client) while the person completes a manual step. */
+  pause(reason = "manual handoff", scope: "tab" | "client" = "tab") {
+    if (scope !== "tab" && scope !== "client") throw bridgeTargetError("HANDOFF_SCOPE_INVALID", "scope must be tab or client");
+    const params = { tabId: Number(this.targetId()), reason, scope };
+    // Client-scoped pauses must bind to this page transport's own clientId
+    // rather than the separate pooled browser WebSocket identity.
+    if (scope === "client") return this.cdp.send("Raw.pause", params);
+    return this.browserCdpSend("Raw.pause", params);
+  }
+
+  /** Read-only L0-L3 scene summary. Never collects passwords, draft text, cookies, or upload values. */
+  async describeScene(opts: { documentEpoch?: string; pageType?: string; recordId?: string | null; revision?: string | number | null; allowedFilterKeys?: string[] } = {}) {
+    const raw = (await this.eval(`(() => {
+      const scrollable = [];
+      scrollable.push({ key: "window", scrollLeft: Math.round(scrollX), scrollTop: Math.round(scrollY), maxScrollTop: Math.max(0, document.documentElement.scrollHeight - innerHeight) });
+      for (const el of document.querySelectorAll("*")) {
+        if (scrollable.length >= 16) break;
+        const st = getComputedStyle(el);
+        if ((st.overflowY === "auto" || st.overflowY === "scroll") && el.scrollHeight > el.clientHeight) {
+          scrollable.push({ key: el.id ? "#" + el.id : el.tagName.toLowerCase(), scrollLeft: Math.round(el.scrollLeft), scrollTop: Math.round(el.scrollTop), maxScrollTop: Math.max(0, el.scrollHeight - el.clientHeight) });
+        }
+      }
+      let dirty = 0, hasFile = false;
+      for (const el of document.querySelectorAll("input, textarea, select")) {
+        if (el instanceof HTMLInputElement && el.type === "file") { hasFile = true; continue; }
+        if (el instanceof HTMLInputElement && el.type === "password") { if (el.defaultValue !== el.value) dirty++; continue; }
+        if (el instanceof HTMLInputElement && (el.type === "checkbox" || el.type === "radio")) { if (el.checked !== el.defaultChecked) dirty++; continue; }
+        if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) { if (el.value !== el.defaultValue) dirty++; }
+      }
+      const active = document.activeElement;
+      const editorActive = !!active && (active.isContentEditable || active.matches("input,textarea,select,[role=textbox]"));
+      const headings = Array.from(document.querySelectorAll("h1,h2,h3")).slice(0, 24).map(h => (h.textContent || "").trim()).filter(Boolean);
+      return { url: location.href, title: document.title, headings, scrollChain: scrollable, dirtyFieldCount: dirty, hasUnsavedDraft: dirty > 0, editorActive, fileControlPresent: hasFile, unknownRegions: [] };
+    })()`)) as Record<string, any>;
+    return describeSceneState({
+      capturedAt: Date.now(),
+      url: String(raw?.url ?? ""),
+      documentEpoch: opts.documentEpoch ?? "",
+      pageType: opts.pageType,
+      title: typeof raw?.title === "string" ? raw.title : "",
+      headings: Array.isArray(raw?.headings) ? raw.headings : [],
+      recordId: opts.recordId ?? null,
+      revision: opts.revision ?? null,
+      scrollChain: Array.isArray(raw?.scrollChain) ? raw.scrollChain : [],
+      allowedFilterKeys: opts.allowedFilterKeys ?? [],
+      draftSignals: {
+        hasUnsavedDraft: raw?.hasUnsavedDraft === true,
+        dirtyFieldCount: Number(raw?.dirtyFieldCount) || 0,
+        editorActive: raw?.editorActive === true,
+        fileControlPresent: raw?.fileControlPresent === true,
+      },
+      unknownRegions: Array.isArray(raw?.unknownRegions) ? raw.unknownRegions : [],
+    });
   }
 
   controlState(opts: { resumeToken?: string; observe?: boolean } = {}) {

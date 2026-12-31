@@ -210,8 +210,13 @@ export async function exerciseR2({
           await new Promise(r => setTimeout(r, 80));
           await ps.send('Page.setWebLifecycleState', { state: 'active' });
         } },
-        { name: 'contextmenu', eventType: 'contextmenu', activation: 'pointer', async fire() {
-          await evalPage(0, tab0, 'document.dispatchEvent(new MouseEvent("contextmenu",{bubbles:true}))');
+        { name: 'x11-contextmenu-right-click', eventType: 'contextmenu', activation: 'pointer', async fire() {
+          const box = await ext(tab0, () => {
+            const b = document.getElementById('quantity').getBoundingClientRect();
+            const border = (outerWidth - innerWidth) / 2;
+            return { x: Math.round(screenX + border + b.left + b.width / 2), y: Math.round(screenY + outerHeight - innerHeight - border + b.top + b.height / 2) };
+          });
+          x11('mousemove', String(box.x), String(box.y), 'click', '3');
         } },
         { name: 'paste', eventType: 'paste', activation: 'pointer', async fire() {
           await evalPage(0, tab0, 'document.dispatchEvent(new Event("paste",{bubbles:true}))');
@@ -464,7 +469,29 @@ export async function exerciseR2({
         } finally {
           await closeTab(1, tab2, true);
         }
-        metrics.pauseResume = { badTokenRejected: true, editRejected: true, oldHandleDead: true, fieldChangedPreserved: '27', tabPauseIsolated: true };
+        // Client-scoped pause via page.pause(reason, "client") isolates client 0 across its own tabs without blocking client 1.
+        const unrel2 = site.scenario({ record: '842', item: '风物志' });
+        const peerLog = site.scenario({ record: '843', item: '山海经' });
+        const ownSecond = await openTab(0, unrel2);
+        const peerTab = await openTab(1, peerLog);
+        try {
+          const clientPause = await run(0, tab0, 'return await page.pause("client-only","client");');
+          assert.equal(clientPause.scope, 'client');
+          // Raw.pause(tabId, reason, "client") pauses this client only on tab0 (not on other tabs or other clients).
+          assert.equal((await draft(0, tab0, { step: 'bind', spec: specFor(log, 'element') })).reason, 'CONTROL_PAUSED');
+          const ownId = await prepare(0, ownSecond, unrel2, 'element');
+          assert.equal((await step(0, ownSecond, ownId, 'commit')).outcome, 'confirmed_applied');
+          await step(0, ownSecond, ownId, 'release');
+          const peerId = await prepare(1, peerTab, peerLog, 'element');
+          assert.equal((await step(1, peerTab, peerId, 'commit')).outcome, 'confirmed_applied');
+          await step(1, peerTab, peerId, 'release');
+          const pObs = await run(0, tab0, 'return await page.controlState({observe:true,resumeToken:' + JSON.stringify(clientPause.resumeToken) + '});');
+          await run(0, tab0, 'return await page.resume(' + JSON.stringify(clientPause.resumeToken) + ',' + JSON.stringify(pObs.observationId) + ');');
+        } finally {
+          await closeTab(1, peerTab, true);
+          await closeTab(0, ownSecond, true);
+        }
+        metrics.pauseResume = { badTokenRejected: true, editRejected: true, oldHandleDead: true, fieldChangedPreserved: '27', tabPauseIsolated: true, clientPauseIsolated: true };
       });
     }
 

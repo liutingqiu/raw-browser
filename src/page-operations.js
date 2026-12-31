@@ -3,7 +3,7 @@
  */
 export const PAGE_OPERATIONS = Object.freeze({
   url: 'read', title: 'read', text: 'read', html: 'read', snapshot: 'read',
-  find: 'read', findAll: 'read', count: 'read', axSnapshot: 'read', frames: 'read', snapshotData: 'read', scrollInfo: 'read',
+  find: 'read', findAll: 'read', count: 'read', axSnapshot: 'read', frames: 'read', snapshotData: 'read', scrollInfo: 'read', describeScene: 'read',
   eval: 'write', click: 'write', dblclick: 'write', hover: 'write',
   mouseMove: 'write', mouseDown: 'write', mouseUp: 'write', dragAndDrop: 'write',
   setValue: 'write', fill: 'write', type: 'write', press: 'write', typeText: 'write',

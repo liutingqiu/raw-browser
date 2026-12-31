@@ -15,6 +15,8 @@ function r4Html() {
     '<p id="fn-f1">不含税</p>' +
     '<a id="dl-ok" href="/dl/receipt.txt" download>下载回执</a>' +
     '<a id="dl-zero" href="/dl/empty.txt" download>下载空文件</a>' +
+    '<a id="dl-same-1" href="/dl/same-1" download="same.txt">同名1</a>' +
+    '<a id="dl-same-2" href="/dl/same-2" download="same.txt">同名2</a>' +
     '<input id="upload" type="file"><button id="submit-upload" type="button">提交附件</button>' +
     '<p id="upload-status">未上传</p>' +
     '<script>document.getElementById("submit-upload").onclick=async()=>{try{const r=await fetch("/upload",{method:"POST"});document.getElementById("upload-status").textContent=String(r.status);}catch(e){document.getElementById("upload-status").textContent="ERR:"+e.message;}};</script>';
@@ -61,6 +63,11 @@ export async function exerciseR456({ profile, waitFor, tabState, createClient, p
     if (u.pathname === '/dl/empty.txt') {
       res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Disposition': 'attachment; filename=empty.txt', 'Content-Length': 0 });
       return res.end();
+    }
+    if (u.pathname === '/dl/same-1' || u.pathname === '/dl/same-2') {
+      const body = Buffer.from(u.pathname === '/dl/same-1' ? 'SAME-FILE-PAYLOAD-ONE\n' : 'SAME-FILE-PAYLOAD-TWO\n');
+      res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Disposition': 'attachment; filename=same.txt', 'Content-Length': body.length });
+      return res.end(body);
     }
     if (u.pathname === '/upload' && req.method === 'POST') {
       res.writeHead(422, { 'Content-Type': 'application/json' });
@@ -137,10 +144,27 @@ export async function exerciseR456({ profile, waitFor, tabState, createClient, p
     });
     assert.equal(zeroArt.relations.localFile, 'unknown');
     assert.ok(zeroArt.reasons.includes('ZERO_BYTE_FILE'));
+    // Same-name download collision guard + distinct GUID lineage + disk rename + content replacement.
+    const same1 = await run(r4Tab, 'return await page.waitForDownload(async()=>{await page.click("#dl-same-1");},{url:/same-1$/,timeoutMs:10000});');
+    const collide = await client.tool('raw_run', { tabId: r4Tab, code: 'return await page.waitForDownload(async()=>{await page.click("#dl-same-2");},{url:/same-2$/,timeoutMs:10000});', timeoutMs: 15000 });
+    assert.equal(collide.isError, true, 'existing same.txt must refuse silent matching');
+    assert.match(collide.text, /DOWNLOAD_PATH_AMBIGUOUS/);
+    const a1 = ledger.registerDownload({ taskId: 'r4-task', downloadGuid: same1.id, frameId: same1.frameId, targetId: same1.targetId, filename: same1.filename, state: 'complete', filePath: same1.path });
+    const aAmb = ledger.registerDownload({ taskId: 'r4-task', downloadGuid: same1.id, frameId: same1.frameId, targetId: same1.targetId, filename: same1.filename, state: 'complete', concurrentSameNameCount: 2 });
+    assert.equal(aAmb.relations.download, 'ambiguous');
+    const renamedPath = same1.path + '.renamed';
+    fs.renameSync(same1.path, renamedPath);
+    assert.equal(ledger.verifyLocalFile(a1.artifactId, renamedPath).renamed, true);
+    fs.writeFileSync(renamedPath, 'OVERWRITTEN-BYTES\n');
+    const replaced = ledger.verifyLocalFile(a1.artifactId, renamedPath);
+    assert.equal(replaced.status, 'ambiguous');
+    assert.equal(replaced.requiresReconfirm, true);
+
     const cleared = ledger.clearTaskRecords('r4-task');
     assert.equal(cleared.deletedUserFiles, 0);
     assert.equal(fs.existsSync(dl.path), true);
-    metrics.r4 = { tableFields: table.fields.length, parsedPrice: priceField.value, downloadConfirmed: true, zeroByteUnknown: true, uploadRejected: true, userFileKept: true };
+    assert.equal(fs.existsSync(renamedPath), true);
+    metrics.r4 = { tableFields: table.fields.length, parsedPrice: priceField.value, downloadConfirmed: true, sameNameCollisionBlocked: true, renamedMatched: true, replacementAmbiguous: true, zeroByteUnknown: true, uploadRejected: true, userFileKept: true };
     console.log('R4 OK T06/T07 evidence & real downloads', JSON.stringify(metrics.r4));
     await client.tool('raw_close', { tabId: r4Tab, force: true });
 
@@ -159,13 +183,18 @@ export async function exerciseR456({ profile, waitFor, tabState, createClient, p
     stream.ingest(evObj(1, 'content_changed', 'feed'));
     stream.ingest(evObj(2, 'human_takeover'));
     stream.commitBaseline(1);
-    for (let i = 3; i <= 12; i++) stream.ingest(evObj(i, 'content_changed', 'feed'));
+    for (let i = 3; i <= 12; i++) stream.ingest(evObj(i, 'content_changed', 'feed-' + i));
     stream.ingest(evObj(15, 'disconnected'));
     const drained = stream.readChanges();
+    assert.equal(drained.gap, true, 'distinct events exceeding maxEvents=5 must flag gap');
     assert.equal(drained.lostIntermediateState, true);
     assert.equal(drained.continuitySafe, false);
+    assert.ok(drained.gapReasons.includes('MAX_EVENTS_REACHED'));
     assert.ok(drained.controlEvents.some(e => e.kind === 'human_takeover'));
     assert.ok(drained.controlEvents.some(e => e.kind === 'disconnected'));
+    const recon = stream.reconnect('r5-e2', 'doc-r56-next');
+    assert.equal(recon.canBackfillOffline, false);
+    assert.equal(recon.requiresResubscribe, true);
 
     const cp = createCheckpointRecord({
       scopeHandle: 'shop-1', semanticAnchors: ['target-btn'], conditionDigests: ['rev-18'],
@@ -178,10 +207,13 @@ export async function exerciseR456({ profile, waitFor, tabState, createClient, p
     console.log('R5 OK T08/T09 observation burst & checkpoint', JSON.stringify(metrics.r5));
 
     // T10: Real occluded + mismatched DOM/AX button.
-    const probe = await ev(r56Tab, '(()=>{const b=document.getElementById("target-btn");const r=b.getBoundingClientRect();const top=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);return {text:b.textContent,aria:b.getAttribute("aria-label"),hitTop:top?.id,occluded:top!==b};})()');
+    const probe = await ev(r56Tab, '(()=>{const b=document.getElementById("target-btn");const r=b.getBoundingClientRect();const top=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);return {text:b.textContent,hitTop:top?.id,occluded:top!==b};})()');
+    const axTree = await run(r56Tab, 'return await page.axSnapshot({max:50});');
+    const axBtn = axTree.find(node => node.role === 'button' && node.name === '正式入库');
+    assert.ok(axBtn, 'real Chrome Accessibility.getFullAXTree must expose button 正式入库: ' + JSON.stringify(axTree.slice(0, 10)));
     const aligned = alignFourLayerObservation({
       dom: { supported: true, nodeKey: 'target-btn', label: probe.text, enabled: true, sampleEpoch: 1 },
-      ax: { supported: true, role: 'button', name: probe.aria, disabled: false, sampleEpoch: 1 },
+      ax: { supported: true, role: axBtn.role, name: axBtn.name, disabled: false, sampleEpoch: 1 },
       layout: { supported: true, hitTestMatch: probe.hitTop === 'target-btn', occluded: probe.occluded, sampleEpoch: 1 },
       pixel: { supported: true, sampleEpoch: 1, viewportMatch: true, ocrText: probe.text, confidence: 0.99 },
     });
@@ -220,7 +252,7 @@ export async function exerciseR456({ profile, waitFor, tabState, createClient, p
     });
     assert.equal(yielded.stopReason, 'HUMAN_SCROLL_YIELD');
     assert.equal(yielded.restoreAllowed, false);
-    metrics.r6 = { domPoolSize: 30, uniqueKeys: rep.uniqueCount, steps: rep.steps, bytesReturned, elapsedMs, occludedBlocked: true, humanScrollYielded: true };
+    metrics.r6 = { domPoolSize: 30, uniqueKeys: rep.uniqueCount, steps: rep.steps, bytesReturned, elapsedMs, realAxTreeUsed: true, occludedBlocked: true, humanScrollYielded: true };
     console.log('R6 OK T10/T12 occlusion conflict & 10,000-row virtual list', JSON.stringify(metrics.r6));
 
     await client.tool('raw_close', { tabId: r56Tab, force: true });
