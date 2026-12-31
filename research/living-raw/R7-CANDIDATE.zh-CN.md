@@ -48,7 +48,7 @@
 
 ## 只读日常服务检查与差异披露
 
-- `raw_status` 返回 `RawChromeBridge/0.10.0`、扩展 `0.9.2`、协议 `1.3`，`owner`、`group` 与 `owned tabs` 均为空。当前有 1 个 `/home/liutingqiu/.raw/edge-bridge/current/raw-chrome-bridge` 进程与 6 个指向 `/home/liutingqiu/mine/raw/mcp/raw-browser-mcp.mjs` 的 MCP 进程，无残留 `Xvfb`、测试浏览器或 `draft-site` 进程。仅凭状态无法证明常驻进程已加载本轮修改。
+- `raw_status` 返回 `RawChromeBridge/0.10.0`、扩展 `0.9.2`、协议 `1.3`，`owner`、`group` 与 `owned tabs` 均为空。当前有 1 个 `~/.raw/edge-bridge/current/raw-chrome-bridge` 进程与 6 个指向 `<repo>/mcp/raw-browser-mcp.mjs` 的 MCP 进程，无残留 `Xvfb`、测试浏览器或 `draft-site` 进程。仅凭状态无法证明常驻进程已加载本轮修改。
 - `edge-bridge/extension/{manifest.json,popup.html,popup.js,icons}` 相对 `d36af94` 无改动。
 - 用当前工作区运行历史脚本 `audit-candidate.mjs` 复核 R0/R1 的 57 文件旧归档 `run.djCm907h` 时，因 HEAD 的 `scripts/verify-release-assets.mjs` 已要求新增 `dist/scene-state.js` 等四个模块而被门禁拒绝，属预期行为。复核旧 57 文件归档需在 `fd71ab1` 检出下执行。
 - 后续若需真正对外发布或接入日常安装，仍需先完成 Windows、macOS、Edge 实测，补充真实输入法、物理触摸与完整浏览器重启留存证据，并开展真人感知实验（H1–H4 与 V2–V6）及独立发布审批。

@@ -5,6 +5,21 @@ follow Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.9.3] - 2026-12-31
+
+### Added
+
+- Add opt-in `managedDraft` v1 contract for cooperating top-document drafts with
+  explicit visible identity/label checks, per-resource leases, session-backed
+  pending/dispute journaling, correlated E0–E3 receipts, read-only recovery and
+  strict event history validation (`src/managed-draft.ts`, `edge-bridge/extension/draft-*.js`).
+- Forward `frozen`, `pinned`, `autoDiscardable`, `lastAccessed`, `restricted`
+  and `missingFields` tab metadata through extension, native host, bridge and
+  `raw_tabs`, with optional read-only candidate filtering and ranking.
+- Add `PageHandle.describeScene()` and pure runtime contract modules
+  `dist/scene-state.js`, `dist/evidence-ledger.js`, `dist/observation-journal.js`
+  and `dist/complex-scene.js` (also included in npm release asset verification).
+- Support `scope: "tab" | "client"` in `PageHandle.pause(reason, scope)`.
 - Share tab-bound page operations with the bundled MCP script runner, including
   strict/scoped locators, versioned snapshot refs, bounded table/container reads,
   file upload and immutable frame selection.
@@ -12,6 +27,20 @@ follow Semantic Versioning.
   action/postcondition evidence without replaying submissions.
 - Add tab-scoped manual pause, bounded observation and explicit resume, with
   session persistence and uncertain-effect reporting.
+
+### Fixed
+
+- Expand `draft-page.js` human-takeover and lifecycle detection with window
+  `blur`, `resume`, `keyup`, `touchmove`, `touchend`, `touchcancel`,
+  `pointercancel`, `dragstart`, `drop`, `paste`, `cut` and `contextmenu` while
+  ignoring non-window element `blur`.
+- Prevent `raw_tabs()` from emitting broken truncated JSON past 20 KB by falling
+  back to compact serialization and a valid bounded summary preserving owned and
+  active tabs.
+- Route `Raw.pause`, `Raw.controlState` and `Raw.resume` on `/devtools/page/{id}`
+  sockets using the page socket's own `clientId`, and send client-scoped
+  `page.pause(reason, "client")` over the page transport rather than the pooled
+  browser channel.
 - Cancel callback-scoped RPC after an operation ends; bound navigation callbacks
   and reject absent navigation rather than reporting a successful timed wait.
 

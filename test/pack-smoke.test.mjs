@@ -237,7 +237,7 @@ test("npm pack smoke: unpacked tarball runs raw-bridge (with dist/page-helpers.j
     try {
       const { call } = mcp;
       const init = await call("initialize", { protocolVersion: "2024-11-05" });
-      assert.equal(init.result.serverInfo.version, "0.9.2");
+      assert.equal(init.result.serverInfo.version, "0.9.3");
       assert.equal(typeof init.result.instructions, "string");
 
       const list = await call("tools/list");

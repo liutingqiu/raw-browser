@@ -3,7 +3,7 @@
  * Kept in a real .js file so regex escapes are not mangled by template literals.
  */
 (() => {
-  const HELPERS_VER = '0.9.2';
+  const HELPERS_VER = '0.9.3';
   if (window.__mai?.contractVersion === 2 && globalThis.__rawHelpersVer === HELPERS_VER) return 'ready';
 
   const textOf = (el) => {

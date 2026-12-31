@@ -82,7 +82,9 @@ function attachWsDecoder(socket, onMessage) {
         for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
       }
       if (opcode === 0x8) {
-        try { socket.end(Buffer.from([0x88, 0x00])); } catch { /* ignore */ }
+        if (!socket.writableEnded && !socket.destroyed) {
+          try { socket.end(Buffer.from([0x88, 0x00])); } catch { /* ignore */ }
+        }
         return;
       }
       if (opcode === 0x1) onMessage(payload.toString("utf8"));
@@ -324,9 +326,14 @@ function startMockBridge(token) {
           tab._vm = createTabVm(tab, (kind) => stats.sideEffects.push(kind));
         },
         dropAllSockets() {
-          for (const s of [...openSockets]) {
-            try { s.destroy(); } catch { /* ignore */ }
-          }
+          const closing = [...openSockets].map((s) => new Promise((done) => {
+            if (s.destroyed) return done();
+            s.once("close", done);
+            try { s.write(Buffer.from([0x88, 0x02, 0x03, 0xe8])); } catch { /* ignore */ }
+            try { s.end(); } catch { /* ignore */ }
+            setTimeout(() => { try { s.destroy(); } catch { /* ignore */ } done(); }, 100).unref?.();
+          }));
+          return Promise.all(closing);
         },
         close: () =>
           new Promise((done) => {
@@ -397,8 +404,8 @@ test("Perf/Bridge: persistent WS pool reuses sockets, auto-reconnects after drop
     assert.equal(ver.value, PAGE_HELPERS_VERSION);
 
     // Drop the underlying WebSocket from the server side; next call must auto-reconnect cleanly.
-    mock.dropAllSockets();
-    await new Promise((r) => setTimeout(r, 30));
+    await mock.dropAllSockets();
+    await new Promise((r) => setTimeout(r, 80));
     const afterDrop = await client.run(["eval", "201", "21 * 2"]);
     assert.equal(afterDrop.ok, true, afterDrop.text);
     assert.equal(afterDrop.value, 42);
