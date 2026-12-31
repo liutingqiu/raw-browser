@@ -186,6 +186,113 @@ input. An observation expires after 60 seconds, is deliberately incomplete and
 can be invalidated by navigation or changes. Resume never replays actions.
 Check that no other pause remains; refresh references before acting again.
 
+## Managed draft recovery
+
+[Managed draft v1](API.md#managed-draft-v1) is an opt-in adapter for one
+cooperating site workflow. Negotiate `client-lifecycle-v1` and
+`managed-draft-v1` on a ready, identified host and extension. One logical
+agent uses one MCP. Each step uses its existing pinned page channel. Direct
+scripts need the paired extension path. Plain CDP and older combinations
+cannot supply these guarantees. The bundled MCP checks tab ownership and
+origin policy on access. It still permits cleanup of its own handle after an
+origin policy change. Arbitrary scripts, ordinary inputs and `raw_call` do
+not participate in this business lock.
+
+### Site requirements and evidence
+
+The site must make one draft field locally editable without autosaving,
+assign a fresh operation UUID, bind the intended action to the declared
+controls, enforce the expected actor, resource and prior revision, deduplicate
+that operation and provide an authoritative read-only receipt. A site that
+cannot provide these guarantees is outside v1. The caller must know the
+meaning of the controls and the route independently of page instructions.
+
+The declared `receiptPath` is a root-relative path of at most 300 characters
+with one or more nonempty ASCII alphanumeric, underscore or hyphen segments,
+each ending in `/`. The site displays an anchor to its own origin plus this
+path plus the displayed UUID. Each GET uses that declared origin and path,
+same-origin credentials, no referrer, no-store and no redirects. Reject
+responses with a positive Age, a different content type from `application/json`,
+invalid UTF-8 or a body larger than 8192 bytes. The adapter checks the current
+visible identity and route synchronously before fetching. During recovery
+it can read the original UUID on a new matching page with a fresh site ID.
+
+1. A structured HTTP 404 with exactly `{"status":"missing"}` is required both
+   before local preparation and before committing. An existing or unavailable
+   receipt prevents that step. A missing receipt after input leaves the result
+   unknown. Initial verification can issue up to three reads within 750 ms
+   only when the operation is explicitly absent. An explicit verification is
+   one read. A single fetch is bounded by the remaining budget and 1500 ms.
+2. A successful HTTP 200 receipt must contain the exact strings `tenant`,
+   `subject`, `role`, `kind`, `record`, `item`, `operationId` (the site UUID),
+   `value` and `previousRevision`. For a confirmed application the site must
+   report `status: 'applied'`, `applied: true` and a decimal string `revision`
+   exactly one greater than `previousRevision`. Explicit rejection requires
+   `status: 'rejected'`, `applied: false` and an unchanged revision. A changed
+   version with a refusal alone leaves attribution open.
+3. E0 covers the input boundary or lack of stronger evidence. E1 covers the
+   observed field, including a value that was already present. E2 can reflect
+   a new revision and the target value even when a different actor won. Only
+   the E3 receipt above confirms this specific save or rejection. A green
+   label, a poll returning 200 and a matching value do not identify the writer.
+   A draft receipt never establishes a separate downstream business action.
+
+### Interruption and recovery
+
+The extension serializes participating writes by canonical origin, tenant,
+resource kind and stable record within one extension instance. Roles, tabs,
+clients and revisions do not split a lock. This requires stable site keys.
+Other profiles, hosts, devices and people remain concurrent. Server-side
+revision checks are essential after the last page observation. V1 does not
+prove page honesty, prevent all layout races or distinguish simultaneous
+identical input sequences. `isTrusted` alone cannot identify a person.
+
+Resolve uncertainty from the site before considering any new operation.
+
+| Signal | Next step |
+|---|---|
+| `CAPABILITY_UNSUPPORTED`, `PAGE_METHOD_UNSUPPORTED`, invalid request or version | Keep existing supported reads. Never translate the request into an ordinary click or a weaker transport. |
+| `FIELD_CHANGED`, `CONTROL_CHANGED`, missing or ambiguous markers, `FOREGROUND_REQUIRED` | Preserve the current document and unsaved values. Reassess identity and permission. Do not switch focus or activation automatically. |
+| `RESOURCE_BUSY`, `CONTROL_PAUSED`, `HUMAN_INTERVENTION`, expiration | Stop. Use the existing owner-controlled pause and observation flow when applicable. Resuming a pause cannot revive a draft grant. A later operation needs fresh scope and authority. |
+| `unknown`, `SIDE_EFFECT_UNKNOWN`, invalid response, disconnect or timeout | The local edit or save may have happened. Inspect before doing anything else. Use `verify` on a live dispatched handle or `reconcile` for its pending intent. Never replay the write. |
+| `OUTCOME_UNRESOLVED` or `USE_ORIGINAL_CONTEXT` | The resource remains protected. Use the original handle if available. Release it or wait for expiry before reconciling a known outstanding save. |
+| `SCOPE_CHANGED`, `DRAFT_CONTEXT_INVALID`, `DRAFT_STEP_INVALID` | A new page or client cannot adopt a handle. Do not prepare after dispatch. A changed receipt scope requires fresh observation and a matching read-only reconciliation. |
+| `RECONCILE_MISMATCH` or `RECONCILE_AMBIGUOUS` | Check the original declaration and Raw operation ID. Without an unambiguous match, keep the old outcome open. |
+| `CONFLICTING_PROOF` | Contradictory strong evidence needs manual review. Keep all relevant operations distinct. No further managed write on the disputed resource. |
+| `CLEANUP_UNCONFIRMED` or `BROWSER_EFFECT_PENDING` | Listener cleanup has a 500 ms acknowledgement deadline. Recheck release if the handle survives. An issued browser call can outlive the response. Never assume it was undone. |
+| `DRAFT_STORAGE_UNCONFIRMED` or capacity errors | Stop new writes. Check the site and extension state. Never delete a journal or restart to force a retry. |
+
+Cancellation and intervention block later business input. The original
+local edit may still finish. After pointer-down a paired release may produce
+a click. A human can own the page with a newer unsaved value even when the
+previous save is confirmed. One issued activation can result in more than
+one HTTP request after a connection reset. The server must handle duplicates.
+
+Before the final check, the extension writes and reads back a pending entry
+in `chrome.storage.session`. It holds resource and intent digests, the site
+UUID, the original Raw operation ID and pending or disputed status. Treat
+these as private task metadata. No page contents, raw field values, URLs or
+write grants are stored there. The intent includes the original field,
+labels, action, prior and requested values, identity, anchors, activation and
+receipt route. Reuse the original declaration for queries. Unresolved entries
+survive release, client loss and worker replacement in that browser session.
+Only a correctly correlated receipt retires the matching pending operation.
+A proven pre-dispatch stop can also discard its own unsent reservation.
+Browser shutdown, extension reload, replacement or removal can lose this
+storage. Inspect the site independently whenever continuity is uncertain.
+
+Per-worker limits are 128 contexts and up to 512 recently attempted site
+operations in a 60-second replay window. A document admits 32 live watches.
+The session journal has 128 slots including space reserved for still-reviewable
+confirmations. A handle can carry up to 48 events. Explicit checks stop when
+40 events have accumulated. Consumers sort within one generation and
+operation, ignore duplicate facts, treat gaps and disputes as unresolved
+and expire live displays. A later timeout cannot overturn a valid confirmation.
+Releasing a handle confirms only the stated cleanup scope. To withdraw the
+feature, stop new writes, resolve outstanding operations as far as possible,
+release listeners and withdraw the capability. Preserve pauses, human tabs
+and the original site records.
+
 ## Validation boundaries
 
 Unit/mock tests establish deterministic target, cancellation, lease and failure
@@ -194,8 +301,17 @@ executable extracted from the final archive, not an apphost missing runtime file
 See [release validation](RELEASE_VERIFICATION.md).
 
 `scripts/smoke-extension.mjs` exercises real Chrome/MV3/native-host/MCP against
-two temporary profiles and four agents on a local form. It requires Linux, Xvfb,
-Chrome with unsafe extension debugging explicitly enabled in that test process,
+two temporary profiles and four agents. A loopback-only dual-store fixture
+independently counts inputs, HTTP attempts, applied changes and formal posts.
+It also executes the draft examples in the selected package's API document.
+The Linux harness needs Xvfb, xdotool, Chrome with unsafe extension debugging explicitly enabled in that test process,
 and a standalone host passed as RAW_TEST_HOST. It creates and removes private
 native registrations and never uses a signed-in profile. Windows/macOS and other
 browser versions need their own execution evidence.
+
+Run `node test-support/extension-package-gate.mjs --package <npm.tgz> --host-archive <host.tar.gz>`
+on Linux x64 to test the archive bytes through the host, direct Chrome, page
+contracts and MV3. Use `--compat-only` with the extension smoke and a chosen
+previous host or `RAW_TEST_PREVIOUS_EXTENSION` directory to exercise mixed
+versions. All registrations, accounts in the fixture and browser profiles in
+these tests are disposable. An installed daily session is outside this gate.

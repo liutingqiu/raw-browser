@@ -332,6 +332,163 @@ side effects may have happened. The method returns this structured failure
 instead of throwing it. Inspect the current page before deciding what to do
 next; cancellation and timeout cannot undo an already accepted website action.
 
+The legacy `perform` result describes an observation. This build rejects a
+`verification` option on the action or options with `DRAFT_STRONG_MODE_REQUIRED`
+before input. Older clients may ignore unfamiliar options. Use the negotiated
+entry point below when site attribution is required.
+
+## Managed draft v1
+
+`page.managedDraft(request)` handles one explicitly authorized text field and
+one draft-save action on a cooperating site's top document. It is available
+in a direct script using the paired extension bridge and in bundled, in-process
+`raw_run` on an owned tab. Use the same profile, client and tab for all steps.
+The caller must independently obtain permission for the exact site, actor,
+record, revision, change, save and deadline. A matching page, claimed tab or
+returned handle cannot grant permission.
+
+### Site declaration
+
+Use this declaration with **one** of the three script bodies below. The
+synthetic example deliberately selects a site that accepts an untrusted
+native button activation. The placeholder origin and path must come from
+the authorized task. Keep the declaration private to that task.
+
+```js
+const spec = {
+  version: 1, origin: 'https://draft.example', receiptPath: '/draft/demo/receipts/',
+  expected: {
+    tenant: '河岸书店', subject: 'actor-5', role: 'clerk', kind: '入库草稿',
+    record: '731', item: '潮汐图册', revision: '18',
+  },
+  anchors: {
+    tenant: '#tenant', subject: '#subject', role: '#role', kind: '#kind',
+    record: '#record', item: '#item', revision: '#revision',
+  },
+  field: '#quantity', fieldText: '册数', before: '12', value: '18',
+  button: '#save', buttonText: '保存草稿', request: '#operation', receipt: '#receipt',
+  activation: 'element', skipIfSatisfied: true, ttlMs: 30000,
+};
+```
+
+- The origin must be canonical HTTPS. Loopback HTTP is supported for tests.
+  Each selector is a distinct exact ID (`#` followed by a letter or underscore,
+  then up to 95 letters, digits, underscores or hyphens, all ASCII).
+- All seven identity values are required, trimmed, nonempty strings up to 160
+  UTF-16 code units. The revision is a nonnegative decimal string of at most
+  15 digits with no redundant leading zero. The same text limits apply to
+  the labels and value. The prior value may be empty.
+- Provide plain visible text markers, a plain `input[type=text]` with one
+  native label, a plain `button[type=button]`, a site-issued UUID v4 in
+  `request` and an anchor in `receipt` linking to that operation. The field
+  label and button text must match. Indirect or conflicting accessible names,
+  hidden identity text, ambiguous selectors and unsupported layout stop the
+  operation. The adapter rechecks the document, original nodes, identity,
+  value, geometry, visibility and competing input. It never scrolls to repair
+  a mismatch. Use a site where editing the field cannot itself submit a write.
+- `activation` defaults to `pointer`. It requires an already visible, focused
+  page at commit and sends one trusted press and its paired release. An
+  explicitly chosen `element` calls the native button once in place and can
+  work in the background. It cannot satisfy a trusted-user gesture requirement.
+  There is no focus emulation, tab switch or automatic change of activation.
+- `ttlMs` is an integer from 1 to 60000, default 30000. The lifetime starts
+  at the extension and is separate from transport and worker deadlines.
+  `skipIfSatisfied` defaults to false. When explicitly enabled, a matching
+  identity and an already matching field can return `alreadySatisfied: true`
+  at bind with E1, no handle, no input and no receipt query. This says nothing
+  about whether the value is saved on the server.
+
+### Read-only binding
+
+`bind` observes and starts a short-lived listener. It does not edit the
+field, take a write lease or contact the receipt endpoint. Always release
+a live handle once the observation is finished.
+
+```js
+const bound = await page.managedDraft({ version: 1, step: 'bind', spec });
+const released = bound.contextId
+  ? await page.managedDraft({ version: 1, step: 'release', contextId: bound.contextId })
+  : bound;
+return { identity: bound.identity, dispatch: bound.dispatch, cleanup: released.cleanup };
+```
+
+### One authorized draft save
+
+Run only with prior authorization. `prepare` can change the local field and
+send one untrusted input event without moving focus. `commit` requires the
+prepared lease and checks the site again. Capture the result before releasing
+the handle. A cleanup failure needs independent attention.
+
+```js
+const bound = await page.managedDraft({ version: 1, step: 'bind', spec });
+const step = step => page.managedDraft({ version: 1, step, contextId: bound.contextId });
+let result = bound;
+let cleanup = bound.cleanup;
+if (bound.contextId) {
+  try {
+    result = await step('prepare');
+    if (result.control === 'ready') result = await step('commit');
+  } finally {
+    try { cleanup = (await step('release')).cleanup; }
+    catch { cleanup = 'unconfirmed'; }
+  }
+}
+return {
+  operationId: result.operationId, controlAtStep: result.control, draft: result.draft,
+  dispatch: result.dispatch, outcome: result.outcome, level: result.verification.level,
+  reason: result.reason, alreadySatisfied: result.alreadySatisfied, cleanup,
+};
+```
+
+A thrown error, cancellation or missing reply can leave the local edit or
+save uncertain. Preserve the page and inspect the site. Never repeat the
+script to recover a receipt. While the original handle is valid,
+`{ version: 1, step: 'verify', contextId }` makes a read-only check for a
+possible save. After release, expiry or disconnect use reconciliation.
+
+### Reconcile an unresolved save
+
+Supply `originalOperationId` from the earlier Raw result and the same site
+specification in a freshly authorized, matching tab. This ID is distinct
+from the site's UUID. `relatedOperationId` can be omitted if exactly one
+matching pending intent exists. A new request cannot resume the old lease.
+
+```js
+const checked = await page.managedDraft({
+  version: 1, step: 'reconcile', spec, relatedOperationId: originalOperationId,
+});
+return {
+  relatedOperationId: checked.relatedOperationId, outcome: checked.outcome,
+  level: checked.verification.level, reason: checked.reason,
+};
+```
+
+Reconciliation has its own operation ID, no write handle and no field edit.
+Only a result with the intended `relatedOperationId` describes that original
+operation. A refused or unmatched query cannot settle the original outcome.
+See [recovery and evidence limits](RELIABILITY.md#managed-draft-recovery).
+
+### Result fields
+
+| Field | Interpretation |
+|---|---|
+| `version`, `epoch`, `operationId` | Protocol 1, worker generation and short-lived Raw operation ID |
+| `contextId` | Opaque live handle for the same client, tab, document and generation. Keep it private. |
+| `identity` | `matched`, `mismatch`, `ambiguous` or `unknown` at the relevant check. Only a match can admit an edit. |
+| `control` | `observing`, `ready`, `blocked`, `yielded` or `released`. A human can take over even after a successful save. |
+| `draft` | Local field state reported by the adapter as `untouched`, `prepared` or `uncertain`. A person can subsequently change it. |
+| `dispatch` | Save input was `not_dispatched`, `possibly_dispatched` or `accepted`. Keep this separate from the field edit. |
+| `outcome` | `not_dispatched`, `unknown`, `confirmed_applied` or `confirmed_not_applied` for the save |
+| `verification` | `required: 'E3'`, observed `level` and `preExisting` for the target field at bind |
+| `cleanup` | Document listener only, one of `not_required`, `active`, `confirmed` or `unconfirmed` |
+| `events`, `reason` | Bounded factual history and an optional reason code. Neither authorizes more input. |
+
+The full runtime exports `describeDraftEvents({ operationId, epoch }, events)`
+for passive consumers. It returns an immutable summary with sequence coverage,
+gap, active, yielded, released, reconciling, dispatch and outcome facts. It
+accepts no page handle and cannot issue a command. Do not publish the spec,
+context handle, original page data or underlying site receipts with events.
+
 ## Screenshots
 
 ```js
@@ -478,7 +635,7 @@ The portable registry is:
 | Read / inspect | `url`, `title`, `text`, `html`, `snapshot`, `snapshotData`, `find`, `findAll`, `count`, `axSnapshot`, `frames`, `readTable`, `scrollInfo`, `screenshot` |
 | Input / page effects | `eval`, `click`, `dblclick`, `hover`, `mouseMove`, `mouseDown`, `mouseUp`, `dragAndDrop`, `setValue`, `fill`, `type`, `press`, `typeText`, `selectOption`, `setInputFiles`, `scroll`, `scrollContainer`, `fetch` |
 | Navigation / waiting | `goto`, `reload`, `back`, `waitForSelector`, `waitForMutation`, `waitForFunction`, `waitForURL`, `waitForResponse`, `waitForLoadState`, `waitForDownload`, `waitForNavigation` |
-| Verified action / manual control | `perform`, `pause`, `controlState`, `resume` |
+| Verified action / manual control | `perform`, `managedDraft`, `pause`, `controlState`, `resume` |
 | Frame proxy | `page.frame(scope)`, backed by `frameResolve` and `frameOperation` RPC |
 | Compatibility aliases | `select` → `selectOption`; `waitFor` → `waitForSelector` |
 
