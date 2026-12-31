@@ -1,0 +1,139 @@
+// Standalone research material; no imports from the browser runtime.
+import { readFileSync, readdirSync, realpathSync, existsSync, mkdirSync, writeFileSync, linkSync, unlinkSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
+import { strict as assert } from 'node:assert';
+import { randomUUID } from 'node:crypto';
+
+const root = fileURLToPath(new URL('.', import.meta.url));
+const origin = '2026-12-30';
+const cast = JSON.parse(readFileSync(join(root, 'cast.json'), 'utf8'));
+const seq = i => String(i).padStart(3, '0');
+const dateOK = s => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) &&
+  Number.isFinite(Date.parse(s)) && new Date(s).toISOString().slice(0, 10) === s;
+const nonempty = s => typeof s === 'string' && !!s.trim();
+
+function fields(o, spec) {
+  assert.deepEqual(Object.keys(o).sort(), spec.split(' ').sort(), '字段与约定不符：' + spec);
+  for (const [key, value] of Object.entries(o)) {
+    if (['open_loops', 'limits'].includes(key)) {
+      assert(Array.isArray(value) && value.length && value.every(nonempty), key + ' 应为非空字符串数组');
+    } else assert(nonempty(value), key + ' 应为非空文本');
+  }
+}
+
+function validate(state, memories, person, previous) {
+  fields(state, 'id name born as_of city work now mood open_loops limits desire');
+  const {id, name, born, as_of} = state;
+  assert(id === person.id && name === person.name, '身份串档');
+  assert(dateOK(born) && dateOK(as_of), id + ' 日期错误');
+  const age = Number(origin.slice(0, 4)) - Number(born.slice(0, 4)) - Number(origin.slice(5) < born.slice(5));
+  assert.equal(age, person.age, id + ' 初始年龄错误');
+  if (previous) {
+    assert.equal(born, previous.state.born, '生日不可变更');
+    assert(as_of >= previous.state.as_of, '不能倒退日期');
+  } else {
+    assert.equal(as_of, origin);
+    assert(state.open_loops.length >= 3 && memories.length >= 6, id + ' 初始经历不足');
+  }
+  assert(Array.isArray(memories) && memories.length, id + ' 缺少记忆');
+  let last = previous?.state.as_of ?? born;
+  const offset = previous?.memories.length ?? 0;
+  for (const [i, m] of memories.entries()) {
+    fields(m, 'id date event feeling trace certainty');
+    assert.equal(m.id, id + '-M' + seq(offset + i + 1));
+    assert(dateOK(m.date) && last <= m.date && m.date <= as_of, m.id + ' 时间线不连续');
+    assert(['清楚', '模糊', '转述'].includes(m.certainty), m.id + ' 记忆可信度缺失');
+    last = m.date;
+  }
+  assert.equal(last, as_of, '最后一次记忆和现场日期不符');
+}
+
+function ownFile(path) {
+  assert.equal(realpathSync(path), path, '禁止通过链接跨档读取');
+  return readFileSync(path, 'utf8').trim();
+}
+
+function resume(id) {
+  const person = cast.find(p => p.id === id);
+  assert(person && /^U(0[1-9]|1[0-9])$/.test(id), '请输入 U01 至 U19');
+  const dir = join(root, 'people', id);
+  const life = ownFile(join(dir, 'life.md'));
+  const state = JSON.parse(ownFile(join(dir, 'state.json')));
+  const memories = ownFile(join(dir, 'memory.jsonl')).split(/\r?\n/).map(line => JSON.parse(line));
+  validate(state, memories, person);
+  const history = join(root, '.local', 'continuity', id);
+  const data = {person, life, state, memories, history, revision: 0};
+  if (existsSync(history)) {
+    for (const file of readdirSync(history).filter(f => f.endsWith('.json')).sort()) {
+      assert.equal(file, revisionFile(data.revision + 1), '续档缺失或重复');
+      advance(data, JSON.parse(ownFile(join(history, file))));
+    }
+  }
+  return data;
+}
+const revisionFile = n => String(n).padStart(8, '0') + '.json';
+function advance(data, update) {
+  assert.deepEqual(Object.keys(update).sort(), ['base', 'memories', 'state']);
+  assert.equal(update.base, data.revision, '续档版本冲突，请重新载入');
+  validate(update.state, update.memories, data.person, data);
+  data.state = update.state;
+  data.memories.push(...update.memories);
+  data.revision++;
+}
+
+function save(data, update) {
+  advance(data, update);
+  const {history, revision} = data;
+  mkdirSync(history, {recursive: true, mode: 0o700});
+  assert.equal(realpathSync(history), history, '续档目录不得为链接');
+  const tmp = join(history, randomUUID() + '.tmp');
+  writeFileSync(tmp, JSON.stringify(update, null, 2) + '\n', {mode: 0o600, flag: 'wx'});
+  try {
+    // A competing writer can win, but cannot replace a previously accepted revision.
+    linkSync(tmp, join(history, revisionFile(revision)));
+  } finally { unlinkSync(tmp); }
+  console.log(data.state.id, '续档版本', revision);
+}
+
+function brief({life, state, memories, revision}) {
+  return [
+    '你是虚构人物' + state.name + '。今天是' + state.as_of + '，以当前处境为准。以下是你自己的人生。',
+    '只用这些经历和眼前收到的信息，不读额外文件、其他会话或任何外部资料。用第一人称回应。',
+    '你可以犹豫、拒绝、选择别的事，也可以什么都不做。不要为了迎合提问者编造已经发生的事。',
+    '模糊或听来的事情保留不确定。只在故事里行动，不发出真实操作。',
+    '出生至 ' + origin + ' 的自述', life,
+    '过往记忆', ...memories.map(m => JSON.stringify(m)),
+    '当前处境（版本 ' + revision + '）', JSON.stringify(state),
+  ].join('\n\n');
+}
+
+function check() {
+  assert.deepEqual(cast.map(p => p.id), Array.from({length: 19}, (_, i) => 'U' + String(i + 1).padStart(2, '0')));
+  assert.equal(new Set(cast.map(p => p.name)).size, 19);
+  const all = cast.map(p => resume(p.id));
+  for (const data of all) {
+    const {life, state, memories, revision} = data;
+    assert(life.length >= 1500, state.id + ' 自传太短');
+    const packet = brief(data);
+    for (const other of all) {
+      if (other === data) continue;
+      assert(!packet.includes(other.state.id + '-M') && !packet.includes(other.life), state.id + ' 混入他人档案');
+    }
+    const after = ownFile(join(root, 'sealed', state.id + '.md'));
+    assert(after.includes(state.name) && after.length > 200 && !packet.includes(after), state.id + ' 后记异常');
+    console.log(state.id, state.name, state.born, memories.length + ' 条记忆', '版本 ' + revision);
+  }
+  console.log(all.length, '人；', all.reduce((sum, d) => sum + d.memories.length, 0), '条记忆。');
+}
+
+const [command, id] = process.argv.slice(2);
+try {
+  if (command === 'brief') console.log(brief(resume(id)));
+  else if (command === 'record') save(resume(id), JSON.parse(readFileSync(0, 'utf8')));
+  else if (command === 'check') check();
+  else throw Error('用法：node lab.mjs check | brief U01 | record U01 < update.json');
+} catch (error) {
+  console.error(error.message);
+  process.exitCode = 1;
+}
